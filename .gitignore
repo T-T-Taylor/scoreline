@@ -1,0 +1,20 @@
+# Rust
+/target
+Cargo.lock.orig
+
+# User test data (MIDI/audio/video for a single song) — never commit media
+/testdata
+
+# Node / frontend build output (added in Step 10)
+node_modules
+/dist
+frontend/dist
+
+# OS cruft
+.DS_Store
+Thumbs.db
+
+# Editors
+.idea
+.vscode
+*.swp

@@ -1,0 +1,374 @@
+//! Render configuration: styles, themes, split-test variants.
+//!
+//! Themes and render configs are (de)serializable JSON so users can share
+//! style presets as files in `assets/themes/`. Colors accept `#RRGGBB` /
+//! `#RRGGBBAA` / `#RGB` hex strings or `[r, g, b, a]` float arrays.
+
+use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
+
+/// RGBA color with components in 0.0–1.0 (sRGB, alpha premultiplied nowhere —
+/// plain straight alpha; the render engine premultiplies where needed).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Color {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl Color {
+    pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Opaque color from RGB components.
+    pub const fn rgb(r: f32, g: f32, b: f32) -> Self {
+        Self::new(r, g, b, 1.0)
+    }
+
+    pub const BLACK: Color = Color::rgb(0.0, 0.0, 0.0);
+    pub const WHITE: Color = Color::rgb(1.0, 1.0, 1.0);
+    pub const TRANSPARENT: Color = Color::new(0.0, 0.0, 0.0, 0.0);
+
+    /// As `[r, g, b, a]`, the array shape wgpu uniforms expect.
+    pub const fn rgba(self) -> [f32; 4] {
+        [self.r, self.g, self.b, self.a]
+    }
+
+    /// Linear interpolation toward `other`; `t` is clamped to 0.0–1.0.
+    pub fn lerp(self, other: Color, t: f32) -> Color {
+        let t = t.clamp(0.0, 1.0);
+        Color::new(
+            self.r + (other.r - self.r) * t,
+            self.g + (other.g - self.g) * t,
+            self.b + (other.b - self.b) * t,
+            self.a + (other.a - self.a) * t,
+        )
+    }
+
+    /// `#RRGGBB`, or `#RRGGBBAA` when alpha isn't exactly 1.0.
+    pub fn to_hex(self) -> String {
+        let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if self.a == 1.0 {
+            format!("#{:02X}{:02X}{:02X}", to(self.r), to(self.g), to(self.b))
+        } else {
+            format!(
+                "#{:02X}{:02X}{:02X}{:02X}",
+                to(self.r),
+                to(self.g),
+                to(self.b),
+                to(self.a)
+            )
+        }
+    }
+}
+
+impl Default for Color {
+    fn default() -> Self {
+        Self::TRANSPARENT
+    }
+}
+
+impl Serialize for Color {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for Color {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ColorVisitor;
+        impl<'de> de::Visitor<'de> for ColorVisitor {
+            type Value = Color;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("#RRGGBB(AA) hex string or [r, g, b, (a)] float array")
+            }
+
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<Color, E> {
+                parse_hex_color(s)
+                    .ok_or_else(|| E::invalid_value(de::Unexpected::Str(s), &self))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Color, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                let r = seq.next_element::<f32>()?.unwrap_or(0.0);
+                let g = seq.next_element::<f32>()?.unwrap_or(0.0);
+                let b = seq.next_element::<f32>()?.unwrap_or(0.0);
+                let a = seq.next_element::<f32>()?.unwrap_or(1.0);
+                Ok(Color::new(r, g, b, a))
+            }
+        }
+        deserializer.deserialize_any(ColorVisitor)
+    }
+}
+
+/// Parses `#RGB`, `#RRGGBB` and `#RRGGBBAA` (case-insensitive, `#` required).
+fn parse_hex_color(s: &str) -> Option<Color> {
+    let s = s.trim().strip_prefix('#')?;
+    let byte_at = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).ok();
+    match s.len() {
+        3 => {
+            // 3-digit shorthand: "F0A" → "FF00AA" (nibble × 17).
+            let nibble = |i: usize| {
+                s.get(i..i + 1)
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+                    .map(|v| v * 17)
+            };
+            Some(Color::rgb(
+                nibble(0)? as f32 / 255.0,
+                nibble(1)? as f32 / 255.0,
+                nibble(2)? as f32 / 255.0,
+            ))
+        }
+        6 => Some(Color::rgb(
+            byte_at(0)? as f32 / 255.0,
+            byte_at(2)? as f32 / 255.0,
+            byte_at(4)? as f32 / 255.0,
+        )),
+        8 => Some(Color::new(
+            byte_at(0)? as f32 / 255.0,
+            byte_at(2)? as f32 / 255.0,
+            byte_at(4)? as f32 / 255.0,
+            byte_at(6)? as f32 / 255.0,
+        )),
+        _ => None,
+    }
+}
+
+/// Where a UI element sits on screen, normalized 0.0–1.0 (fractions of the
+/// output frame, origin top-left).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self { x, y, width, height }
+    }
+}
+
+impl Default for Rect {
+    fn default() -> Self {
+        Self::new(0.0, 0.0, 1.0, 1.0)
+    }
+}
+
+/// The note visualization style. Serialized lowercase so CLI flags match
+/// JSON exactly (`--style falling`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StyleType {
+    /// Synthesia-style vertical waterfall; notes descend onto a strike line.
+    Falling,
+    /// Karaoke ticker scrolling left-to-right past a playhead.
+    Horizontal,
+    /// Static piano-roll grid; notes light up in place.
+    PianoRoll,
+    /// Minimal expanding circles at pitch positions.
+    Pulse,
+}
+
+impl StyleType {
+    /// Every style, in the order the UI lists them.
+    pub const ALL: [StyleType; 4] = [
+        StyleType::Falling,
+        StyleType::Horizontal,
+        StyleType::PianoRoll,
+        StyleType::Pulse,
+    ];
+}
+
+/// Colors for one visualization. JSON themes use hex strings, e.g.
+/// `{ "background": "#0E0E13", "note_colors": ["#41D1A7", ...] }`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Theme {
+    /// Canvas behind the notes (full screen or overlay region).
+    pub background: Color,
+    /// One color per source track; index cycles if tracks exceed the list.
+    pub note_colors: Vec<Color>,
+    /// Color for the currently-sounding part of a note.
+    pub active_color: Color,
+    /// Piano-roll / grid line color.
+    pub grid_color: Color,
+}
+
+impl Theme {
+    /// Color assigned to `track`, cycling through `note_colors` and falling
+    /// back to `active_color` when no colors are defined at all.
+    pub fn track_color(&self, track: u16) -> Color {
+        match self.note_colors.len() {
+            0 => self.active_color,
+            n => self.note_colors[(track as usize) % n],
+        }
+    }
+}
+
+impl Default for Theme {
+    /// Default dark theme: near-black background, vibrant per-track colors.
+    fn default() -> Self {
+        let hex = |s: &str| parse_hex_color(s).unwrap();
+        Self {
+            background: hex("#0E0E13"),
+            note_colors: vec![
+                hex("#41D1A7"), // mint green
+                hex("#43B7FF"), // sky blue
+                hex("#F857A6"), // pink
+                hex("#B085FF"), // violet
+                hex("#FFC94B"), // amber
+                hex("#FF6E4A"), // coral
+            ],
+            active_color: Color::WHITE,
+            grid_color: hex("#26262F"),
+        }
+    }
+}
+
+/// Complete configuration for one rendered variant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RenderConfig {
+    pub style: StyleType,
+    pub theme: Theme,
+    /// Screen region the visualization occupies (normalized 0.0–1.0).
+    pub position: Rect,
+    /// Global opacity of the note layer, 0.0–1.0.
+    pub opacity: f32,
+    /// Visual motion multiplier — scroll/waterfall speed, 1.0 = natural.
+    pub speed_multiplier: f32,
+}
+
+impl Default for RenderConfig {
+    fn default() -> Self {
+        Self {
+            style: StyleType::Falling,
+            theme: Theme::default(),
+            position: Rect::default(),
+            opacity: 1.0,
+            speed_multiplier: 1.0,
+        }
+    }
+}
+
+/// A set of configurations rendered together for A/B split testing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VariantSet {
+    pub variants: Vec<RenderConfig>,
+    pub layout: SplitLayout,
+}
+
+impl Default for VariantSet {
+    fn default() -> Self {
+        Self {
+            variants: vec![RenderConfig::default()],
+            layout: SplitLayout::default(),
+        }
+    }
+}
+
+/// How split-test variants share the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SplitLayout {
+    #[default]
+    SideBySide,
+    Stacked,
+    Tabbed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EPS: f32 = 1e-4;
+
+    #[test]
+    fn hex_color_parse_variants() {
+        let c = parse_hex_color("#41D1A7").unwrap();
+        assert!((c.r - 0x41 as f32 / 255.0).abs() < EPS);
+        assert!((c.b - 0xA7 as f32 / 255.0).abs() < EPS);
+        assert_eq!(c.a, 1.0);
+
+        let a = parse_hex_color("#41D1A780").unwrap();
+        assert!((a.a - 0x80 as f32 / 255.0).abs() < EPS);
+
+        // Lowercase and 3-digit shorthand.
+        let b = parse_hex_color("#f0a").unwrap();
+        assert!((b.r - 1.0).abs() < EPS);
+        assert!((b.b - 0xAA as f32 / 255.0).abs() < EPS);
+
+        assert!(parse_hex_color("41D1A7").is_none());
+        assert!(parse_hex_color("#XYZZZY").is_none());
+    }
+
+    #[test]
+    fn hex_color_round_trip() {
+        for hex in ["#41D1A7", "#FFC94B", "#0E0E13", "#41D1A780"] {
+            assert_eq!(parse_hex_color(hex).unwrap().to_hex(), hex);
+        }
+    }
+
+    #[test]
+    fn color_accepts_float_array_too() {
+        let c: Color = serde_json::from_str("[1.0, 0.5, 0.0, 0.25]").unwrap();
+        assert_eq!(c.a, 0.25);
+        // Missing alpha means opaque.
+        let o: Color = serde_json::from_str("[1.0, 0.5, 0.0]").unwrap();
+        assert_eq!(o.a, 1.0);
+    }
+
+    #[test]
+    fn colors_serialize_as_hex_strings() {
+        let json = serde_json::to_string(&Theme::default()).unwrap();
+        assert!(json.contains("\"background\":\"#0E0E13\""), "got {json}");
+        assert!(json.contains("\"note_colors\":[\"#41D1A7\""), "got {json}");
+    }
+
+    #[test]
+    fn missing_theme_fields_fill_from_default() {
+        let theme: Theme = serde_json::from_str("{\"background\": \"#101010\"}").unwrap();
+        assert_eq!(theme.background, parse_hex_color("#101010").unwrap());
+        assert_eq!(theme.note_colors, Theme::default().note_colors);
+    }
+
+    #[test]
+    fn track_color_cycles() {
+        let theme = Theme::default();
+        let first = theme.track_color(0);
+        let seventh = theme.track_color(6);
+        assert_eq!(first, seventh, "6 defined colors must cycle on track 6");
+    }
+
+    #[test]
+    fn render_config_full_json_round_trip() {
+        let json = r##"{
+            "style": "pulse",
+            "theme": {"background": "#000000", "note_colors": ["#FF0000"]},
+            "position": {"x": 0.5, "y": 0.5, "width": 0.5, "height": 0.25},
+            "opacity": 0.8,
+            "speed_multiplier": 1.5
+        }"##;
+        let cfg: RenderConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.style, StyleType::Pulse);
+        assert_eq!(cfg.position, Rect::new(0.5, 0.5, 0.5, 0.25));
+
+        let json2 = serde_json::to_string(&cfg).unwrap();
+        assert_eq!(cfg, serde_json::from_str::<RenderConfig>(&json2).unwrap());
+    }
+
+    #[test]
+    fn variant_set_defaults() {
+        let set = VariantSet::default();
+        assert_eq!(set.layout, SplitLayout::SideBySide);
+        assert_eq!(set.variants.len(), 1);
+        let json = serde_json::to_string(&set).unwrap();
+        assert_eq!(set, serde_json::from_str::<VariantSet>(&json).unwrap());
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "scoreline-midi-input"
+description = "Standard MIDI File parsing for Scoreline: SMF → NoteEvent with tempo-map timing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+scoreline-core = { workspace = true }
+midly = { workspace = true }
+thiserror = { workspace = true }
