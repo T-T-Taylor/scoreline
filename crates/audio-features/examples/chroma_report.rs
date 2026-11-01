@@ -13,11 +13,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let chroma = scoreline_audio_features::extract_chroma_file(&path)?;
 
-    println!("'{path}': {} Hz, {:.3}s decoded", chroma.sample_rate, {
-        // approximate duration from the (zero-padded) last frame
-        chroma.total_feature_time() + chroma.options.window_size as f64
-            / chroma.sample_rate as f64
-    });
+    println!(
+        "'{path}': {} Hz, {:.3}s decoded",
+        chroma.sample_rate, chroma.audio_duration
+    );
     println!(
         "{} frames, hop {:.2} ms",
         chroma.frame_count(),

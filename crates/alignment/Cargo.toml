@@ -1,0 +1,15 @@
+[package]
+name = "scoreline-alignment"
+description = "DTW alignment engine: score notes → aligned-to-audio timeline (Scoreline's core algorithm)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+scoreline-core = { workspace = true }
+scoreline-audio-features = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+scoreline-midi-input = { workspace = true }

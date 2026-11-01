@@ -9,9 +9,9 @@ synced to synthesized audio, Scoreline aligns the score to the human
 performance — rubato, tempo drift and all — then composites the visualization
 over the artist's own video footage. Open source, MIT licensed.
 
-**Status:** input + feature foundations (handoff Steps 1–3).
-The core technical work — chroma alignment (Step 4), GPU rendering (Step 5),
-video I/O (Step 6) — comes next.
+**Status:** the alignment core is in (handoff Steps 1–4). Scoreline can take
+MIDI + a real recording and produce an aligned timeline with confidences.
+Next: GPU rendering (Step 5), video I/O (Step 6), OMR/PDF input (Step 8).
 
 ## Repository layout
 
@@ -21,7 +21,7 @@ video I/O (Step 6) — comes next.
 | `crates/midi-input` | Standard MIDI File → `Vec<NoteEvent>`, with tempo-map timing |
 | `crates/audio-features` | Chroma extraction: symphonia decode → FFT → 12-bin pitch-class frames |
 | `crates/pdf-input` | *(planned)* OMR via oemer subprocess → MusicXML → `NoteEvent` |
-| `crates/alignment` | *(planned)* Constrained DTW alignment engine |
+| `crates/alignment` | Banded DTW alignment: score chroma ↔ recording chroma → `AlignedTimeline` |
 | `crates/render` | *(planned)* wgpu render engine + style plugins (Falling, Horizontal, PianoRoll, Pulse) |
 | `crates/video-io` | *(planned)* FFmpeg decode/encode and compositing |
 | `crates/preview` | *(planned)* Real-time preview with split-test variants |
@@ -32,7 +32,7 @@ video I/O (Step 6) — comes next.
 ## Building
 
 ```console
-$ cargo test          # 30 unit tests, zero warnings
+$ cargo test          # 44 unit tests, zero warnings
 ```
 
 ## Trying MIDI parsing
@@ -53,6 +53,20 @@ $ cargo run -p scoreline-audio-features --example chroma_report -- path/to/song.
    ...
 ```
 
+## Trying alignment
+
+```console
+$ cargo run -p scoreline-alignment --example align_report -- path/to/song.mid path/to/recording.wav
+overall confidence 0.87 (mean path cost 0.13)
+ stem  pitch   score(s)  audio(s)  scoreΔms  conf
+    0  C4        0.00      0.30     300.3    0.95
+    ...
+```
+
+`scoreΔms` is how far the performance pushed the note (+ = later than the
+score). Below 0.5 overall confidence usually means score and audio aren't the
+same piece.
+
 ## Conventions
 
 * **Times are seconds, `f64`**, everywhere; MIDI ticks convert through the
@@ -67,6 +81,12 @@ $ cargo run -p scoreline-audio-features --example chroma_report -- path/to/song.
   interpolation on the log-power curve. That keeps a tone's energy on its
   own class instead of smearing neighbors — windows this short can't
   resolve a semitone at the low end without it.
+* **Alignment uses an identity-scaled Sakoe-Chiba band:** cell `(i, j)` is
+  admissible iff `|j − i·m/n| ≤ w`, so globally faster/slower performances
+  stay in-band (a plain `|i − j|` band fails at any tempo ratio ≠ 1). The
+  warp path is then averaged into a score-frame → audio-time map; alignment
+  never panics — degenerate cases fall back to an identity map marked with
+  worst-case confidence.
 * **Note identity:** every note keeps its source `track` index so render
   styles can color per track; the alignment core sees one merged timeline.
 * **Themes are JSON.** Colors accept `#RRGGBB` / `#RRGGBBAA` / `#RGB` hex

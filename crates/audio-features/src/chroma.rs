@@ -53,6 +53,8 @@ pub struct ChromaFeatures {
     pub hop_time: f64,
     /// Native sample rate of the decoded audio (no resampling performed).
     pub sample_rate: u32,
+    /// Exact duration of the decoded audio, seconds.
+    pub audio_duration: f64,
     /// The options these features were extracted with.
     pub options: ChromaOptions,
 }
@@ -104,6 +106,11 @@ pub fn extract_chroma(samples: &[f32], sample_rate: u32, options: ChromaOptions)
             frames: Vec::new(),
             hop_time,
             sample_rate,
+            audio_duration: if sample_rate > 0 {
+                samples.len() as f64 / f64::from(sample_rate)
+            } else {
+                0.0
+            },
             options,
         };
     }
@@ -149,6 +156,7 @@ pub fn extract_chroma(samples: &[f32], sample_rate: u32, options: ChromaOptions)
         frames,
         hop_time,
         sample_rate,
+        audio_duration: samples.len() as f64 / f64::from(sample_rate),
         options,
     }
 }
