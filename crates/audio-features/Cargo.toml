@@ -1,0 +1,12 @@
+[package]
+name = "scoreline-audio-features"
+description = "Audio decoding and chroma feature extraction for Scoreline alignment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+symphonia = { workspace = true }
+rustfft = { workspace = true }
+thiserror = { workspace = true }
