@@ -28,3 +28,4 @@ scoreline-audio-features = { path = "crates/audio-features" }
 scoreline-midi-input = { path = "crates/midi-input" }
 scoreline-render = { path = "crates/render" }
 scoreline-video-io = { path = "crates/video-io" }
+scoreline-compositing = { path = "crates/compositing" }

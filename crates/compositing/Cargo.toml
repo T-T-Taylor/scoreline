@@ -1,0 +1,16 @@
+[package]
+name = "scoreline-compositing"
+description = "Composites the falling-notes visualization over the artist's video and encodes the result"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+scoreline-core = { workspace = true }
+scoreline-render = { workspace = true }
+scoreline-video-io = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+scoreline-midi-input = { workspace = true }

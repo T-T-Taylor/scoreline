@@ -11,6 +11,7 @@
 //! owns symphonia, and encoded audio is passed through untouched at muxing
 //! time (see `encode`).
 
+use std::collections::VecDeque;
 use std::path::Path;
 
 use ffmpeg_next as ffmpeg;
@@ -51,6 +52,10 @@ pub struct VideoDecoder {
     duration: f64,
     /// Frames with `time − 1e-6 < min_time` are skipped (set by seek).
     min_time: f64,
+    /// Frames the decoder has completed but the iterator hasn't returned
+    /// yet. Decoding can complete several frames per packet (B-frame
+    /// reordering, end-of-input flush), so they queue here.
+    pending: VecDeque<VideoFrame>,
     /// Definitively out of packets → drain the decoder then stop.
     eof: bool,
     /// Draining has yielded its last frame.
@@ -139,6 +144,7 @@ impl VideoDecoder {
             scale_dst,
             fps,
             duration,
+            pending: VecDeque::new(),
             min_time: 0.0,
             eof: false,
             done: false,
@@ -178,15 +184,21 @@ impl VideoDecoder {
             .map_err(ff)?;
         self.decoder.flush();
         self.min_time = seconds;
+        self.pending.clear();
         self.eof = false;
         self.done = false;
         self.next_index = 0;
         Ok(())
     }
 
-    /// Pulls one packet, feeds the decoder and harvests any completed
-    /// frames into `out`. Returns false when packets are exhausted.
-    fn feed_packets(&mut self, out: &mut Vec<VideoFrame>) -> Result<bool, VideoError> {
+    /// One unit of decoder progress: pull a packet from the demuxer and
+    /// harvest whatever frames became ready. At end of stream, switches to
+    /// draining the decoder instead. The `eof`/`done` flags carry the
+    /// state between calls.
+    fn step(&mut self) -> Result<(), VideoError> {
+        if self.eof {
+            return self.drain_decoder();
+        }
         // A fresh iterator per call resumes where the previous one left
         // off: the demuxer's read position lives in the C context, not in
         // the wrapper.
@@ -194,21 +206,19 @@ impl VideoDecoder {
         match packets.next() {
             None => {
                 self.eof = true;
-                Ok(false)
             }
             Some((stream, packet)) => {
-                if stream.index() != self.stream_index {
-                    return Ok(true);
+                if stream.index() == self.stream_index {
+                    self.decoder.send_packet(&packet).map_err(ff)?;
                 }
-                self.decoder.send_packet(&packet).map_err(ff)?;
-                self.harvest(out)?;
-                Ok(true)
+                self.harvest()?;
             }
         }
+        Ok(())
     }
 
-    /// Drains the decoder into `out` (overwriting the scratch frame).
-    fn harvest(&mut self, out: &mut Vec<VideoFrame>) -> Result<(), VideoError> {
+    /// Moves every frame the decoder has completed into `pending`.
+    fn harvest(&mut self) -> Result<(), VideoError> {
         loop {
             match self.decoder.receive_frame(&mut self.scale_src) {
                 Ok(()) => {
@@ -220,7 +230,7 @@ impl VideoDecoder {
                     self.scale_dst.set_pts(Some(pts));
                     self.scaler.run(&self.scale_src, &mut self.scale_dst).map_err(ff)?;
 
-                    out.push(VideoFrame {
+                    self.pending.push_back(VideoFrame {
                         index: self.next_index,
                         time,
                         width: self.scale_src.width(),
@@ -241,14 +251,14 @@ impl VideoDecoder {
         }
     }
 
-    /// Decodes the remaining packets (draining mode) and yields any final
-    /// frames into `out`. Returns whether any frame appeared.
-    fn drain_decoder(&mut self, out: &mut Vec<VideoFrame>) -> Result<(), VideoError> {
+    /// Flushes the decoder at end of input so its final buffered frames
+    /// are harvested. Idempotent via `done`.
+    fn drain_decoder(&mut self) -> Result<(), VideoError> {
         if self.done {
             return Ok(());
         }
         self.decoder.send_eof().map_err(ff)?;
-        self.harvest(out)?;
+        self.harvest()?;
         self.done = true;
         Ok(())
     }
@@ -276,36 +286,22 @@ impl Iterator for VideoDecoder {
     type Item = Result<VideoFrame, VideoError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-
         loop {
-            let mut ready = Vec::new();
-            match self.feed_packets(&mut ready) {
-                Ok(true) => {}
-                // Packets exhausted: flush the decoder for trailing frames;
-                // further calls see `done`.
-                Ok(false) => {
-                    if let Err(error) = self.drain_decoder(&mut ready) {
-                        self.done = true;
-                        return Some(Err(error));
-                    }
-                }
-                Err(error) => {
-                    return Some(Err(error));
-                }
-            }
-
-            for frame in ready {
+            // Queue first: several frames may have completed in one step.
+            if let Some(frame) = self.pending.pop_front() {
                 if frame.time + 1e-6 >= self.min_time {
                     return Some(Ok(frame));
                 }
-                // During drain, once a frame passes the filter all later
-                // ones will too — but keep it simple and re-check each.
+                // Seek filter: frames decoded before the requested time
+                // (keyframe-at-or-before resume) are dropped silently.
+                continue;
             }
             if self.done {
                 return None;
+            }
+            if let Err(error) = self.step() {
+                self.done = true;
+                return Some(Err(error));
             }
         }
     }
