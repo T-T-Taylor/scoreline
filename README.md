@@ -9,9 +9,10 @@ synced to synthesized audio, Scoreline aligns the score to the human
 performance — rubato, tempo drift and all — then composites the visualization
 over the artist's own video footage. Open source, MIT licensed.
 
-**Status:** the alignment core is in (handoff Steps 1–4). Scoreline can take
-MIDI + a real recording and produce an aligned timeline with confidences.
-Next: GPU rendering (Step 5), video I/O (Step 6), OMR/PDF input (Step 8).
+**Status:** the alignment core and the render engine are in (handoff
+Steps 1–5). Scoreline can take MIDI + a real recording, produce an aligned
+timeline with confidences, and render Falling-style frames of it on the GPU.
+Next: video I/O (Step 6), compositing (Step 7), OMR/PDF input (Step 8).
 
 ## Repository layout
 
@@ -22,7 +23,7 @@ Next: GPU rendering (Step 5), video I/O (Step 6), OMR/PDF input (Step 8).
 | `crates/audio-features` | Chroma extraction: symphonia decode → FFT → 12-bin pitch-class frames |
 | `crates/pdf-input` | *(planned)* OMR via oemer subprocess → MusicXML → `NoteEvent` |
 | `crates/alignment` | Banded DTW alignment: score chroma ↔ recording chroma → `AlignedTimeline` |
-| `crates/render` | *(planned)* wgpu render engine + style plugins (Falling, Horizontal, PianoRoll, Pulse) |
+| `crates/render` | wgpu render engine: style layout (pure CPU math) → instanced-quad GPU paint (Falling shipped) |
 | `crates/video-io` | *(planned)* FFmpeg decode/encode and compositing |
 | `crates/preview` | *(planned)* Real-time preview with split-test variants |
 | `crates/export` | *(planned)* Batch export queue |
@@ -32,7 +33,7 @@ Next: GPU rendering (Step 5), video I/O (Step 6), OMR/PDF input (Step 8).
 ## Building
 
 ```console
-$ cargo test          # 44 unit tests, zero warnings
+$ cargo test          # 56 unit tests, zero warnings
 ```
 
 ## Trying MIDI parsing
@@ -67,6 +68,24 @@ overall confidence 0.87 (mean path cost 0.13)
 score). Below 0.5 overall confidence usually means score and audio aren't the
 same piece.
 
+## Trying rendering
+
+Renders one Falling-style frame of a MIDI file at a given audio time and
+writes it as a PPM image (works headless, no window; GPU tests skip
+gracefully on machines without an adapter):
+
+```console
+$ cargo run -p scoreline-render --example render_frame -- path/to/song.mid \
+    --time 3.0 --size 1280x720 --out frame.ppm
+'/tmp/twinkle.mid': 12 notes, score length 5.59s
+t=3.00s → 9 visible: 8 falling, 1 sounding
+wrote frame.ppm (1280×720)
+```
+
+The example uses an identity timeline (score time = audio time); real
+previews pass an aligned timeline from Step 4 into the very same
+`StyleContext → falling_quads → Renderer::paint_rgba` path.
+
 ## Conventions
 
 * **Times are seconds, `f64`**, everywhere; MIDI ticks convert through the
@@ -89,6 +108,22 @@ same piece.
   worst-case confidence.
 * **Note identity:** every note keeps its source `track` index so render
   styles can color per track; the alignment core sees one merged timeline.
+* **Falling style convention:** the strike line is "now", at 85% of the
+  visualization region's height. A note's *bottom* edge (its leading edge —
+  notes fall downward) crosses the line exactly at `audio_start`; the
+  segment below the line (currently sounding) is drawn in
+  `Theme::active_color` and the body above it glows 35% toward active.
+  Played notes keep falling below the line until they scroll out of the
+  region. Pitch range 21–108 (piano) maps linearly across the region's x.
+* **Render pixel contract:** frames are premultiplied RGBA8, tight-packed,
+  top row first, in `Rgba8Unorm` (no sRGB conversion) so colors authored as
+  sRGB floats map 1:1 onto bytes. Straight-alpha inputs are premultiplied
+  exactly once, in the fragment shader. A transparent clear produces a
+  compositable overlay for Step 7's video work; a theme background yields
+  opaque frames.
+* **Layout is pure math, GPU is dumb:** `StyleContext → Vec<NoteQuad>` has
+  no wgpu dependency and is exhaustively unit-tested; the renderer only
+  paints the quads it is given. GPU tests skip gracefully on `NoAdapter`.
 * **Themes are JSON.** Colors accept `#RRGGBB` / `#RRGGBBAA` / `#RGB` hex
   strings or `[r, g, b, a]` float arrays; configs round-trip through serde.
 * **Percussion (GM channel 10) is filtered** by default — flip with
