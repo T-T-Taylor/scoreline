@@ -20,7 +20,11 @@ symphonia = { version = "0.5", default-features = false, features = [
 ] }
 rustfft = "6"
 wgpu = "30"
+ffmpeg-next = { version = "9", default-features = false, features = [
+    "format", "software-scaling",
+] }
 scoreline-core = { path = "crates/core" }
 scoreline-audio-features = { path = "crates/audio-features" }
 scoreline-midi-input = { path = "crates/midi-input" }
 scoreline-render = { path = "crates/render" }
+scoreline-video-io = { path = "crates/video-io" }

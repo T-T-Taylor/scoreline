@@ -1,0 +1,14 @@
+[package]
+name = "scoreline-video-io"
+description = "FFmpeg decode/encode: video frames in, composited video (with original audio) out"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+ffmpeg-next = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+scoreline-core = { workspace = true }
