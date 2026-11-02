@@ -16,7 +16,27 @@ use scoreline_video_io::{
     probe::{self},
 };
 
-const WINTER: &str = "testdata/Winter 1.mp4";
+const WINTER_TESTDATA: &str = "testdata/Winter 1.mp4";
+
+/// Anchors the gitignored fixture at the workspace root — cargo runs
+/// test binaries with the *package* dir as CWD, so a plain relative path
+/// would silently skip forever.
+fn winter_path() -> Option<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("manifest dir sits two levels under the workspace root");
+    let winter = root.join(WINTER_TESTDATA);
+    if winter.exists() {
+        Some(winter)
+    } else {
+        eprintln!(
+            "skipping: {} not present (gitignored test fixture)",
+            winter.display()
+        );
+        None
+    }
+}
 
 /// Authored straight-alpha color as the bytes a lossless pipeline would
 /// store (the renderer maps sRGB floats 1:1 onto bytes).
@@ -262,10 +282,9 @@ fn time_window_bounds_the_composition() {
 
 #[test]
 fn winter_composes_with_audio_passthrough() {
-    if !Path::new(WINTER).exists() {
-        eprintln!("skipping: {WINTER} not present (gitignored test fixture)");
+    let Some(winter) = winter_path() else {
         return;
-    }
+    };
     let theme = Theme::default();
     let mint = bytes_of(theme.track_color(0));
 
@@ -288,14 +307,14 @@ fn winter_composes_with_audio_passthrough() {
         ..ComposeParams::default()
     };
 
-    let stats = match compose_or_skip(Path::new(WINTER), &composed, &timeline, params) {
+    let stats = match compose_or_skip(&winter, &composed, &timeline, params) {
         Ok(stats) => stats,
         Err(CompositingError::Render(RenderError::NoAdapter(_))) => return,
         Err(error) => panic!("compose failed: {error}"),
     };
 
     // Window ≈ 2.0 s of source frames.
-    let source = probe::probe(WINTER).expect("probe source");
+    let source = probe::probe(&winter).expect("probe source");
     let source_fps = source.video().expect("video").fps;
     let expected_frames = source_fps * 2.0;
     assert!(
@@ -314,7 +333,15 @@ fn winter_composes_with_audio_passthrough() {
     let info = probe::probe(&composed).expect("probe composed");
     let video = info.video().expect("video stream");
     assert_eq!((video.width, video.height), (1920, 1080));
-    assert!((video.fps - source_fps).abs() < 0.5, "fps preserved");
+    // The muxer derives avg_frame_rate from written frames over stream
+    // duration; the window's boundary-inclusive frame count (61 frames in
+    // a 2.0 s span) tilts that slightly off the source's nominal 30.
+    assert!(
+        (video.fps - source_fps).abs() < 1.0,
+        "fps preserved, got {} vs {}",
+        video.fps,
+        source_fps
+    );
     let audio = info.audio().expect("audio must be passed through");
     assert!(
         audio.seconds.unwrap_or(0.0) > 2.0,

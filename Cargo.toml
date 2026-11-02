@@ -23,9 +23,13 @@ wgpu = "30"
 ffmpeg-next = { version = "9", default-features = false, features = [
     "format", "software-scaling",
 ] }
+pdfium-render = "0.8"
+roxmltree = "0.20"
+image = { version = "0.25", default-features = false, features = ["png"] }
 scoreline-core = { path = "crates/core" }
 scoreline-audio-features = { path = "crates/audio-features" }
 scoreline-midi-input = { path = "crates/midi-input" }
 scoreline-render = { path = "crates/render" }
 scoreline-video-io = { path = "crates/video-io" }
 scoreline-compositing = { path = "crates/compositing" }
+scoreline-pdf-input = { path = "crates/pdf-input" }

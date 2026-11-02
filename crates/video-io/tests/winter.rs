@@ -5,20 +5,29 @@
 //! the GPU tests skip without an adapter). Decoder mechanics that don't
 //! need fixture data live in the modules' unit tests.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use scoreline_video_io::probe::probe;
 use scoreline_video_io::{
     MediaType, VideoDecoder, VideoEncoder, VideoEncoderOptions,
 };
 
-const WINTER: &str = "testdata/Winter 1.mp4";
-
-fn winter_path() -> Option<&'static str> {
-    if Path::new(WINTER).exists() {
-        Some(WINTER)
+/// The gitignored fixture sits at the workspace root. Cargo runs test
+/// binaries with the *package* dir as CWD, so a plain relative path would
+/// never resolve and the tests would silently skip forever.
+fn winter_path() -> Option<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("manifest dir sits two levels under the workspace root");
+    let winter = root.join("testdata/Winter 1.mp4");
+    if winter.exists() {
+        Some(winter)
     } else {
-        eprintln!("skipping: {WINTER} not present (gitignored test fixture)");
+        eprintln!(
+            "skipping: {} not present (gitignored test fixture)",
+            winter.display()
+        );
         None
     }
 }
@@ -122,7 +131,7 @@ fn encode_clip_with_audio_passthrough_roundtrips() {
     // timestamps into the encoder, with the original audio flowing
     // through untouched. Written here at tiny scale.
     let encoded = {
-        let mut decoder = VideoDecoder::open(winter).expect("open");
+        let mut decoder = VideoDecoder::open(&winter).expect("open");
         let (width, height) = decoder.dimensions();
 
         let options = VideoEncoderOptions {

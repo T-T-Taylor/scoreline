@@ -9,12 +9,13 @@ synced to synthesized audio, Scoreline aligns the score to the human
 performance — rubato, tempo drift and all — then composites the visualization
 over the artist's own video footage. Open source, MIT licensed.
 
-**Status:** the alignment core, the render engine, video I/O and
-compositing are in (handoff Steps 1–7). Scoreline can take MIDI + a real
-recording, produce an aligned timeline with confidences, render
-Falling-style frames on the GPU, and composite them over the artist's own
-video with the original audio copied through untouched. Next: OMR/PDF
-input (Step 8).
+**Status:** the alignment core, the render engine, video I/O, compositing
+and PDF input are in (handoff Steps 1–8). Scoreline can take MIDI or a
+sheet-music PDF plus a real recording, produce an aligned timeline with
+confidences, render Falling-style frames on the GPU, and composite them
+over the artist's own video with the original audio copied through
+untouched. Next: real-time preview + export (Step 9), the Tauri + Svelte
+GUI (Step 10).
 
 ## Repository layout
 
@@ -23,7 +24,7 @@ input (Step 8).
 | `crates/core` | Shared types: `NoteEvent`, `AlignedNoteEvent`, `AlignedTimeline`, render config, themes |
 | `crates/midi-input` | Standard MIDI File → `Vec<NoteEvent>`, with tempo-map timing |
 | `crates/audio-features` | Chroma extraction: symphonia decode → FFT → 12-bin pitch-class frames |
-| `crates/pdf-input` | *(planned)* OMR via oemer subprocess → MusicXML → `NoteEvent` |
+| `crates/pdf-input` | Sheet-music PDF → pdfium page renders → oemer OMR → MusicXML → `NoteEvent` |
 | `crates/alignment` | Banded DTW alignment: score chroma ↔ recording chroma → `AlignedTimeline` |
 | `crates/render` | wgpu render engine: style layout (pure CPU math) → instanced-quad GPU paint (Falling shipped) |
 | `crates/video-io` | FFmpeg decode/encode: video frames in as RGBA8, composited video out with the original audio passed through |
@@ -36,7 +37,7 @@ input (Step 8).
 ## Building
 
 ```console
-$ cargo test          # 72 tests, zero warnings
+$ cargo test          # 89 tests, zero warnings
 ```
 
 ## Trying MIDI parsing
@@ -138,6 +139,34 @@ into the very same `compose_video` call. Like the GPU tests, compositing
 needs a wgpu adapter — headless machines without one get `NoAdapter`
 instead of a half-written export file.
 
+## Trying PDF input
+
+Sheet music enters the pipeline as a PDF, rasterized by pdfium, transcribed
+page by page by the [oemer](https://github.com/BreezeWhite/oemer) OMR
+tool (a Python subprocess), and parsed from MusicXML into notes:
+
+```console
+$ cargo run -p scoreline-pdf-input --example print_score -- path/to/score.pdf
+'score.pdf': 612 notes over 201.37s
+ start(s)   end(s)   len   vel   pitch   track
+    0.000    0.738  0.738   100   F4      0
+    ...
+```
+
+Two runtime dependencies are needed (the crate builds and its tests skip
+cleanly without them):
+
+* **pdfium** — `libpdfium.so`/`pdfium.dll` from the
+  [pdfium-binaries](https://github.com/paulocoutinhox/PdfiumProject)
+  releases (or extracted from the `pypdfium2` wheel). Put it on the loader
+  path or point `SCORELINE_PDFIUM_LIB` at the file.
+* **oemer** — `pip install oemer` (onnxruntime; the first run downloads
+  model checkpoints, and inference takes minutes per page).
+
+The full PDF → notes transcribe test is `#[ignore]`d for that reason:
+`cargo test -p scoreline-pdf-input -- --ignored` runs it against
+`testdata/stars-were-gleaming-christmas-medley.pdf`.
+
 ## Conventions
 
 * **Times are seconds, `f64`**, everywhere; MIDI ticks convert through the
@@ -185,6 +214,19 @@ instead of a half-written export file.
   copied packet-by-packet into the output (codec parameters lifted from the
   source, codec tag reset for the muxer), interleaved ahead of the current
   video timestamp so muxer buffers stay lean.
+* **Sheet-music PDFs go through three replaceable stages:** pdfium
+  rasterizes pages at 300 DPI (library loaded at runtime — never linked),
+  the `oemer` subprocess transcribes each page image to MusicXML
+  (deskew off — renders are straight), and a pure MusicXML parser yields
+  note events. Pages merge sequentially in time: page *n* starts after
+  page *n−1* ends, each page keeping its own tempo map.
+* **MusicXML timing treats `<duration>` as authoritative:** divisions
+  convert to quarter notes; `<type>`/dots are display metadata. Tempo
+  comes from `<sound tempo>` or `<metronome>` (beat unit applied),
+  defaulting to 120 BPM; chords share the previous note's start;
+  `<backup>`/`<forward>` implement voices; ties merge into one long
+  note; grace notes are skipped. Track = part × 16 + (staff − 1), so
+  two-staff piano scores keep hands colored separately.
 * **Video seeking is keyframe-granular:** decode resumes from the keyframe
   at-or-before the requested time and frames earlier than the requested
   time are filtered out, so callers see a clean monotonic timeline.
