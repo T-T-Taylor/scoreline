@@ -1191,6 +1191,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "scoreline-cli"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "scoreline-alignment",
+ "scoreline-audio-features",
+ "scoreline-compositing",
+ "scoreline-core",
+ "scoreline-pdf-input",
+ "scoreline-video-io",
+]
+
+[[package]]
 name = "scoreline-compositing"
 version = "0.1.0"
 dependencies = [

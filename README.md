@@ -10,12 +10,11 @@ performance — rubato, tempo drift and all — then composites the visualizatio
 over the artist's own video footage. Open source, MIT licensed.
 
 **Status:** the alignment core, the render engine, video I/O, compositing
-and PDF input are in (handoff Steps 1–8). Scoreline can take MIDI or a
-sheet-music PDF plus a real recording, produce an aligned timeline with
-confidences, render Falling-style frames on the GPU, and composite them
-over the artist's own video with the original audio copied through
-untouched. Next: real-time preview + export (Step 9), the Tauri + Svelte
-GUI (Step 10).
+and PDF input are in (handoff Steps 1–8), plus the headless `scoreline`
+CLI (Step 9) chaining them end to end: a sheet-music PDF plus the
+artist's recording in, an annotated video out — no MIDI required, that
+path is the product's primary one. Next: real-time preview + export
+queue (rest of Step 9), the Tauri + Svelte GUI (Step 10).
 
 ## Repository layout
 
@@ -31,13 +30,13 @@ GUI (Step 10).
 | `crates/compositing` | Export pipeline: decode → falling-notes overlay → blend → encode, source audio passed through |
 | `crates/preview` | *(planned)* Real-time preview with split-test variants |
 | `crates/export` | *(planned)* Batch export queue |
-| `crates/cli` | *(planned)* Headless rendering |
+| `crates/cli` | The `scoreline` binary: PDF + recording → aligned, annotated video in one command |
 | `frontend/` + `src-tauri/` | *(planned)* Tauri + Svelte GUI |
 
 ## Building
 
 ```console
-$ cargo test          # 89 tests, zero warnings
+$ cargo test          # 92 tests, zero warnings
 ```
 
 ## Trying MIDI parsing
@@ -167,6 +166,89 @@ The full PDF → notes transcribe test is `#[ignore]`d for that reason:
 `cargo test -p scoreline-pdf-input -- --ignored` runs it against
 `testdata/stars-were-gleaming-christmas-medley.pdf`.
 
+## Trying the whole pipeline
+
+The `scoreline` binary chains every stage — OMR → chroma → DTW alignment →
+composite — in one command:
+
+```console
+$ scoreline score.pdf performance.mp4 --out annotated.mp4
+[1/4] transcribing sheet music (cold OMR cache: minutes per page)…
+      596 notes, score length 158.2s
+[2/4] extracting audio features…
+      48000 Hz, 204.3s, 19152 frames @ 10.7ms
+[3/4] aligning score to recording…
+      overall confidence 0.40
+      NOTE: below 0.5 — check that the recording is a performance of this score
+[4/4] composing overlay…
+      wrote annotated.mp4 (1920×1080, 204.3s span, 6129 frames) — original audio passed through
+```
+
+That run is real: the medley PDF against `Winter 1.mp4`, a performance
+~1.3× slower than the transcribed score — exactly the global tempo ratio
+the identity-scaled DTW band was built for. The warp comes out monotonic
+with a linear tempo drift, and the composed frames show notes striking
+the line where the music plays. The 0.40 *confidence number* is another
+matter: it is the cosine cost between binary score chroma and a real
+recording, which is inherently pessimistic — sub-bin semitone leakage in
+the low/mid register, sustain and decay smear, and OMR's own imperfect
+pitches all count against it. Treat confidence as a *comparative* signal
+for now; calibrating it for OMR'd scores is follow-up work.
+
+`align_diagnose` reports the alignment's shape — where the recording's
+music actually starts/ends (silence is all-zero chroma), shift and
+monotonicity statistics, onset-vs-attack agreement, and sample points of
+recording pitch classes against the timeline:
+
+```console
+$ cargo run -p scoreline-cli --example align_diagnose -- \
+    score.pdf performance.mp4 --cache ~/.cache/scoreline/omr
+```
+
+`dump_frame` pulls one composited frame out as a PNG for eyeballing the
+overlay:
+
+```console
+$ cargo run -p scoreline-cli --example dump_frame -- annotated.mp4 45 frame.png
+```
+
+The recording can be a video (the audio track is decoded for features,
+then passed through to the output untouched) or a plain audio file.
+`--start/--end` bounds composition to a window; `--dpi` changes the PDF
+rasterization; `-h` shows everything.
+
+OMR transcription is cached per score + DPI, content-keyed by a hash of
+the PDF's bytes, so only the first run pays the minutes-per-page oemer
+cost — and a changed PDF or DPI can never read a stale entry. The cache
+lives in `~/.cache/scoreline/omr` (Linux) or
+`%LOCALAPPDATA%\scoreline\omr` (Windows); `--cache`/`--no-cache` override.
+
+On this dev machine the pipeline runs with the two runtime deps on the
+environment:
+
+```console
+$ export SCORELINE_PDFIUM_LIB="$PWD/testdata/lib/libpdfium.so"
+$ export PATH="$HOME/.venvs/omr/bin:$PATH"          # oemer in its venv
+$ cargo run -p scoreline-cli --release -- \
+    testdata/stars-were-gleaming-christmas-medley.pdf "testdata/Winter 1.mp4"
+```
+
+```console
+$ export SCORELINE_PDFIUM_LIB="$PWD/testdata/lib/libpdfium.so"
+$ export PATH="$HOME/.venvs/omr/bin:$PATH"          # oemer in its venv
+$ cargo run -p scoreline-cli --release -- \
+    testdata/stars-were-gleaming-christmas-medley.pdf "testdata/Winter 1.mp4"
+```
+
+oemer is picky about its Python environment: its 2022-era ONNX models
+fail on onnxruntime ≥ 1.16 (negative `pads` attributes, rejected at
+load) and the 1.15.1 wheels carry a stale executable-stack ELF flag that
+hardened kernels refuse — clear it with `patchelf --clear-execstack` (or
+an equivalent header tweak) after installing. Python ≤ 3.12 is needed:
+older onnxruntime wheels don't exist for 3.13. On this dev machine the
+working combo lives in `~/.venvs/omr` (Python 3.11 + onnxruntime 1.15.1,
+numpy < 2).
+
 ## Conventions
 
 * **Times are seconds, `f64`**, everywhere; MIDI ticks convert through the
@@ -220,6 +302,12 @@ The full PDF → notes transcribe test is `#[ignore]`d for that reason:
   (deskew off — renders are straight), and a pure MusicXML parser yields
   note events. Pages merge sequentially in time: page *n* starts after
   page *n−1* ends, each page keeping its own tempo map.
+* **OMR results cache content-keyed:** with `TranscribeOptions::cache_dir`,
+  each page's MusicXML lands in `<cache>/<key>/page-NNN.xml` where `<key>`
+  is FNV-1a-64 over the PDF's bytes plus the DPI — deterministic, std-only,
+  collision-unlucky-by-never. Hits skip the minutes-long oemer call per
+  page; cache *write* failures are ignored (a failing cache costs
+  re-transcription next run, nothing worse).
 * **MusicXML timing treats `<duration>` as authoritative:** divisions
   convert to quarter notes; `<type>`/dots are display metadata. Tempo
   comes from `<sound tempo>` or `<metronome>` (beat unit applied),

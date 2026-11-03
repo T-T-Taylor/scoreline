@@ -1,0 +1,20 @@
+[package]
+name = "scoreline-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Scoreline's headless command line: sheet-music PDF + recording → annotated video."
+
+[[bin]]
+name = "scoreline"
+path = "src/main.rs"
+
+[dependencies]
+image = { workspace = true }
+scoreline-alignment = { workspace = true }
+scoreline-audio-features = { workspace = true }
+scoreline-compositing = { workspace = true }
+scoreline-core = { workspace = true }
+scoreline-pdf-input = { workspace = true }
+scoreline-video-io = { workspace = true }

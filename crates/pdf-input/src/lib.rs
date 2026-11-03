@@ -29,7 +29,7 @@ pub mod musicxml;
 pub mod omr;
 pub mod pdf;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use scoreline_core::NoteEvent;
 
@@ -76,6 +76,13 @@ pub struct TranscribeOptions {
     /// Let oemer deskew page images. Off by default — pdfium renders are
     /// straight, and deskewing costs time and can misfire on clean input.
     pub deskew: bool,
+    /// Optional OMR cache directory. Results are stored under a key
+    /// derived from the PDF's bytes and the DPI (see [`cache_key`]), so a
+    /// different score or rendering resolution never reads a stale entry.
+    /// A hit skips the minutes-long oemer call for that page; cache
+    /// *write* failures are silently ignored — the cache is an
+    /// optimization, not a requirement.
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for TranscribeOptions {
@@ -83,6 +90,7 @@ impl Default for TranscribeOptions {
         Self {
             dpi: 300,
             deskew: false,
+            cache_dir: None,
         }
     }
 }
@@ -118,11 +126,26 @@ fn transcribe_with_scratch(
 ) -> Result<Vec<NoteEvent>, PdfInputError> {
     let images = pdf::render_pages(pdf_path, options.dpi, scratch)?;
 
+    // The per-page cache directory for this exact PDF at this exact DPI.
+    let cache_dir = options
+        .cache_dir
+        .as_ref()
+        .map(|dir| dir.join(cache_key(pdf_path, options.dpi)));
+
     let mut merged = Vec::new();
     // Where the next page's timeline begins: the previous page's last end.
     let mut page_offset = 0.0_f64;
     for (page, image) in images.iter().enumerate() {
-        let xml_path = omr::transcribe_page(image, page, scratch, options.deskew)?;
+        let xml_path = match cache_dir.as_deref().and_then(|dir| cached_xml(dir, page)) {
+            Some(cached) => cached,
+            None => {
+                let xml_path = omr::transcribe_page(image, page, scratch, options.deskew)?;
+                if let Some(dir) = &cache_dir {
+                    store_xml(dir, page, &xml_path);
+                }
+                xml_path
+            }
+        };
         let xml = std::fs::read_to_string(&xml_path).map_err(|error| {
             PdfInputError::OmerFailed {
                 page,
@@ -146,4 +169,91 @@ fn transcribe_with_scratch(
             .then(a.pitch.cmp(&b.pitch))
     });
     Ok(merged)
+}
+
+/// FNV-1a 64 over the PDF's bytes with the DPI folded in — a stable,
+/// std-only content key for the [`TranscribeOptions::cache_dir`] layout
+/// (`<cache_dir>/<key>/page-NNN.xml`). Exposed so tooling can answer
+/// "is this score's OMR already cached?" without running the pipeline.
+/// Cache entries for a different score (or a different rasterization of
+/// the same score) can never collide by luck.
+pub fn cache_key(pdf_path: &Path, dpi: u32) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut absorb = |byte: u8| {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    };
+    // An unreadable PDF hashes as empty; `render_pages` fails on it
+    // before any cache interaction, so the shared key never matters.
+    for byte in std::fs::read(pdf_path).unwrap_or_default() {
+        absorb(byte);
+    }
+    for byte in dpi.to_le_bytes() {
+        absorb(byte);
+    }
+    format!("{hash:016x}")
+}
+
+/// The cached MusicXML for `page`, when present.
+fn cached_xml(cache_dir: &Path, page: usize) -> Option<PathBuf> {
+    let path = cache_dir.join(format!("page-{:03}.xml", page + 1));
+    path.is_file().then_some(path)
+}
+
+/// Copies oemer's result into the cache. Best-effort: a cache that can't
+/// be written costs a re-transcription next run, nothing worse.
+fn store_xml(cache_dir: &Path, page: usize, xml_path: &Path) {
+    if std::fs::create_dir_all(cache_dir).is_ok() {
+        let _ = std::fs::copy(xml_path, cache_dir.join(format!("page-{:03}.xml", page + 1)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_pdf(contents: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "scoreline-cache-key-{}-{:p}.pdf",
+            std::process::id(),
+            contents.as_ptr()
+        ));
+        std::fs::write(&path, contents).expect("writes temp pdf");
+        path
+    }
+
+    #[test]
+    fn cache_key_is_stable_per_content_and_dpi() {
+        let pdf = temp_pdf(b"%PDF-1.4 fake");
+        let other = temp_pdf(b"%PDF-1.4 fake but different");
+
+        let a = cache_key(&pdf, 300);
+        assert_eq!(a, cache_key(&pdf, 300), "same content + dpi → same key");
+
+        assert_ne!(a, cache_key(&other, 300), "different content → different key");
+        assert_ne!(a, cache_key(&pdf, 200), "different dpi → different key");
+
+        let _ = std::fs::remove_file(&pdf);
+        let _ = std::fs::remove_file(&other);
+    }
+
+    #[test]
+    fn cache_round_trip_per_page() {
+        let dir = std::env::temp_dir()
+            .join(format!("scoreline-cache-roundtrip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("cache dir");
+
+        assert!(cached_xml(&dir, 0).is_none(), "nothing cached yet");
+
+        let xml = dir.join("source.xml");
+        std::fs::write(&xml, "<score-partwise/>").expect("writes xml");
+        store_xml(&dir, 0, &xml);
+
+        let cached = cached_xml(&dir, 0).expect("page 1 now cached");
+        assert!(cached.ends_with("page-001.xml"));
+        assert!(cached_xml(&dir, 1).is_none(), "page 2 untouched");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

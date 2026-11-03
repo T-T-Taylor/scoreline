@@ -167,7 +167,15 @@ struct PartWalk {
 
 /// Parses MusicXML into note events, in ascending start-time order.
 pub fn notes_from_musicxml(xml: &str) -> Result<Vec<NoteEvent>, MusicXmlError> {
-    let document = roxmltree::Document::parse(xml)?;
+    // oemer (and MusicXML generally) emits a `<!DOCTYPE …>` declaration;
+    // roxmltree rejects DTDs unless explicitly allowed. Allowing it is
+    // safe here: roxmltree never fetches external entities, it just
+    // tolerates the declaration.
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..roxmltree::ParsingOptions::default()
+    };
+    let document = roxmltree::Document::parse_with_options(xml, options)?;
 
     // part id → (index, name), from <part-list>.
     let mut part_names: Vec<(String, Option<String>)> = Vec::new();
@@ -718,6 +726,27 @@ mod tests {
             notes_from_musicxml("<html><body>not a score</body></html>"),
             Err(MusicXmlError::NoParts)
         ));
+    }
+
+    #[test]
+    fn doctype_declaration_is_tolerated() {
+        // oemer (and MusicXML generally) leads with a Recordare DTD
+        // declaration; the parser must not reject the document for it.
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <!DOCTYPE score-partwise PUBLIC \
+             \"-//Recordare//DTD MusicXML 4.0 Partwise//EN\" \
+             \"http://www.musicxml.org/dtds/partwise.dtd\">\
+             <score-partwise version=\"4.0\"><part-list>\
+             <score-part id=\"P1\"><part-name>Piano</part-name></score-part>\
+             </part-list><part id=\"P1\"><measure number=\"1\">\
+             <attributes><divisions>4</divisions></attributes>\
+             {}</measure></part></score-partwise>",
+            note_xml("G", 4, 4, "")
+        );
+        let parsed = notes(&xml);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].pitch, 67);
     }
 
     #[test]

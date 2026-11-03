@@ -141,3 +141,60 @@ fn medley_transcribes_end_to_end() {
     );
     println!("transcribed {} notes over {span:.1}s", notes.len());
 }
+
+/// A full cache hit must serve the stored MusicXML without touching
+/// oemer. Proven by pre-seeding every page with a synthetic XML whose
+/// notes no OMR run would produce (a lone C4 per page) and checking the
+/// merged output comes back exactly — which also makes this the one
+/// end-to-end test that passes on machines *without* oemer installed.
+#[test]
+fn cached_omr_results_skip_transcription() {
+    let Some(medley) = medley_path() else {
+        return;
+    };
+    // pdfium is still needed to open and render the document.
+    let probe = std::env::temp_dir().join(format!("scoreline-omr-hit-probe-{}", std::process::id()));
+    std::fs::create_dir_all(&probe).expect("probe scratch");
+    if pdf::render_pages(&medley, 72, &probe).is_err() {
+        eprintln!("skipping: pdfium unavailable");
+        let _ = std::fs::remove_dir_all(&probe);
+        return;
+    }
+    let _ = std::fs::remove_dir_all(&probe);
+
+    let cache = std::env::temp_dir().join(format!("scoreline-omr-hit-{}", std::process::id()));
+    let key_dir = cache.join(scoreline_pdf_input::cache_key(&medley, 300));
+    std::fs::create_dir_all(&key_dir).expect("cache key dir");
+    for page in 1..=3 {
+        std::fs::write(
+            key_dir.join(format!("page-{page:03}.xml")),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <score-partwise version=\"4.0\"><part-list>\
+             <score-part id=\"P1\"><part-name>Piano</part-name></score-part>\
+             </part-list><part id=\"P1\"><measure number=\"1\">\
+             <attributes><divisions>4</divisions></attributes>\
+             <note><pitch><step>C</step><octave>4</octave></pitch>\
+             <duration>4</duration><type>quarter</type></note>\
+             <note><pitch><step>C</step><octave>4</octave></pitch>\
+             <duration>4</duration><type>quarter</type></note>\
+             </measure></part></score-partwise>",
+        )
+        .expect("seeds cache");
+    }
+
+    let options = TranscribeOptions {
+        cache_dir: Some(cache.clone()),
+        ..TranscribeOptions::default()
+    };
+    let notes = pdf_to_notes(&medley, &options).expect("cache-served transcription");
+
+    let _ = std::fs::remove_dir_all(&cache);
+
+    assert_eq!(notes.len(), 6, "two seeded notes per page, three pages");
+    let starts: Vec<f64> = notes.iter().map(|note| note.start_time).collect();
+    assert_eq!(starts, vec![0.0, 0.5, 1.0, 1.5, 2.0, 2.5], "pages merge sequentially");
+    assert!(
+        notes.iter().all(|note| note.pitch == 60),
+        "every note is the seeded C4 — oemer never ran"
+    );
+}
