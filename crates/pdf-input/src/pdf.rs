@@ -2,8 +2,9 @@
 //! PNG sized for OMR.
 //!
 //! pdfium-render dlopens `libpdfium.so` — it is never linked at build
-//! time, so the library is a runtime concern: put it on the loader path or
-//! point `SCORELINE_PDFIUM_LIB` at the file. Machines without it get
+//! time, so the library is a runtime concern: `SCORELINE_PDFIUM_LIB`
+//! wins, then a dev checkout's own copy under `testdata/lib`, then the
+//! loader path. Machines with none of those get
 //! [`PdfInputError::PdfiumUnavailable`].
 
 use std::path::{Path, PathBuf};
@@ -12,16 +13,50 @@ use pdfium_render::prelude::*;
 
 use crate::PdfInputError;
 
-/// Binds pdfium, preferring an explicit library file from
-/// `SCORELINE_PDFIUM_LIB`, then the system loader path.
+/// Binds pdfium, in order: an explicit library file from
+/// `SCORELINE_PDFIUM_LIB`, a dev checkout's own copy under
+/// `testdata/lib` (the workspace fixture, gitignored), then the system
+/// loader path.
 fn bind_pdfium() -> Result<Pdfium, PdfInputError> {
-    let bindings = match std::env::var("SCORELINE_PDFIUM_LIB") {
-        Ok(path) if !path.is_empty() => Pdfium::bind_to_library(&path),
-        _ => Pdfium::bind_to_system_library(),
-    };
-    bindings
+    match std::env::var("SCORELINE_PDFIUM_LIB") {
+        Ok(path) if !path.is_empty() => {
+            return Pdfium::bind_to_library(&path)
+                .map(Pdfium::new)
+                .map_err(|error| PdfInputError::PdfiumUnavailable(error.to_string()));
+        }
+        _ => {}
+    }
+    if let Some(dev) = dev_library() {
+        match Pdfium::bind_to_library(&dev).map(Pdfium::new) {
+            Ok(pdfium) => return Ok(pdfium),
+            Err(error) => eprintln!(
+                "scoreline-pdf-input: {dev:?} exists but won't load ({error}); trying the system loader"
+            ),
+        }
+    }
+    Pdfium::bind_to_system_library()
         .map(Pdfium::new)
         .map_err(|error| PdfInputError::PdfiumUnavailable(error.to_string()))
+}
+
+/// The dev checkout's pdfium copy: under the workspace's own
+/// `testdata/lib`, i.e. two ancestor directories above this crate's
+/// manifest dir. The path is baked in at build time and only *used*
+/// when the file exists at run time — shipped binaries built from a dev
+/// checkout simply fall through if the fixture isn't there.
+fn dev_library() -> Option<PathBuf> {
+    #[cfg(windows)]
+    const DEV_LIBRARY: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\..\\testdata\\lib\\pdfium.dll");
+    #[cfg(not(windows))]
+    const DEV_LIBRARY: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/lib/libpdfium.so");
+
+    if Path::new(DEV_LIBRARY).is_file() {
+        Some(PathBuf::from(DEV_LIBRARY))
+    } else {
+        None
+    }
 }
 
 /// Renders every page of `pdf_path` into PNGs inside `scratch`, sized to
