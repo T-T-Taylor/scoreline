@@ -174,26 +174,25 @@ composite — in one command:
 ```console
 $ scoreline score.pdf performance.mp4 --out annotated.mp4
 [1/4] transcribing sheet music (cold OMR cache: minutes per page)…
-      596 notes, score length 158.2s
+      596 notes, score length 118.8s
 [2/4] extracting audio features…
       48000 Hz, 204.3s, 19152 frames @ 10.7ms
 [3/4] aligning score to recording…
-      overall confidence 0.40
-      NOTE: below 0.5 — check that the recording is a performance of this score
+      overall confidence 0.50
 [4/4] composing overlay…
       wrote annotated.mp4 (1920×1080, 204.3s span, 6129 frames) — original audio passed through
 ```
 
 That run is real: the medley PDF against `Winter 1.mp4`, a performance
-~1.3× slower than the transcribed score — exactly the global tempo ratio
+~1.7× slower than the transcribed score — exactly the global tempo ratio
 the identity-scaled DTW band was built for. The warp comes out monotonic
 with a linear tempo drift, and the composed frames show notes striking
-the line where the music plays. The 0.40 *confidence number* is another
-matter: it is the cosine cost between binary score chroma and a real
-recording, which is inherently pessimistic — sub-bin semitone leakage in
-the low/mid register, sustain and decay smear, and OMR's own imperfect
-pitches all count against it. Treat confidence as a *comparative* signal
-for now; calibrating it for OMR'd scores is follow-up work.
+the line where the music plays. The 0.50 confidence figure is at the
+bar but still pessimistic — cosine cost between binary score chroma and
+a real recording, with sub-bin semitone leakage in the low/mid register,
+sustain and decay smear, and OMR's own imperfect pitches all counting
+against it. Treat confidence as a *comparative* signal for now;
+calibrating it for OMR'd scores is follow-up work.
 
 `align_diagnose` reports the alignment's shape — where the recording's
 music actually starts/ends (silence is all-zero chroma), shift and

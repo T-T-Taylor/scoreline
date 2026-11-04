@@ -154,11 +154,18 @@ fn transcribe_with_scratch(
         })?;
 
         let mut notes = musicxml::notes_from_musicxml(&xml)?;
+        // The page's own length, in its local times — captured before
+        // the page's notes are shifted, or the offset compounds into
+        // itself and every following page's timeline inflates.
+        let page_length = notes
+            .iter()
+            .map(|note| note.end_time)
+            .fold(0.0_f64, f64::max);
         for note in &mut notes {
             note.start_time += page_offset;
             note.end_time += page_offset;
         }
-        page_offset += notes.iter().map(|note| note.end_time).fold(0.0_f64, f64::max);
+        page_offset += page_length;
         merged.append(&mut notes);
     }
 
