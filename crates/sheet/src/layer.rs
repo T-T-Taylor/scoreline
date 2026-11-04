@@ -71,7 +71,7 @@ impl SheetLayer {
         staves_per_system: usize,
     ) -> Result<SheetLayer, SheetError> {
         let strip = build_strip(score, staves_per_system)?;
-        let scroll = ScrollMap::build(&strip.measures, &score.measures, timeline);
+        let scroll = ScrollMap::build(&strip.measures, timeline);
 
         // (score_start, pitch, track) → sheet row.
         let mut spot_of: std::collections::HashMap<(u64, u8, u16), usize> =
@@ -323,6 +323,7 @@ mod tests {
                 MeasureSpan { measure: 0, start_time: 0.0, duration: 4.0, length_q: 4.0 },
                 MeasureSpan { measure: 1, start_time: 4.0, duration: 4.0, length_q: 4.0 },
             ],
+            staves_per_system: 1,
         }
     }
 

@@ -99,6 +99,12 @@ const BARLINE_COVERAGE: f32 = 0.97;
 /// 2–4 px, final thick barline 8–12 px; braces are 15+ px and excluded).
 const BARLINE_MAX_WIDTH: f32 = 14.0;
 
+/// Two barline clusters whose centers sit within this many px are one
+/// barline: a dropout splitting a single stroke, or the two strokes of
+/// a double barline (final / repeat). Real measures run hundreds of px,
+/// so this can never fuse two distinct barlines.
+const BARLINE_MERGE_GAP: f32 = 20.0;
+
 /// Detects every staff system on a page image, top to bottom.
 pub fn detect_systems(image: &PageImage, staves_per_system: usize) -> Vec<System> {
     let staves_per_system = staves_per_system.max(1);
@@ -208,8 +214,7 @@ pub fn detect_systems(image: &PageImage, staves_per_system: usize) -> Vec<System
 }
 
 /// Detects barline columns for one system's row span.
-fn detect_barlines(image: &PageImage, top: f32, bottom: f32) -> Vec<f32> {
-    let width = image.width as usize;
+fn detect_barlines(image: &PageImage, top: f32, bottom: f32) -> Vec<f32> {    let width = image.width as usize;
     let y0 = top.round().max(0.0) as usize;
     let y1 = (bottom.round() as usize).min(image.height as usize);
     if y1 <= y0 + 4 {
@@ -228,29 +233,117 @@ fn detect_barlines(image: &PageImage, top: f32, bottom: f32) -> Vec<f32> {
         }
     }
 
-    // Cluster consecutive qualifying columns; keep thin ones.
-    let mut barlines = Vec::new();
-    let mut cluster: Vec<usize> = Vec::new();
+    // Cluster consecutive qualifying columns.
+    let mut clusters: Vec<(usize, usize)> = Vec::new(); // (first, last) inclusive
     for (x, count) in dark.iter().enumerate() {
         if *count >= need {
-            cluster.push(x);
-        } else if !cluster.is_empty() {
-            keep_barline(&cluster, &mut barlines);
-            cluster.clear();
+            match clusters.last_mut() {
+                Some(last) if last.1 + 1 == x => last.1 = x,
+                _ => clusters.push((x, x)),
+            }
         }
     }
-    keep_barline(&cluster, &mut barlines);
+
+    // A double barline (thin + thick: final or repeat) is two ink
+    // strokes a few px apart, and a dropout inside one stroke can split
+    // even a single barline. Merge clusters whose centers sit closer
+    // than one stroke-gap — real measures are never that narrow.
+    let mut bounds: Vec<(usize, usize)> = Vec::new(); // (first, last) columns
+    let mut fused: Vec<bool> = Vec::new(); // bounds extended by merging?
+    let center = |span: (usize, usize)| (span.0 + span.1) as f32 / 2.0;
+    for cluster in clusters {
+        if let Some(index) = bounds.len().checked_sub(1) {
+            if center(cluster) - center(bounds[index]) <= BARLINE_MERGE_GAP {
+                bounds[index].1 = cluster.1;
+                fused[index] = true;
+                continue;
+            }
+        }
+        bounds.push(cluster);
+        fused.push(false);
+    }
+
+    // Keep thin single strokes; fused spans stay even when wider than
+    // one stroke, since a fused double barline legitimately is.
+    let mut barlines = Vec::new();
+    for ((first, last), was_fused) in bounds.iter().zip(&fused) {
+        let width = (*last - *first + 1) as f32;
+        if *was_fused || width <= BARLINE_MAX_WIDTH {
+            barlines.push((*first + *last) as f32 / 2.0);
+        }
+    }
     barlines
 }
 
-fn keep_barline(cluster: &[usize], out: &mut Vec<f32>) {
-    if cluster.is_empty() {
-        return;
+/// Finds where the clef–key–time lead-in of a system's first measure
+/// ends: the first wide ink gap after the system's left edge, scanning
+/// ink that is *not* a staff line. Engravers leave the lead-in before
+/// the first notehead, so beat 1 does not sit at the barline — note
+/// spots in the first box spread from here instead.
+///
+/// Returns `from_x` unchanged when no qualifying gap appears before
+/// `to_x` (the box is all ink; no safe place to cut).
+pub fn lead_in_end(image: &PageImage, system: &System, from_x: f32, to_x: f32) -> f32 {
+    let width = image.width as usize;
+    let x0 = (from_x.round().max(0.0) as usize).min(width);
+    let x1 = (to_x.round() as usize).clamp(x0, width);
+    if x1 <= x0 + 4 {
+        return from_x;
     }
-    let width = (cluster[cluster.len() - 1] - cluster[0] + 1) as f32;
-    if width <= BARLINE_MAX_WIDTH {
-        out.push((cluster[0] as f32 + cluster[cluster.len() - 1] as f32) / 2.0);
+
+    // Staff-line rows to ignore (±1 for anti-aliasing), over the
+    // system's row span extended by two staff spaces past the outer
+    // lines — a treble clef's curl reaches above the top line, ledger
+    // notes reach below the bottom one.
+    let space = system.staves[0].space;
+    let reach = (2.0 * space).round() as usize;
+    let top = (system.staves[0].lines[0].round() as i64 - reach as i64)
+        .clamp(0, i64::from(image.height) - 1) as usize;
+    let bottom = (system.staves[system.staves.len() - 1].lines[4].round() as i64
+        + reach as i64)
+        .clamp(0, i64::from(image.height) - 1) as usize;
+    if bottom <= top + 4 {
+        return from_x;
     }
+    let mut is_line_row = vec![false; bottom - top + 1];
+    for staff in &system.staves {
+        for line in &staff.lines {
+            let row = line.round() as i64 - top as i64;
+            for offset in -1..=1 {
+                let row = row + offset;
+                if (0..is_line_row.len() as i64).contains(&row) {
+                    is_line_row[row as usize] = true;
+                }
+            }
+        }
+    }
+
+    // Column profile: any ink outside the staff lines.
+    let dark = |x: usize| -> bool {
+        (top..=bottom).any(|y| {
+            !is_line_row[y - top] && is_dark(&image.rgba, width, x, y)
+        })
+    };
+
+    // Walk the glyph clusters; the first gap wider than one staff
+    // space ends the lead-in. In practice this cuts after the brace
+    // (its waist is the brace's rightmost ink) — a coarse cut, since
+    // clef/key gaps are similar widths; refining needs symbol
+    // classification, so the first box's notes keep a modest leftward
+    // bias.
+    let gap_allow = system.staves[0].space;
+    let mut last_ink: Option<usize> = None;
+    for x in x0..x1 {
+        if dark(x) {
+            if let Some(previous) = last_ink {
+                if x - previous > gap_allow as usize {
+                    return (previous + x) as f32 / 2.0;
+                }
+            }
+            last_ink = Some(x);
+        }
+    }
+    from_x
 }
 
 fn flush_cluster(cluster: &mut Vec<usize>, out: &mut Vec<f32>) {
@@ -395,6 +488,89 @@ mod tests {
         let systems = detect_systems(&image, 1);
         assert_eq!(systems.len(), 4, "each staff its own system: {systems:?}");
         assert!(systems.iter().all(|system| system.staves.len() == 1));
+    }
+
+    #[test]
+    fn lead_in_ends_at_the_first_wide_gap() {
+        // Clef-ish ink hugging the left edge, a key-signature blob,
+        // then a wide gap before the first notehead.
+        let image = synthetic_page(1, 2);
+        let width = image.width as usize;
+        let mut rgba = image.rgba.clone();
+        let fill = |x: usize, y: usize, rgba: &mut [u8]| {
+            let index = (y * width + x) * 4;
+            rgba[index] = 20;
+            rgba[index + 1] = 20;
+            rgba[index + 2] = 20;
+        };
+        // System 1 spans rows 120..256; staves' line rows near 120..168
+        // and 160..208 (pitched 40px apart). Ink between the lines:
+        for y in 122..256 {
+            if y % 12 < 5 {
+                continue; // leave the staff-line neighborhood alone
+            }
+            for x in 50..60 {
+                fill(x, y, &mut rgba); // clef-ish
+            }
+            for x in 70..76 {
+                fill(x, y, &mut rgba); // key-ish
+            }
+            // notehead at 120..130, after a ~44px gap
+            for x in 120..130 {
+                fill(x, y, &mut rgba);
+            }
+        }
+        let inked = PageImage { width: image.width, height: image.height, rgba };
+        let systems = detect_systems(&inked, 2);
+        assert_eq!(systems.len(), 1);
+        let system = &systems[0];
+        let end = super::lead_in_end(&inked, system, 40.0, 140.0);
+        assert!(
+            (94.0..120.0).contains(&end),
+            "lead-in must end in the gap before the notehead: {end}"
+        );
+    }
+
+    #[test]
+    fn a_split_double_barline_fuses_into_one() {
+        // A final double barline (thin stroke, 3-px gap, thick stroke)
+        // drawn as two clusters — as engravers print it, and as a
+        // dropout would split it.
+        let image = synthetic_page(1, 2);
+        let width = image.width as usize;
+        let mut rgba = image.rgba.clone();
+        let fill = |x: usize, y: usize, rgba: &mut [u8]| {
+            let index = (y * width + x) * 4;
+            rgba[index] = 20;
+            rgba[index + 1] = 20;
+            rgba[index + 2] = 20;
+        };
+        // Between the last two real barlines (at 140 and 240): thin
+        // stroke at 190, thick stroke at 205–210, over the system's
+        // full row span (120..256).
+        for y in 120..256 {
+            fill(190, y, &mut rgba);
+            for x in 205..211 {
+                fill(x, y, &mut rgba);
+            }
+        }
+        let systems = detect_systems(&PageImage { width: image.width, height: image.height, rgba }, 2);
+        assert_eq!(systems.len(), 1);
+        let barlines: Vec<f32> = systems[0]
+            .barlines
+            .iter()
+            .copied()
+            .filter(|x| *x > 150.0 && *x < 230.0)
+            .collect();
+        assert_eq!(
+            barlines.len(),
+            1,
+            "thin+thick 15 px apart must fuse: {barlines:?}"
+        );
+        assert!(
+            (barlines[0] - 200.0).abs() <= 1.0,
+            "fused center spans both strokes: {barlines:?}"
+        );
     }
 
     #[test]

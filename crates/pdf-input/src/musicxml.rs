@@ -89,6 +89,9 @@ pub struct ParsedScore {
     pub sheet: Vec<SheetNoteMeta>,
     /// The page's measures in order, with their local timing spans.
     pub measures: Vec<MeasureSpan>,
+    /// The most staves any `<attributes>` declared on the page — the
+    /// staves-per-system count the sheet view groups staff lines by.
+    pub staves: usize,
 }
 
 /// The MIDI pitch class numbers for `<step>` letters (C = 0).
@@ -261,6 +264,8 @@ struct PartWalk {
     measure_max_q: f64,
     /// The clef governing each staff (0-based index), as last declared.
     clefs: Vec<Option<Clef>>,
+    /// The largest `<staves>` count seen so far in this part.
+    staves: usize,
 }
 
 /// A `<clef>` as far as staff placement cares: sign, line, and octave
@@ -355,6 +360,7 @@ pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
     let mut tempos: Vec<TempoChange> = Vec::new();
     let mut raw: Vec<RawNote> = Vec::new();
     let mut raw_measures: Vec<RawMeasure> = Vec::new();
+    let mut max_staves = 1_usize;
 
     for (part_index, part) in parts.iter().enumerate() {
         let part_id = part.attribute("id").unwrap_or_default();
@@ -374,6 +380,7 @@ pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
             measure_start_q: 0.0,
             measure_max_q: 0.0,
             clefs: Vec::new(),
+            staves: 1,
         };
 
         for measure in part.children().filter(|node| node.tag_name().name() == "measure") {
@@ -388,6 +395,12 @@ pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
                             .filter(|divisions| *divisions > 0.0)
                         {
                             walk.divisions = divisions;
+                        }
+                        if let Some(staves) = child_text(element, "staves")
+                            .and_then(|text| text.trim().parse::<usize>().ok())
+                            .filter(|staves| *staves > 0)
+                        {
+                            walk.staves = walk.staves.max(staves);
                         }
                         // Clefs govern where written pitches sit on staff
                         // lines; later parts reuse the walk's table.
@@ -474,6 +487,7 @@ pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
         if let Some(note) = walk.open_tie.take() {
             raw.push(note);
         }
+        max_staves = max_staves.max(walk.staves);
     }
 
     tempos.sort_by(|a, b| a.quarters.partial_cmp(&b.quarters).unwrap_or(std::cmp::Ordering::Equal));
@@ -537,6 +551,7 @@ pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
         notes: pairs.iter().map(|(note, _)| note.clone()).collect(),
         sheet: pairs.into_iter().map(|(_, meta)| meta).collect(),
         measures,
+        staves: max_staves,
     })
 }
 

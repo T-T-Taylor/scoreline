@@ -142,6 +142,9 @@ pub struct TranscribedScore {
     /// (`measure` ids are global here; page-local in
     /// [`PageTranscription::measures`]).
     pub measures: Vec<MeasureSpan>,
+    /// The most staves per system any page declared (`<staves>`) — how
+    /// the sheet view groups detected staff lines into systems.
+    pub staves_per_system: usize,
 }
 
 /// Transcribes the whole PDF: render → OMR per page → MusicXML → notes,
@@ -216,6 +219,8 @@ fn transcribe_with_scratch(
     let mut page_offset = 0.0_f64;
     // Measures renumber across pages (pages restart at 0).
     let mut measure_offset = 0_u32;
+    // Staves per system: the widest declaration across pages.
+    let mut staves_per_system = 1_usize;
 
     for (page, image_path) in images.iter().enumerate() {
         let xml_path = match cache_dir.as_deref().and_then(|dir| cached_xml(dir, page)) {
@@ -245,6 +250,7 @@ fn transcribe_with_scratch(
             .iter()
             .map(|note| note.end_time)
             .fold(0.0_f64, f64::max);
+        staves_per_system = staves_per_system.max(parsed.staves);
 
         let mut page_notes = parsed.notes;
         let mut page_sheet = parsed.sheet;
@@ -303,6 +309,7 @@ fn transcribe_with_scratch(
         sheet: merged.iter().map(|(_, meta)| *meta).collect(),
         pages,
         measures,
+        staves_per_system,
     })
 }
 

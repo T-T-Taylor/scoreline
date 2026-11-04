@@ -18,7 +18,7 @@ use image::{imageops, Rgba, RgbaImage};
 use scoreline_core::SheetNoteMeta;
 use scoreline_pdf_input::{PageImage, TranscribedScore};
 
-use crate::detect::{detect_systems, Staff, System};
+use crate::detect::{detect_systems, lead_in_end, Staff, System};
 
 /// What the strip builder can fail with.
 #[derive(Debug, thiserror::Error)]
@@ -35,15 +35,39 @@ pub enum SheetError {
     MissingPageImage(usize),
 }
 
-/// One measure's box on the strip, in strip pixels.
+/// One measure box on the strip, in strip pixels — a *segment* of a
+/// measure when oemer merged printed measures into one (a 9-quarter
+/// measure spanning three printed boxes).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeasureBox {
-    /// Global measure id (matches `MeasureSpan::measure` on the
-    /// transcribed score's merged measure list).
+    /// Global measure id this box belongs to (matches
+    /// `MeasureSpan::measure` on the transcribed score's merged
+    /// measure list).
     pub measure: u32,
-    /// Left edge — the barline the measure starts after.
+    /// Left edge — the barline the box starts after.
     pub x0: f32,
-    /// Right edge — the barline the measure ends at.
+    /// Right edge — the barline the box ends at.
+    pub x1: f32,
+    /// Score-clock time where this box's ink begins sounding (this
+    /// segment's start, not the whole measure's).
+    pub score_start: f64,
+    /// Score-clock time where this box's segment ends.
+    pub score_end: f64,
+}
+
+/// One measure's box run on the strip: where its printed span lives
+/// and which system holds it. Note placement interpolates across the
+/// run by beat fraction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeasureRun {
+    /// Global measure id.
+    pub measure: u32,
+    /// Index of the holding system within its page.
+    pub system: usize,
+    /// Run extent in strip pixels (`x0` of the first box, `x1` of the
+    /// last; equal when the measure got no box of its own — its notes
+    /// collapse onto the shared barline).
+    pub x0: f32,
     pub x1: f32,
 }
 
@@ -73,8 +97,12 @@ pub struct SheetStrip {
     pub width: u32,
     /// Strip height (the uniform band height), px.
     pub height: u32,
-    /// Every measure box, left-to-right (also the scroll anchors).
+    /// Every measure box segment, left-to-right — the scroll anchors,
+    /// each carrying its score-time window.
     pub measures: Vec<MeasureBox>,
+    /// One run per score measure (same order/ids as the merged
+    /// measure list): where that measure's boxes live on the strip.
+    pub measure_runs: Vec<MeasureRun>,
     /// Per input [`SheetNoteMeta`] (1:1 with the transcribed score's
     /// `sheet` list): the note's spot, or `None` when detection
     /// couldn't place its measure.
@@ -83,12 +111,10 @@ pub struct SheetStrip {
     pub skipped_notes: usize,
 }
 
-/// Where one system's band landed on the strip.
+/// Where one system's band landed on the strip. Systems are indexed
+/// globally: page by page, in detection order within the page.
 #[derive(Debug, Clone, Copy)]
 struct Placement {
-    page: usize,
-    /// Index into that page's detected systems.
-    system: usize,
     /// Strip x of the band's left edge.
     x_offset: f32,
     /// First band row (page image y the band was cropped from).
@@ -138,7 +164,7 @@ pub fn build_strip(
     let mut total_width = MARGIN * 2;
     for (page, systems) in page_systems.iter().enumerate() {
         let image = score.pages[page].image.as_ref().expect("checked above");
-        for (system_index, system) in systems.iter().enumerate() {
+        for system in systems.iter() {
             let y0 = (system.band_top.round() as i64).clamp(0, i64::from(image.height) - 1) as u32;
             let y1 = (system.band_bottom.round() as i64)
                 .clamp(i64::from(y0) + 1, i64::from(image.height)) as u32;
@@ -149,8 +175,6 @@ pub fn build_strip(
             let resized =
                 imageops::resize(&band, scaled_width, band_height, imageops::FilterType::Triangle);
             placements.push(Placement {
-                page,
-                system: system_index,
                 x_offset: total_width as f32,
                 band_top: system.band_top,
                 sx,
@@ -167,36 +191,135 @@ pub fn build_strip(
         imageops::overlay(&mut canvas, band, placement.x_offset.round() as i64, 0);
     }
 
-    // Pass 3: measure boxes. Global ids follow detection order —
-    // page by page, system by system, box by box.
+    // Pass 3: measure boxes reconciled with the score's measures.
+    //
+    // Detection boxes are geometry ground truth; oemer's measures are
+    // time ground truth. The counts disagree because oemer merges
+    // printed measures when it can't see a barline (a 9-quarter entry
+    // spanning three printed boxes), so each page's boxes are
+    // distributed across that page's measures proportionally to
+    // measure duration, and every box inherits its segment's
+    // score-time window. Scroll anchors stay consistent with the note
+    // clock even where a barline was missed.
     let mut measures: Vec<MeasureBox> = Vec::new();
-    let mut measure_id = 0_u32;
-    for placement in &placements {
-        let system = &page_systems[placement.page][placement.system];
-        for (left, right) in system.measure_boxes() {
-            measures.push(MeasureBox {
-                measure: measure_id,
-                x0: placement.x_offset + left * placement.sx,
-                x1: placement.x_offset + right * placement.sx,
-            });
-            measure_id += 1;
-        }
-    }
+    let mut measure_runs: Vec<MeasureRun> = Vec::new();
+    let mut measure_offsets: Vec<u32> = Vec::with_capacity(score.pages.len() + 1);
+    let mut measure_offset = 0_u32;
+    let mut placement_base = 0_usize;
+    for (page, systems) in page_systems.iter().enumerate() {
+        measure_offsets.push(measure_offset);
+        let spans = &score.pages[page].measures;
 
-    // Pass 4: note spots. Global ids are assigned in the exact same
-    // order the notes' pages/systems/boxes are walked, so a note's box
-    // is `measures[id_base + boxes_before + local_box]` by construction.
+        // Page-local box geometry (strip pixels) and each box's system.
+        // The system's first box is inset past the clef–key–time
+        // lead-in, so its notes spread from the first notehead's
+        // neighborhood instead of the brace.
+        let image = score.pages[page].image.as_ref().expect("checked above");
+        let mut boxes: Vec<(f32, f32)> = Vec::new();
+        let mut system_of: Vec<usize> = Vec::new();
+        for (system_index, system) in systems.iter().enumerate() {
+            let placement = &placements[placement_base + system_index];
+            for (box_index, (left, right)) in system.measure_boxes().into_iter().enumerate() {
+                let mut left_page = left;
+                if box_index == 0 {
+                    // Page coords in, page coords out; scaled below.
+                    left_page = lead_in_end(image, system, left, right);
+                }
+                boxes.push((
+                    placement.x_offset + left_page * placement.sx,
+                    placement.x_offset + right * placement.sx,
+                ));
+                system_of.push(system_index);
+            }
+        }
+        let count = boxes.len();
+
+        // Box boundaries per measure: proportional to measure duration,
+        // monotone, and the last measure always runs to the page's
+        // final box. Each measure claims at least one box when any
+        // remain — a short pickup measure rounds to zero boxes
+        // otherwise, and its notes collapse onto the system's brace.
+        let total: f64 = spans.iter().map(|span| span.duration).sum();
+        let mut boundary: Vec<usize> = Vec::with_capacity(spans.len() + 1);
+        let mut cum = 0.0_f64;
+        boundary.push(0);
+        for span in spans {
+            cum += span.duration;
+            let next = if total > 0.0 {
+                (cum / total * count as f64).round() as usize
+            } else {
+                ((boundary.len() as f64) / spans.len().max(1) as f64 * count as f64).round()
+                    as usize
+            };
+            let previous = *boundary.last().expect("seeded");
+            boundary.push((next.max(previous + 1)).min(count));
+        }
+        if let Some(last) = boundary.last_mut() {
+            *last = count;
+        }
+
+        for (local, span) in spans.iter().enumerate() {
+            let (first, last) = (boundary[local], boundary[local + 1]);
+            let (run_x0, run_x1) = if first < last {
+                (boxes[first].0, boxes[last - 1].1)
+            } else if first < count {
+                // No box of its own: collapse onto the shared barline.
+                (boxes[first].0, boxes[first].0)
+            } else {
+                boxes.last().map_or((0.0, 0.0), |box_| (box_.1, box_.1))
+            };
+            measure_runs.push(MeasureRun {
+                measure: measure_offset + span.measure,
+                system: system_of.get(first).copied().unwrap_or(0),
+                x0: run_x0,
+                x1: run_x1,
+            });
+
+            // The measure's boxes, each carrying its slice of the
+            // measure's score-time window, weighted by box width.
+            if first < last {
+                let run_width: f32 =
+                    boxes[first..last].iter().map(|(x0, x1)| x1 - x0).sum();
+                let mut before = 0.0_f32;
+                for (x0, x1) in &boxes[first..last] {
+                    let width = x1 - x0;
+                    let f0 = if run_width > 0.0 { before / run_width } else { 0.0 };
+                    before += width;
+                    let f1 = if run_width > 0.0 { before / run_width } else { 1.0 };
+                    measures.push(MeasureBox {
+                        measure: measure_offset + span.measure,
+                        x0: *x0,
+                        x1: *x1,
+                        score_start: span.start_time + f64::from(f0) * span.duration,
+                        score_end: span.start_time + f64::from(f1) * span.duration,
+                    });
+                }
+            }
+        }
+
+        measure_offset += spans.len() as u32;
+        placement_base += systems.len();
+    }
+    measure_offsets.push(measure_offset);
+
+    // Pass 4: note spots.
     let mut notes: Vec<Option<NoteSpot>> = Vec::with_capacity(score.sheet.len());
     let mut skipped = 0_usize;
     for (index, meta) in score.sheet.iter().enumerate() {
-        let spot = place_note(meta, &page_systems, &placements, &measures)
-            .map(|(x, y, space)| NoteSpot {
-                x,
-                y,
-                half_w: space * BOX_HALF_WIDTH_SPACES,
-                half_h: space * BOX_HALF_HEIGHT_SPACES,
-                track: score.notes.get(index).map_or(0, |note| note.track),
-            });
+        let spot = place_note(
+            meta,
+            &measure_runs,
+            &page_systems,
+            &placements,
+            &measure_offsets,
+        )
+        .map(|(x, y, space)| NoteSpot {
+            x,
+            y,
+            half_w: space * BOX_HALF_WIDTH_SPACES,
+            half_h: space * BOX_HALF_HEIGHT_SPACES,
+            track: score.notes.get(index).map_or(0, |note| note.track),
+        });
         if spot.is_none() {
             skipped += 1;
         }
@@ -208,68 +331,52 @@ pub fn build_strip(
         width: total_width,
         height: band_height,
         measures,
+        measure_runs,
         notes,
         skipped_notes: skipped,
     })
 }
 
-/// Total measure boxes detected on a page — that page's slice of the
-/// global id space.
-fn page_box_count(page_systems: &[Vec<System>], page: usize) -> usize {
-    page_systems
-        .get(page)
-        .map_or(0, |systems| systems.iter().map(|s| s.measure_boxes().len()).sum())
-}
-
-/// Resolves one note's (page, measure) → system → box → strip pixels.
-/// Returns `(x, y, scaled staff space)` or `None` when the measure's
-/// box wasn't detected.
+/// Resolves one note's strip pixels: its measure's run gives x (beat
+/// fraction across the run — merged measures span several boxes), the
+/// holding system gives y. Returns `(x, y, scaled staff space)` or
+/// `None` when the measure got no run (page without reconciliation).
 fn place_note(
     meta: &SheetNoteMeta,
+    runs: &[MeasureRun],
     page_systems: &[Vec<System>],
     placements: &[Placement],
-    measures: &[MeasureBox],
+    measure_offsets: &[u32],
 ) -> Option<(f32, f32, f32)> {
     let page = meta.page as usize;
+    let id = measure_offsets.get(page).copied()? + meta.measure;
+    let run = runs
+        .binary_search_by(|run| run.measure.cmp(&id))
+        .ok()
+        .and_then(|index| runs.get(index))?;
+
+    // x: the beat fraction across the run (already strip pixels).
+    let frac = if meta.measure_len_q > 0.0 {
+        (meta.position_q / meta.measure_len_q).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let x = run.x0 + frac * (run.x1 - run.x0);
+
+    // y: the written pitch against the staff's line rows, in band
+    // coordinates and scaled into the strip.
     let systems = page_systems.get(page)?;
+    let system = systems.get(run.system)?;
+    let placement_base: usize = (0..page).map(|p| page_systems[p].len()).sum();
+    let placement = placements.get(placement_base + run.system)?;
+    let staff = staff_of_system(system, meta.staff);
+    let bottom_row = staff.lines[4] - placement.band_top;
+    let top_row = staff.lines[0] - placement.band_top;
+    let space = ((bottom_row - top_row) / 4.0).max(1.0) * placement.sy;
+    let steps = i32::from(meta.diatonic()) - i32::from(meta.bottom_line_diatonic);
+    let y = bottom_row * placement.sy - (steps as f32) * space / 2.0;
 
-    // Global id where this page's boxes start, and where this page's
-    // band placements start (both accumulate in page order).
-    let id_base: usize = (0..page).map(|p| page_box_count(page_systems, p)).sum();
-    let placement_base: usize = (0..page).map(|p| page_systems.get(p).map_or(0, Vec::len)).sum();
-
-    // The system holding this measure, by cumulative box count.
-    let mut boxes_before = 0_usize;
-    for (system_index, system) in systems.iter().enumerate() {
-        let count = system.measure_boxes().len();
-        if (meta.measure as usize) < boxes_before + count {
-            let local_box = meta.measure as usize - boxes_before;
-            let measure_box = measures.get(id_base + boxes_before + local_box)?;
-
-            // x: the beat fraction across the measure's box (already in
-            // strip pixels).
-            let frac = if meta.measure_len_q > 0.0 {
-                (meta.position_q / meta.measure_len_q).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let x = measure_box.x0 + frac * (measure_box.x1 - measure_box.x0);
-
-            // y: the written pitch against the staff's line rows, in
-            // band coordinates and scaled into the strip.
-            let placement = placements.get(placement_base + system_index)?;
-            let staff = staff_of_system(system, meta.staff);
-            let bottom_row = staff.lines[4] - placement.band_top;
-            let top_row = staff.lines[0] - placement.band_top;
-            let space = ((bottom_row - top_row) / 4.0).max(1.0) * placement.sy;
-            let steps = i32::from(meta.diatonic()) - i32::from(meta.bottom_line_diatonic);
-            let y = bottom_row * placement.sy - (steps as f32) * space / 2.0;
-
-            return Some((x, y, space));
-        }
-        boxes_before += count;
-    }
-    None
+    Some((x, y, space))
 }
 
 /// The staff a meta's `staff` number names, clamped into the system.
