@@ -1,0 +1,13 @@
+[package]
+name = "scoreline-sheet"
+description = "The sheet-scroll view: detects staff systems and measures on page images, re-flows them into one long scrolling strip, and draws highlighted playback over it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+scoreline-core = { workspace = true }
+scoreline-pdf-input = { workspace = true }
+image = { workspace = true }
+thiserror = { workspace = true }

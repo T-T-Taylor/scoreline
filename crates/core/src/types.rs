@@ -35,6 +35,72 @@ impl NoteEvent {
     }
 }
 
+/// Where one transcribed note lives on the printed page.
+///
+/// A 1:1 sidecar to [`NoteEvent`] (same order, same content notes) that
+/// carries the written-music facts the sheet-scroll view needs to place
+/// the note's highlight on the re-flowed staff strip: which page, which
+/// measure of that page, which staff, and the *written* pitch (diatonic
+/// step + accidental + octave, before transposition into MIDI order).
+///
+/// `position_q` is the note's start inside its measure, measured in
+/// quarter notes from the barline; `measure_len_q` is that measure's
+/// written length in the same units. The fraction
+/// `position_q / measure_len_q` is what scroll geometry keys on — it's
+/// independent of tempo, divisions, and mid-score `<divisions>` changes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SheetNoteMeta {
+    /// Zero-based page of the score the note was printed on.
+    pub page: u16,
+    /// Zero-based measure index *within that page* (pages restart the
+    /// count; [`MeasureSpan::measure`] numbers them page-locally too).
+    pub measure: u32,
+    /// One-based MusicXML staff number; staff 1 is the top staff of the
+    /// system (treble on a piano grand staff), staff 2 the bottom.
+    pub staff: u8,
+    /// Diatonic step, 0 = C through 6 = B.
+    pub step: u8,
+    /// Written accidental (-2 double flat … 2 double sharp). Never shifts
+    /// the note's staff position — only its sounding pitch.
+    pub alter: i8,
+    /// Written octave (C4 = middle C, MusicXML numbering).
+    pub octave: i8,
+    /// The staff the note was read with: diatonic index of that staff's
+    /// bottom line as drawn (`octave × 7 + step`, where C4 = 28). Root
+    /// position notes are placed above it from here, so a mid-score clef
+    /// change is carried by the notes instead of special geometry.
+    pub bottom_line_diatonic: i16,
+    /// Note start inside the measure, in quarter notes.
+    pub position_q: f32,
+    /// The measure's written length, in quarter notes. > 0 so the
+    /// position fraction always divides.
+    pub measure_len_q: f32,
+}
+
+impl SheetNoteMeta {
+    /// Diatonic index of the written pitch (`octave × 7 + step`, C4 = 28):
+    /// one step per line/space of the staff.
+    pub fn diatonic(&self) -> i16 {
+        i16::from(self.octave) * 7 + i16::from(self.step)
+    }
+}
+
+/// One measure's timing span, as written on a page (before any
+/// cross-page offsetting). Scroll anchors: each measure's box on the
+/// staff strip pairs with its start time.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MeasureSpan {
+    /// Zero-based measure index within its page.
+    pub measure: u32,
+    /// Measure start, seconds on the page's local clock.
+    pub start_time: f64,
+    /// Written duration, seconds on the same clock (from the notes'
+    /// actual cursor advance, so pickup measures come out short).
+    pub duration: f64,
+    /// Written length in quarter notes (divisions-independent x basis).
+    pub length_q: f32,
+}
+
 /// A note event *after* alignment to the artist's actual audio recording.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlignedNoteEvent {

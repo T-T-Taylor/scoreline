@@ -33,6 +33,7 @@ scoreline-render = { path = "crates/render" }
 scoreline-video-io = { path = "crates/video-io" }
 scoreline-compositing = { path = "crates/compositing" }
 scoreline-pdf-input = { path = "crates/pdf-input" }
+scoreline-sheet = { path = "crates/sheet" }
 scoreline-alignment = { path = "crates/alignment" }
 scoreline-preview = { path = "crates/preview" }
 scoreline-cli = { path = "crates/cli" }

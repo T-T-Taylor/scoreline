@@ -31,7 +31,7 @@ pub mod pdf;
 
 use std::path::{Path, PathBuf};
 
-use scoreline_core::NoteEvent;
+use scoreline_core::{MeasureSpan, NoteEvent, SheetNoteMeta};
 
 use crate::musicxml::MusicXmlError;
 use pdfium_render::prelude::PdfiumError;
@@ -48,6 +48,9 @@ pub enum PdfInputError {
     /// pdfium refused to open or render the document.
     #[error("pdf error: {0}")]
     Pdf(#[from] PdfiumError),
+    /// A rendered page image couldn't be decoded back to pixels.
+    #[error("page image: {0}")]
+    Image(String),
     /// The `oemer` command isn't installed (or isn't on `PATH`).
     /// `pip install oemer` provides it.
     #[error("oemer OMR tool unavailable: {0}")]
@@ -95,6 +98,52 @@ impl Default for TranscribeOptions {
     }
 }
 
+/// A rasterized score page: the pixels the sheet-scroll view composes
+/// from, in RGBA8 (row-major, 4 bytes per pixel).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageImage {
+    /// Image width, px.
+    pub width: u32,
+    /// Image height, px.
+    pub height: u32,
+    /// RGBA8 pixels, `width × height × 4` bytes.
+    pub rgba: Vec<u8>,
+}
+
+/// One transcribed page: its raster image, the notes it contributed
+/// (already shifted onto the score's timeline), their sheet-geometry
+/// sidecar, and the page's own measure spans.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageTranscription {
+    /// The rendered page (loaded only when the caller collects pages —
+    /// see [`transcribe_score`]).
+    pub image: Option<PageImage>,
+    /// This page's notes on the score timeline (not page-local).
+    pub notes: Vec<NoteEvent>,
+    /// Sheet placement, 1:1 with [`PageTranscription::notes`]. Measures
+    /// and staff numbers are page-local; `page` is filled in.
+    pub sheet: Vec<SheetNoteMeta>,
+    /// This page's measures, on the page's local clock.
+    pub measures: Vec<MeasureSpan>,
+}
+
+/// A fully transcribed PDF: merged notes for alignment, plus everything
+/// the sheet-scroll view needs to rebuild the printed music as one long
+/// staff strip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscribedScore {
+    /// All pages' notes merged on the score timeline, sorted by start.
+    pub notes: Vec<NoteEvent>,
+    /// Sheet placement, 1:1 with [`TranscribedScore::notes`].
+    pub sheet: Vec<SheetNoteMeta>,
+    /// Per-page transcriptions, in page order.
+    pub pages: Vec<PageTranscription>,
+    /// Every measure of the score, in order, on the merged timeline
+    /// (`measure` ids are global here; page-local in
+    /// [`PageTranscription::measures`]).
+    pub measures: Vec<MeasureSpan>,
+}
+
 /// Transcribes the whole PDF: render → OMR per page → MusicXML → notes,
 /// merged sequentially in page order. See the crate docs for the
 /// runtime-optional dependency model.
@@ -110,20 +159,46 @@ pub fn pdf_to_notes(
         PdfInputError::OmerUnavailable(format!("can't create scratch dir: {error}"))
     })?;
 
-    let result = transcribe_with_scratch(pdf_path, options, &scratch);
+    let result = transcribe_with_scratch(pdf_path, options, &scratch, false);
 
     // Best-effort cleanup; leftover temp files are harmless.
+    let _ = std::fs::remove_dir_all(&scratch);
+    result.map(|score| score.notes)
+}
+
+/// Like [`pdf_to_notes`], but keeps everything: the page images the
+/// sheet-scroll view re-flows, the per-note sheet-geometry sidecar, and
+/// the measure spans that anchor scrolling. Page images are loaded into
+/// memory (roughly `dpi² × A4 × 4` bytes per page — ~100 MB for three
+/// 300-DPI pages), so notes-only callers should stick to
+/// [`pdf_to_notes`].
+pub fn transcribe_score(
+    pdf_path: impl AsRef<Path>,
+    options: &TranscribeOptions,
+) -> Result<TranscribedScore, PdfInputError> {
+    let pdf_path = pdf_path.as_ref();
+
+    let scratch = std::env::temp_dir()
+        .join(format!("scoreline-omr-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).map_err(|error| {
+        PdfInputError::OmerUnavailable(format!("can't create scratch dir: {error}"))
+    })?;
+
+    let result = transcribe_with_scratch(pdf_path, options, &scratch, true);
+
     let _ = std::fs::remove_dir_all(&scratch);
     result
 }
 
 /// The pipeline proper, against a caller-provided scratch directory so
-/// tests can inspect the intermediates.
+/// tests can inspect the intermediates. `collect_images` decides whether
+/// page pixels are kept in the result (see [`transcribe_score`]).
 fn transcribe_with_scratch(
     pdf_path: &Path,
     options: &TranscribeOptions,
     scratch: &Path,
-) -> Result<Vec<NoteEvent>, PdfInputError> {
+    collect_images: bool,
+) -> Result<TranscribedScore, PdfInputError> {
     let images = pdf::render_pages(pdf_path, options.dpi, scratch)?;
 
     // The per-page cache directory for this exact PDF at this exact DPI.
@@ -132,14 +207,21 @@ fn transcribe_with_scratch(
         .as_ref()
         .map(|dir| dir.join(cache_key(pdf_path, options.dpi)));
 
-    let mut merged = Vec::new();
+    // Notes and their sheet metas move as one list — every sort below
+    // must sort the pairs, or the sidecar desyncs from its notes.
+    let mut merged: Vec<(NoteEvent, SheetNoteMeta)> = Vec::new();
+    let mut pages: Vec<PageTranscription> = Vec::with_capacity(images.len());
+    let mut measures: Vec<MeasureSpan> = Vec::new();
     // Where the next page's timeline begins: the previous page's last end.
     let mut page_offset = 0.0_f64;
-    for (page, image) in images.iter().enumerate() {
+    // Measures renumber across pages (pages restart at 0).
+    let mut measure_offset = 0_u32;
+
+    for (page, image_path) in images.iter().enumerate() {
         let xml_path = match cache_dir.as_deref().and_then(|dir| cached_xml(dir, page)) {
             Some(cached) => cached,
             None => {
-                let xml_path = omr::transcribe_page(image, page, scratch, options.deskew)?;
+                let xml_path = omr::transcribe_page(image_path, page, scratch, options.deskew)?;
                 if let Some(dir) = &cache_dir {
                     store_xml(dir, page, &xml_path);
                 }
@@ -153,29 +235,75 @@ fn transcribe_with_scratch(
             }
         })?;
 
-        let mut notes = musicxml::notes_from_musicxml(&xml)?;
+        let parsed = musicxml::parse_musicxml(&xml)?;
+
         // The page's own length, in its local times — captured before
         // the page's notes are shifted, or the offset compounds into
         // itself and every following page's timeline inflates.
-        let page_length = notes
+        let page_length = parsed
+            .notes
             .iter()
             .map(|note| note.end_time)
             .fold(0.0_f64, f64::max);
-        for note in &mut notes {
+
+        let mut page_notes = parsed.notes;
+        let mut page_sheet = parsed.sheet;
+        for (note, meta) in page_notes.iter_mut().zip(&mut page_sheet) {
             note.start_time += page_offset;
             note.end_time += page_offset;
+            meta.page = page as u16;
         }
+
+        let mut page_measures = parsed.measures;
+        for span in &mut page_measures {
+            let global = MeasureSpan {
+                measure: span.measure + measure_offset,
+                start_time: span.start_time + page_offset,
+                duration: span.duration,
+                length_q: span.length_q,
+            };
+            measures.push(global);
+        }
+        measure_offset += page_measures.len() as u32;
+
+        let image = if collect_images {
+            let decoded = image::open(image_path).map_err(|error| {
+                PdfInputError::Image(format!("can't decode page {}: {error}", page + 1))
+            })?;
+            let rgba = decoded.to_rgba8();
+            Some(PageImage {
+                width: rgba.width(),
+                height: rgba.height(),
+                rgba: rgba.into_raw(),
+            })
+        } else {
+            None
+        };
+
+        merged.extend(page_notes.iter().cloned().zip(page_sheet.iter().copied()));
+        pages.push(PageTranscription {
+            image,
+            notes: page_notes,
+            sheet: page_sheet,
+            measures: page_measures,
+        });
+
         page_offset += page_length;
-        merged.append(&mut notes);
     }
 
-    merged.sort_by(|a, b| {
+    merged.sort_by(|(a, _), (b, _)| {
         a.start_time
             .partial_cmp(&b.start_time)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.pitch.cmp(&b.pitch))
     });
-    Ok(merged)
+
+    Ok(TranscribedScore {
+        notes: merged.iter().map(|(note, _)| note.clone()).collect(),
+        sheet: merged.iter().map(|(_, meta)| *meta).collect(),
+        pages,
+        measures,
+    })
 }
 
 /// FNV-1a 64 over the PDF's bytes with the DPI folded in — a stable,

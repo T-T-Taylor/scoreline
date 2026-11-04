@@ -1,0 +1,405 @@
+//! The sheet layer: what a viewer sees, per frame.
+//!
+//! The band shows the strip scrolled so that the current position sits
+//! at a fixed fraction of the band's width (one third from the left —
+//! two thirds of the band is read-ahead). On top, every note that is
+//! sounding *right now* has its ink recolored to its track color: the
+//! Synthesia-lit-keys treatment the user asked for — the note changes
+//! color outright, it is not tinted. A faint playhead line marks the
+//! anchor column.
+//!
+//! The draw is pure CPU over RGBA buffers: no GPU, no renderer — the
+//! compositing path and the real-time preview call the same function.
+
+use scoreline_core::{AlignedTimeline, Color, Rect, RenderConfig};
+use scoreline_pdf_input::TranscribedScore;
+
+use crate::scroll::ScrollMap;
+use crate::strip::{build_strip, NoteSpot, SheetError, SheetStrip};
+
+/// Fraction of the band's width the playhead sits at. One third from
+/// the left: two thirds of the band ahead of the music, one third
+/// behind it.
+pub const PLAYHEAD_FRACTION: f32 = 1.0 / 3.0;
+
+/// Width of the playhead line, px.
+const PLAYHEAD_LINE_WIDTH: f32 = 2.0;
+
+/// How strongly the playhead line shows (0.0–1.0 against the paper).
+const PLAYHEAD_LINE_STRENGTH: f32 = 0.35;
+
+/// One highlightable note: its aligned audio window plus where it sits
+/// on the strip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Highlight {
+    audio_start: f64,
+    audio_end: f64,
+    spot: NoteSpot,
+}
+
+/// A screen-space recolor box for one frame.
+#[derive(Debug, Clone, Copy)]
+struct ActiveBox {
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+    color: Color,
+}
+
+/// The ready-to-draw sheet view: strip pixels, scroll map, and the
+/// per-note highlight windows, built once per run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SheetLayer {
+    strip: SheetStrip,
+    scroll: ScrollMap,
+    /// Highlights sorted by `audio_start` — binary-searchable per frame.
+    highlights: Vec<Highlight>,
+    /// Longest audio window among the highlights; bounds the backward
+    /// scan for still-sounding notes.
+    max_window: f64,
+}
+
+impl SheetLayer {
+    /// Builds the layer: strip from the transcribed score's pages,
+    /// scroll map from the alignment's warp path, highlights matched to
+    /// the score's notes by `(score_start, pitch, track)` — the exact
+    /// identity triple the alignment preserves.
+    pub fn build(
+        score: &TranscribedScore,
+        timeline: &AlignedTimeline,
+        staves_per_system: usize,
+    ) -> Result<SheetLayer, SheetError> {
+        let strip = build_strip(score, staves_per_system)?;
+        let scroll = ScrollMap::build(&strip.measures, &score.measures, timeline);
+
+        // (score_start, pitch, track) → sheet row.
+        let mut spot_of: std::collections::HashMap<(u64, u8, u16), usize> =
+            std::collections::HashMap::with_capacity(score.notes.len());
+        for (index, note) in score.notes.iter().enumerate() {
+            spot_of.insert(
+                (note.start_time.to_bits(), note.pitch, note.track),
+                index,
+            );
+        }
+
+        let mut highlights = Vec::with_capacity(timeline.notes.len());
+        let mut max_window = 0.0_f64;
+        for aligned in &timeline.notes {
+            let key = (aligned.score_start.to_bits(), aligned.pitch, aligned.track);
+            if let Some(index) = spot_of.get(&key) {
+                if let Some(Some(spot)) = strip.notes.get(*index) {
+                    highlights.push(Highlight {
+                        audio_start: aligned.audio_start,
+                        audio_end: aligned.audio_end,
+                        spot: *spot,
+                    });
+                    max_window = max_window.max(aligned.audio_end - aligned.audio_start);
+                }
+            }
+        }
+        highlights.sort_by(|a, b| {
+            a.audio_start
+                .partial_cmp(&b.audio_start)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        Ok(SheetLayer {
+            strip,
+            scroll,
+            highlights,
+            max_window,
+        })
+    }
+
+    /// The underlying strip (geometry + pixels) — for probes and tests.
+    pub fn strip(&self) -> &SheetStrip {
+        &self.strip
+    }
+
+    /// Notes that carry highlight geometry, of all aligned notes.
+    pub fn highlighted_notes(&self) -> usize {
+        self.highlights.len()
+    }
+
+    /// Draws the sheet band over `frame` (RGBA8, `canvas` pixels) for
+    /// audio time `now`. `band` is the normalized screen region the
+    /// sheet occupies — everything outside it is left untouched.
+    pub fn draw(&self, frame: &mut [u8], canvas: (u32, u32), band: Rect, now: f64, config: &RenderConfig) {
+        let (canvas_w, canvas_h) = canvas;
+        let bx = (band.x * canvas_w as f32).round().max(0.0) as u32;
+        let by = (band.y * canvas_h as f32).round().max(0.0) as u32;
+        let bw = ((band.width * canvas_w as f32).round() as u32)
+            .min(canvas_w.saturating_sub(bx))
+            .max(1);
+        let bh = ((band.height * canvas_h as f32).round() as u32)
+            .min(canvas_h.saturating_sub(by))
+            .max(1);
+
+        let scale = bh as f32 / self.strip.height as f32;
+        let inv_scale = 1.0 / scale.max(1e-6);
+        // Strip x at the band's left edge: the playhead's strip position
+        // minus the read-ahead the anchor fraction implies.
+        let playhead_x = scroll_px(bx, bw, PLAYHEAD_FRACTION);
+        let scroll_left = self.scroll.x_at(now) - (playhead_x - bx as f32) * inv_scale;
+
+        // Notes sounding now, as screen-space boxes.
+        let theme = &config.theme;
+        let mut active: Vec<ActiveBox> = Vec::with_capacity(8);
+        let upper = self
+            .highlights
+            .partition_point(|highlight| highlight.audio_start <= now);
+        let cutoff = now - self.max_window;
+        let lower = self.highlights[..upper]
+            .partition_point(|highlight| highlight.audio_start <= cutoff);
+        for highlight in &self.highlights[lower..upper] {
+            if highlight.audio_end <= now {
+                continue;
+            }
+            let spot = highlight.spot;
+            active.push(ActiveBox {
+                x0: playhead_screen_x(spot.x - spot.half_w, bx, scroll_left, scale),
+                x1: playhead_screen_x(spot.x + spot.half_w, bx, scroll_left, scale),
+                y0: by as f32 + (spot.y - spot.half_h) * scale,
+                y1: by as f32 + (spot.y + spot.half_h) * scale,
+                color: theme.track_color(spot.track),
+            });
+        }
+
+        let opacity = config.opacity.clamp(0.0, 1.0);
+        let strip_w = self.strip.width as i64;
+        let strip_h = self.strip.height;
+
+        for row in by..by + bh {
+            let strip_row = ((row - by) as f32 * inv_scale) as u32;
+            let outside_vertically = strip_row >= strip_h;
+            // Boxes covering this row (there are only a few).
+            let mut row_boxes: Vec<&ActiveBox> = Vec::with_capacity(active.len());
+            for active_box in &active {
+                if (row as f32) >= active_box.y0.floor() && (row as f32) < active_box.y1.ceil() {
+                    row_boxes.push(active_box);
+                }
+            }
+            for col in bx..bx + bw {
+                let strip_col = (scroll_left + (col - bx) as f32 * inv_scale) as i64;
+                let (mut r, mut g, mut b);
+                if outside_vertically || strip_col < 0 || strip_col >= strip_w {
+                    (r, g, b) = (255_u8, 255_u8, 255_u8); // paper beyond the strip
+                } else {
+                    let index = ((strip_row as i64 * strip_w + strip_col) * 4) as usize;
+                    (r, g, b) = (
+                        self.strip.rgba[index],
+                        self.strip.rgba[index + 1],
+                        self.strip.rgba[index + 2],
+                    );
+                    // Highlight: ink coverage drives the recolor, so
+                    // anti-aliased noteheads keep their shape in the
+                    // accent color and the paper stays paper.
+                    for active_box in &row_boxes {
+                        if (col as f32) >= active_box.x0.floor()
+                            && (col as f32) < active_box.x1.ceil()
+                        {
+                            let coverage = 1.0 - r.min(g).min(b) as f32 / 255.0;
+                            let accent = &active_box.color;
+                            r = (accent.r * 255.0 * coverage + r as f32 * (1.0 - coverage)).round() as u8;
+                            g = (accent.g * 255.0 * coverage + g as f32 * (1.0 - coverage)).round() as u8;
+                            b = (accent.b * 255.0 * coverage + b as f32 * (1.0 - coverage)).round() as u8;
+                        }
+                    }
+                }
+
+                // The playhead line, over the paper.
+                if (col as f32) >= playhead_x
+                    && (col as f32) < playhead_x + PLAYHEAD_LINE_WIDTH
+                {
+                    let grid = &config.theme.grid_color;
+                    r = lerp_channel(r, grid.r, PLAYHEAD_LINE_STRENGTH);
+                    g = lerp_channel(g, grid.g, PLAYHEAD_LINE_STRENGTH);
+                    b = lerp_channel(b, grid.b, PLAYHEAD_LINE_STRENGTH);
+                }
+
+                let out = (row as usize * canvas_w as usize + col as usize) * 4;
+                let alpha = opacity;
+                frame[out] = lerp_u8(frame[out], r, alpha);
+                frame[out + 1] = lerp_u8(frame[out + 1], g, alpha);
+                frame[out + 2] = lerp_u8(frame[out + 2], b, alpha);
+                frame[out + 3] = 255;
+            }
+        }
+    }
+}
+
+fn scroll_px(bx: u32, bw: u32, fraction: f32) -> f32 {
+    bx as f32 + bw as f32 * fraction
+}
+
+/// Screen x of a strip x for this frame's scroll position.
+fn playhead_screen_x(strip_x: f32, bx: u32, scroll_left: f32, scale: f32) -> f32 {
+    bx as f32 + (strip_x - scroll_left) * scale
+}
+
+/// Blends one channel toward a 0–1 color channel by `alpha`.
+fn lerp_u8(from: u8, to: u8, alpha: f32) -> u8 {
+    (f32::from(from) + (f32::from(to) - f32::from(from)) * alpha)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+/// Blends one channel toward a straight-alpha `Color` channel (0.0–1.0).
+fn lerp_channel(from: u8, to: f32, alpha: f32) -> u8 {
+    (f32::from(from) + (to * 255.0 - f32::from(from)) * alpha)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scoreline_core::{MeasureSpan, NoteEvent, SheetNoteMeta};
+
+    /// A 2-measure one-staff page, synthetic but detection-friendly:
+    /// five lines, two barlines, nothing else.
+    fn tiny_page() -> PageImage {
+        let width = 300_usize;
+        let height = 60_usize;
+        let mut rgba = vec![255_u8; width * height * 4];
+        let fill = |x: usize, y: usize, rgba: &mut [u8]| {
+            let index = (y * width + x) * 4;
+            rgba[index] = 20;
+            rgba[index + 1] = 20;
+            rgba[index + 2] = 20;
+            rgba[index + 3] = 255;
+        };
+        for line in 0..5 {
+            for x in 0..width {
+                fill(x, 10 + line * 10, &mut rgba); // lines at 10,20,30,40,50
+            }
+        }
+        for x in [20, 160, 300 - 1] {
+            for y in 10..50 {
+                fill(x, y, &mut rgba);
+            }
+        }
+        PageImage {
+            width: width as u32,
+            height: height as u32,
+            rgba,
+        }
+    }
+
+    fn tiny_score() -> TranscribedScore {
+        let note = |pitch, start, track| NoteEvent {
+            pitch,
+            start_time: start,
+            end_time: start + 1.0,
+            velocity: 100,
+            track,
+            instrument: None,
+        };
+        let meta = |measure, step, octave| SheetNoteMeta {
+            page: 0,
+            measure,
+            staff: 1,
+            step,
+            alter: 0,
+            octave,
+            bottom_line_diatonic: 30, // treble: bottom line = E4
+            position_q: 0.0,
+            measure_len_q: 4.0,
+        };
+        TranscribedScore {
+            notes: vec![note(60, 0.0, 0), note(64, 4.0, 0)],
+            sheet: vec![meta(0, 0, 4), meta(1, 2, 4)],
+            pages: vec![scoreline_pdf_input::PageTranscription {
+                image: Some(tiny_page()),
+                notes: Vec::new(),
+                sheet: Vec::new(),
+                measures: vec![
+                    MeasureSpan { measure: 0, start_time: 0.0, duration: 4.0, length_q: 4.0 },
+                    MeasureSpan { measure: 1, start_time: 4.0, duration: 4.0, length_q: 4.0 },
+                ],
+            }],
+            measures: vec![
+                MeasureSpan { measure: 0, start_time: 0.0, duration: 4.0, length_q: 4.0 },
+                MeasureSpan { measure: 1, start_time: 4.0, duration: 4.0, length_q: 4.0 },
+            ],
+        }
+    }
+
+    fn aligned(score_start: f64, track: u16) -> AlignedNoteEvent {
+        AlignedNoteEvent {
+            pitch: if score_start < 2.0 { 60 } else { 64 },
+            audio_start: score_start,
+            audio_end: score_start + 1.0,
+            score_start,
+            score_end: score_start + 1.0,
+            velocity: 100,
+            track,
+            confidence: 1.0,
+        }
+    }
+
+    use scoreline_core::AlignedNoteEvent;
+    use scoreline_pdf_input::PageImage;
+
+    #[test]
+    fn build_matches_highlights_by_score_identity() {
+        let score = tiny_score();
+        let timeline = AlignedTimeline::new(vec![aligned(0.0, 0), aligned(4.0, 0)], 10.0, 44_100, vec![]);
+        let layer = SheetLayer::build(&score, &timeline, 1).expect("builds");
+        assert_eq!(layer.strip().measures.len(), 2, "two boxes");
+        assert_eq!(layer.highlighted_notes(), 2, "both aligned notes matched");
+    }
+
+    #[test]
+    fn draw_recolors_sounding_ink_and_leaves_paper() {
+        let score = tiny_score();
+        let timeline = AlignedTimeline::new(vec![aligned(0.0, 0)], 10.0, 44_100, vec![]);
+        let layer = SheetLayer::build(&score, &timeline, 1).expect("builds");
+
+        let (w, h) = (120_u32, 90_u32);
+        let mut frame = vec![0_u8; (w * h * 4) as usize]; // black canvas
+        let config = RenderConfig::default();
+        layer.draw(&mut frame, (w, h), Rect::new(0.0, 0.0, 1.0, 0.5), 0.5, &config);
+
+        // The band is 45 rows tall. Somewhere in it the note's ink is
+        // now mint (track 0 #41D1A7): green high, red modest — a hue
+        // neither the paper (255,255,255) nor the raw ink (20,20,20)
+        // can produce.
+        let any_accent = frame[..45 * w as usize * 4]
+            .chunks(4)
+            .any(|px| px[0] < 120 && px[1] > 150 && px[2] > 100);
+        assert!(any_accent, "sounding note's ink must show the track color");
+
+        // Below the band the video shows through untouched.
+        assert!(
+            frame[70 * w as usize * 4..].chunks(4).all(|px| px[..3] == [0, 0, 0]),
+            "rows below the band stay video"
+        );
+    }
+
+    #[test]
+    fn draw_scrolls_with_time_and_keeps_the_video_below() {
+        let score = tiny_score();
+        let timeline = AlignedTimeline::new(vec![aligned(100.0, 0)], 10.0, 44_100, vec![]);
+        let layer = SheetLayer::build(&score, &timeline, 1).expect("builds");
+        let (w, h) = (60_u32, 30_u32);
+        let mut frame = vec![7_u8; (w * h * 4) as usize];
+        let config = RenderConfig::default();
+        layer.draw(&mut frame, (w, h), Rect::new(0.0, 0.0, 1.0, 0.5), 0.0, &config);
+
+        // Band rows show paper (bright); rows below stay video (7).
+        let band_pixels = &frame[..15 * w as usize * 4];
+        let paper = band_pixels
+            .chunks(4)
+            .filter(|px| px[0] > 200 && px[1] > 200 && px[2] > 200)
+            .count();
+        assert!(paper > w as usize * 5, "band is mostly paper: {paper}");
+        assert!(
+            frame[20 * w as usize * 4..]
+                .chunks(4)
+                .all(|px| px[0] == 7 && px[1] == 7 && px[2] == 7),
+            "below the band, the video is untouched"
+        );
+    }
+}

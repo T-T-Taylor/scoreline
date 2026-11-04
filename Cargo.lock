@@ -2118,6 +2118,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "scoreline-sheet"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "scoreline-core",
+ "scoreline-pdf-input",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "scoreline-video-io"
 version = "0.1.0"
 dependencies = [

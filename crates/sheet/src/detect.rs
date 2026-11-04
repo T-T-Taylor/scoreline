@@ -1,0 +1,409 @@
+//! Staff-system detection on rasterized page images.
+//!
+//! Everything here works the way a human eyeball does, in three passes:
+//!
+//! 1. **Staff lines** are the only near-page-width dark runs in the
+//!    image, so every row whose longest dark run is close to the page's
+//!    longest dark run *is* a staff line (notation, text, and dynamics
+//!    never get that wide).
+//! 2. **Staves** are groups of five consecutive lines separated by the
+//!    staff space; **systems** are `staves_per_system` consecutive
+//!    staves (the MusicXML `<staves>` count — 2 for a piano grand
+//!    staff).
+//! 3. **Barlines** are thin columns that are dark for (almost) the
+//!    system's full height. Stems, noteheads, and accidentals never
+//!    span the whole system; braces are far too wide to pass the
+//!    thin-column test.
+//!
+//! The conventions this trusts (all standard engraved output): systems
+//! start with a vertical line at their left edge, and every measure
+//! ends with a barline — so per system, *barline count − 1 = measure
+//! count*, and measure *i* sits between barlines *i* and *i + 1*.
+
+use scoreline_pdf_input::PageImage;
+
+/// One five-line staff as detected: the row of each line, top to
+/// bottom, and the space between adjacent lines (px).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Staff {
+    /// The five line rows, top → bottom.
+    pub lines: [f32; 5],
+    /// Median gap between adjacent lines — the engraver's staff space.
+    pub space: f32,
+}
+
+/// One system (a row of the page containing whole measures): its
+/// staves, the barline columns, and the image rows its strip band
+/// occupies.
+#[derive(Debug, Clone, PartialEq)]
+pub struct System {
+    /// The system's staves, top → bottom.
+    pub staves: Vec<Staff>,
+    /// Barline column centers, left → right. The first one is the
+    /// system's left edge; each following one ends a measure.
+    pub barlines: Vec<f32>,
+    /// First band row of the slice this system is cropped from.
+    pub band_top: f32,
+    /// One-past-last band row of the slice.
+    pub band_bottom: f32,
+    /// The system's staff height (top staff line to bottom staff line
+    /// of its last staff) — the yardstick for every pad and box here.
+    pub staff_height: f32,
+}
+
+impl System {
+    /// Measure boxes between this system's barlines, as
+    /// `(left, right)` column pairs. The first measure's box starts at
+    /// the system barline (clef/key/time live inside it — the beat
+    /// fraction accepts that bias).
+    pub fn measure_boxes(&self) -> Vec<(f32, f32)> {
+        self.barlines
+            .windows(2)
+            .map(|pair| (pair[0], pair[1]))
+            .collect()
+    }
+}
+
+/// A pixel dark enough to be printed ink. Notation ink at 300 DPI is
+/// well under 100/255 per channel; this leaves generous room for the
+/// anti-aliased halo while rejecting paper.
+const INK_THRESHOLD: u8 = 150;
+
+/// A staff-line row's longest dark run, as a fraction of the page's
+/// longest dark run anywhere. Staff lines define the maximum; anything
+/// within 25% of it is a line, everything else (text, beams, notes) is
+/// not.
+const LINE_RUN_FRACTION: f32 = 0.75;
+
+/// Maximum gap between consecutive rows of one detected line (a 300-DPI
+/// line is ~2–4 px thick).
+const LINE_ROW_GAP: i32 = 3;
+
+/// Maximum gap between consecutive lines of one staff, in units of the
+/// median staff space. Within a staff it's exactly 1.0; a sliver more
+/// tolerates slightly bowed scans.
+const STAFF_GAP_TOLERANCE: f32 = 1.9;
+
+/// How much room above the top staff line (and below the bottom one)
+/// the strip band keeps, in staff heights — ledger lines, beams, and
+/// close expression text live there.
+const BAND_PAD_STAFF_HEIGHTS: f32 = 1.1;
+
+/// A column is a barline only if it is dark along at least this
+/// fraction of the system's height. 0.97 tolerates a pixel of dropout
+/// in thin lines without letting stems through (they span one staff,
+/// not the system).
+const BARLINE_COVERAGE: f32 = 0.97;
+
+/// A barline cluster is at most this wide (px at 300 DPI: thin barline
+/// 2–4 px, final thick barline 8–12 px; braces are 15+ px and excluded).
+const BARLINE_MAX_WIDTH: f32 = 14.0;
+
+/// Detects every staff system on a page image, top to bottom.
+pub fn detect_systems(image: &PageImage, staves_per_system: usize) -> Vec<System> {
+    let staves_per_system = staves_per_system.max(1);
+    let width = image.width as usize;
+    let height = image.height as usize;
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+
+    // Pass 1: per-row longest dark run.
+    let mut longest_run_per_row = vec![0_i32; height];
+    for (y, row) in longest_run_per_row.iter_mut().enumerate() {
+        let mut run = 0_i32;
+        let mut best = 0_i32;
+        for x in 0..width {
+            if is_dark(&image.rgba, width, x, y) {
+                run += 1;
+                best = best.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        *row = best;
+    }
+    let page_max = longest_run_per_row.iter().copied().max().unwrap_or(0);
+    if page_max < 40 {
+        // No plausible staff line anywhere (blank/blank-ish page).
+        return Vec::new();
+    }
+    let threshold = (page_max as f32 * LINE_RUN_FRACTION) as i32;
+
+    // Pass 2: cluster qualifying rows into line centers.
+    let mut line_rows: Vec<f32> = Vec::new();
+    let mut cluster: Vec<usize> = Vec::new();
+    let mut cluster_end: i64 = -10;
+    for (y, longest) in longest_run_per_row.iter().enumerate() {
+        if *longest >= threshold {
+            if (y as i64 - cluster_end) <= i64::from(LINE_ROW_GAP) && !cluster.is_empty() {
+                cluster.push(y);
+            } else {
+                flush_cluster(&mut cluster, &mut line_rows);
+                cluster.push(y);
+            }
+            cluster_end = y as i64;
+        }
+    }
+    flush_cluster(&mut cluster, &mut line_rows);
+    if line_rows.len() < 5 {
+        return Vec::new();
+    }
+
+    // Pass 3: lines → staves by the median gap.
+    let mut gaps: Vec<f32> = line_rows.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    gaps.retain(|gap| *gap > 0.0);
+    let space = median(gaps.as_ref()).unwrap_or(20.0);
+    let staff_gap_limit = space * STAFF_GAP_TOLERANCE;
+    let mut staves: Vec<Staff> = Vec::new();
+    let mut group: Vec<f32> = vec![line_rows[0]];
+    for pair in line_rows.windows(2) {
+        if pair[1] - pair[0] <= staff_gap_limit {
+            group.push(pair[1]);
+        } else {
+            if group.len() == 5 {
+                staves.push(staff_of(&group, space));
+            }
+            group = vec![pair[1]];
+        }
+    }
+    if group.len() == 5 {
+        staves.push(staff_of(&group, space));
+    }
+
+    // Pass 4: staves → systems, `staves_per_system` at a time. A
+    // trailing incomplete group means a line was missed — it is dropped
+    // rather than mis-grouped.
+    let mut systems = Vec::new();
+    for group in staves.chunks(staves_per_system) {
+        if group.len() != staves_per_system {
+            break;
+        }
+        let top = group[0].lines[0];
+        let bottom = group[group.len() - 1].lines[4];
+        let staff_height = bottom - top;
+        let barlines = detect_barlines(image, top, bottom);
+
+        // Band rows: padded, clamped to the page. Neighbor overlap is
+        // resolved below, pairwise.
+        let pad = staff_height * BAND_PAD_STAFF_HEIGHTS;
+        systems.push(System {
+            staves: group.to_vec(),
+            barlines,
+            band_top: (top - pad).max(0.0),
+            band_bottom: (bottom + pad).min(height as f32),
+            staff_height,
+        });
+    }
+    // Fair cut between consecutive bands: the midpoint of the gap.
+    for index in 1..systems.len() {
+        let (previous_slice, current_slice) = systems.split_at_mut(index);
+        let previous = previous_slice.last_mut().expect("index - 1 exists");
+        let system = &mut current_slice[0];
+        let midpoint = (previous.band_bottom + system.band_top) / 2.0;
+        previous.band_bottom = previous.band_bottom.min(midpoint);
+        system.band_top = system.band_top.max(previous.band_bottom);
+    }
+    systems
+}
+
+/// Detects barline columns for one system's row span.
+fn detect_barlines(image: &PageImage, top: f32, bottom: f32) -> Vec<f32> {
+    let width = image.width as usize;
+    let y0 = top.round().max(0.0) as usize;
+    let y1 = (bottom.round() as usize).min(image.height as usize);
+    if y1 <= y0 + 4 {
+        return Vec::new();
+    }
+    let span = (y1 - y0) as f32;
+    let need = (span * BARLINE_COVERAGE) as usize;
+
+    // Column dark counts over the system's rows.
+    let mut dark = vec![0_usize; width];
+    for y in y0..y1 {
+        for (x, slot) in dark.iter_mut().enumerate() {
+            if is_dark(&image.rgba, width, x, y) {
+                *slot += 1;
+            }
+        }
+    }
+
+    // Cluster consecutive qualifying columns; keep thin ones.
+    let mut barlines = Vec::new();
+    let mut cluster: Vec<usize> = Vec::new();
+    for (x, count) in dark.iter().enumerate() {
+        if *count >= need {
+            cluster.push(x);
+        } else if !cluster.is_empty() {
+            keep_barline(&cluster, &mut barlines);
+            cluster.clear();
+        }
+    }
+    keep_barline(&cluster, &mut barlines);
+    barlines
+}
+
+fn keep_barline(cluster: &[usize], out: &mut Vec<f32>) {
+    if cluster.is_empty() {
+        return;
+    }
+    let width = (cluster[cluster.len() - 1] - cluster[0] + 1) as f32;
+    if width <= BARLINE_MAX_WIDTH {
+        out.push((cluster[0] as f32 + cluster[cluster.len() - 1] as f32) / 2.0);
+    }
+}
+
+fn flush_cluster(cluster: &mut Vec<usize>, out: &mut Vec<f32>) {
+    if cluster.is_empty() {
+        return;
+    }
+    let sum: usize = cluster.iter().sum();
+    out.push(sum as f32 / cluster.len() as f32);
+    cluster.clear();
+}
+
+fn staff_of(group: &[f32], space: f32) -> Staff {
+    let mut lines = [0.0_f32; 5];
+    lines.copy_from_slice(&group[..5]);
+    Staff {
+        lines,
+        space: space.max(1.0),
+    }
+}
+
+fn is_dark(rgba: &[u8], width: usize, x: usize, y: usize) -> bool {
+    let index = (y * width + x) * 4;
+    let (r, g, b) = (rgba[index], rgba[index + 1], rgba[index + 2]);
+    (u16::from(r) + u16::from(g) + u16::from(b)) / 3 < u16::from(INK_THRESHOLD)
+}
+
+fn median(values: &[f32]) -> Option<f32> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<f32> = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some(sorted[sorted.len() / 2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Draws a synthetic grand-staff page: two staves of five lines
+    /// each, N systems stacked vertically, barlines between measures,
+    /// and a title far above the first system.
+    fn synthetic_page(systems: usize, measures: usize) -> PageImage {
+        let width = 800_usize;
+        let (space, line_gap) = (10_usize, 2_usize); // 2-px lines, 10-px spaces
+        let staff_height = (line_gap + space) * 4; // line 0 → line 4
+        // The inter-staff gap is clearly larger than the line gap —
+        // that's the distinction the staff grouping keys on.
+        let staff_pitch = staff_height + 40;
+        let system_height = staff_pitch + staff_height + 30; // both staves + gap
+        let height = 120 + systems * system_height + 60;
+        let mut rgba = vec![255_u8; width * height * 4];
+
+        let fill = |x: usize, y: usize, rgba: &mut [u8]| {
+            let index = (y * width + x) * 4;
+            rgba[index] = 20;
+            rgba[index + 1] = 20;
+            rgba[index + 2] = 20;
+            rgba[index + 3] = 255;
+        };
+
+        for system in 0..systems {
+            let top = 120 + system * system_height;
+            for staff in 0..2 {
+                for line in 0..5 {
+                    let y = top + (line_gap + space) * line + staff * staff_pitch;
+                    for x in 40..width - 40 {
+                        fill(x, y, &mut rgba);
+                    }
+                }
+            }
+            // Barlines: system-start barline plus one per measure,
+            // spanning the system's full staff height.
+            let bottom = top + staff_pitch + staff_height;
+            for measure in 0..=measures {
+                let x = 40 + measure * 100;
+                for y in top..=bottom {
+                    fill(x, y, &mut rgba);
+                }
+            }
+        }
+        // A "title" that is wide but not page-wide.
+        for x in 200..500 {
+            for y in 30..44 {
+                fill(x, y, &mut rgba);
+            }
+        }
+
+        PageImage {
+            width: width as u32,
+            height: height as u32,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn finds_systems_lines_and_measure_boxes() {
+        let image = synthetic_page(3, 4); // start barline + 4 measure ends
+        let systems = detect_systems(&image, 2);
+        assert_eq!(systems.len(), 3, "all systems found: {systems:?}");
+        for system in &systems {
+            assert_eq!(system.staves.len(), 2, "grand staff: {system:?}");
+            assert_eq!(system.staves[0].lines.len(), 5);
+            assert_eq!(system.barlines.len(), 5, "start + 4 ends: {system:?}");
+            let boxes = system.measure_boxes();
+            assert_eq!(boxes.len(), 4, "one box per measure: {boxes:?}");
+            assert!(boxes[0].0 < boxes[0].1);
+        }
+        // Systems are ordered top to bottom and their bands never
+        // overlap.
+        for pair in systems.windows(2) {
+            assert!(pair[0].band_bottom <= pair[1].band_top + 1.0);
+        }
+    }
+
+    #[test]
+    fn barline_coverage_rejects_stems_and_braces() {
+        let image = synthetic_page(1, 2);
+        // A tall-but-wide brace column: spans the system, too wide.
+        let width = image.width as usize;
+        let mut rgba = image.rgba.clone();
+        for y in 120..190 {
+            for x in 300..320 {
+                let index = (y * width + x) * 4;
+                rgba[index] = 20;
+                rgba[index + 1] = 20;
+                rgba[index + 2] = 20;
+            }
+        }
+        let systems = detect_systems(&PageImage { width: image.width, height: image.height, rgba }, 2);
+        assert_eq!(systems.len(), 1);
+        let first = systems[0].barlines.first().copied().unwrap_or(0.0);
+        let last = systems[0].barlines.last().copied().unwrap_or(0.0);
+        assert!((last - first).abs() > 100.0, "brace must not split measures");
+    }
+
+    #[test]
+    fn single_staff_pages_work() {
+        let image = synthetic_page(2, 3);
+        // Same page, but grouped one staff per system: the detector
+        // pairs staves per the caller's count, not the drawing's.
+        let systems = detect_systems(&image, 1);
+        assert_eq!(systems.len(), 4, "each staff its own system: {systems:?}");
+        assert!(systems.iter().all(|system| system.staves.len() == 1));
+    }
+
+    #[test]
+    fn blank_pages_yield_nothing() {
+        let blank = PageImage {
+            width: 400,
+            height: 300,
+            rgba: vec![255; 400 * 300 * 4],
+        };
+        assert!(detect_systems(&blank, 2).is_empty());
+    }
+}

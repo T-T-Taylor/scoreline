@@ -19,11 +19,18 @@
 //! * `track` is `part_index × 16 + (staff − 1)` — one id per staff, no
 //!   collisions for realistic scores (≤16 staves per part).
 //!
+//! For the sheet-scroll view the same pass also records, per emitted
+//! note, *where the printed note sits*: page-locally, that means
+//! measure index, position within the measure (in quarter notes), the
+//! written pitch (diatonic step/octave/alter), and the clef facts that
+//! place a written pitch on staff lines. See [`ParsedScore`] and
+//! [`SheetNoteMeta`].
+//!
 //! Times are seconds, like everywhere else in Scoreline.
 
 use roxmltree::Node;
 
-use scoreline_core::NoteEvent;
+use scoreline_core::{MeasureSpan, NoteEvent, SheetNoteMeta};
 
 /// What can go wrong while parsing transcribed MusicXML.
 #[derive(Debug, thiserror::Error)]
@@ -53,11 +60,43 @@ struct RawNote {
     velocity: u8,
     track: u16,
     instrument: Option<String>,
+    /// MusicXML staff number (1-based).
+    staff: u8,
+    /// Page-local measure index the note *starts* in.
+    measure: u32,
+    /// Diatonic step 0–6, alter, written octave — what's printed.
+    step: u8,
+    alter: i8,
+    octave: i8,
+    /// The staff's bottom line in diatonic index — clef placement from
+    /// the attributes in effect when the note was read.
+    bottom_line: i16,
+    /// Position within the note's measure, in quarter notes.
+    position_q: f32,
+    /// The measure's written length in quarter notes; stamped when the
+    /// measure's walk finishes.
+    measure_len_q: f32,
+}
+
+/// One page's full parse: note events for the alignment side plus the
+/// sheet-geometry sidecar ([`SheetNoteMeta`], 1:1 with the notes) and
+/// this page's measure spans.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedScore {
+    /// Sounding notes, sorted by start then pitch.
+    pub notes: Vec<NoteEvent>,
+    /// Sheet placement, 1:1 with [`ParsedScore::notes`] (same order).
+    pub sheet: Vec<SheetNoteMeta>,
+    /// The page's measures in order, with their local timing spans.
+    pub measures: Vec<MeasureSpan>,
 }
 
 /// The MIDI pitch class numbers for `<step>` letters (C = 0).
 const STEP_SEMITONES: [(char, i32); 7] =
     [('C', 0), ('D', 2), ('E', 4), ('F', 5), ('G', 7), ('A', 9), ('B', 11)];
+
+/// Diatonic index (0 = C) of a `<step>` letter.
+const STEP_INDEX: [(char, u8); 7] = [('C', 0), ('D', 1), ('E', 2), ('F', 3), ('G', 4), ('A', 5), ('B', 6)];
 
 /// Quarter-note length of a `<beat-unit>` name, plus augmentation dots.
 fn beat_unit_quarters(unit: &str, dots: usize) -> Option<f64> {
@@ -108,6 +147,55 @@ fn pitch_of(note: Node<'_, '_>) -> Option<u8> {
         .and_then(|text| text.trim().parse::<i32>().ok())
         .unwrap_or(4);
     Some((12 * (octave + 1) + semitone + alter).clamp(0, 127) as u8)
+}
+
+/// The printed pitch: diatonic step (0–6), accidental, octave. For the
+/// sheet view, unlike `pitch_of`, this must survive even a malformed
+/// `<pitch>` — clipping wrong notes into wrong staff positions beats
+/// dropping real positions. Defaults: C4, no accidental.
+fn written_pitch_of(note: Node<'_, '_>) -> (u8, i8, i8) {
+    let default = (0_u8, 0_i8, 4_i8);
+    let Some(pitch) = child_element(note, "pitch") else {
+        return default;
+    };
+    let step = child_text(pitch, "step")
+        .and_then(|text| text.trim().chars().next())
+        .and_then(|letter| {
+            STEP_INDEX
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&letter))
+                .map(|(_, index)| *index)
+        })
+        .unwrap_or(0);
+    let alter = child_text(pitch, "alter")
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .unwrap_or(0.0)
+        .clamp(-2.0, 2.0) as i8;
+    let octave = child_text(pitch, "octave")
+        .and_then(|text| text.trim().parse::<i8>().ok())
+        .unwrap_or(4);
+    (step, alter, octave)
+}
+
+/// Diatonic index (octave × 7 + step, C4 = 28) of a staff's *bottom*
+/// line (line 1), given the clef governing that staff. Staff lines are
+/// two diatonic steps apart, so every line position derives from one
+/// anchored clef reading: G on line 2 (treble) puts G4 on that line, F
+/// on line 4 (bass) puts F3 there, C on line 3 (alto) puts C4 there. A
+/// `clef-octave-change` shifts the anchor whole octaves; any sign we
+/// don't recognize falls back to treble.
+fn bottom_line_diatonic(sign: char, line: f64, octave_change: i8) -> i16 {
+    let line = if (1.0..=5.0).contains(&line) {
+        line
+    } else {
+        2.0 // treat a missing/out-of-range line as the treble default
+    };
+    let (anchor_index, _anchor_line) = match sign {
+        'F' | 'f' => (24, 4.0), // F3
+        'C' | 'c' => (28, 3.0), // C4
+        _ => (32, 2.0),         // G4 (treble and everything unknown)
+    };
+    anchor_index + (2.0 * (1.0 - line)).round() as i16 - 7 * i16::from(octave_change)
 }
 
 /// On-velocity: `<note dynamics="P">` is a percentage of the 90-velocity
@@ -163,10 +251,78 @@ struct PartWalk {
     last_start_q: f64,
     /// Open tie: the merged note so far, waiting for a `tie stop`.
     open_tie: Option<RawNote>,
+    /// The page-local measure currently being walked (0-based).
+    measure: u32,
+    /// `abs_q` when the current measure began — positions inside the
+    /// measure are measured from here.
+    measure_start_q: f64,
+    /// Farthest `abs_q` reached in the current measure — its written
+    /// end, backup/forward and multi-voice detours included.
+    measure_max_q: f64,
+    /// The clef governing each staff (0-based index), as last declared.
+    clefs: Vec<Option<Clef>>,
 }
 
-/// Parses MusicXML into note events, in ascending start-time order.
-pub fn notes_from_musicxml(xml: &str) -> Result<Vec<NoteEvent>, MusicXmlError> {
+/// A `<clef>` as far as staff placement cares: sign, line, and octave
+/// displacement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Clef {
+    sign: char,
+    line: f64,
+    octave_change: i8,
+}
+
+/// A measure's span in its page's own quarter-note clock; converted to
+/// seconds once the tempo map settles.
+#[derive(Debug)]
+struct RawMeasure {
+    measure: u32,
+    start_q: f64,
+    end_q: f64,
+    length_q: f32,
+}
+
+/// Reads the `<clef>` declarations of an `<attributes>` element into the
+/// walk's per-staff clef table.
+fn read_clefs(attributes: Node<'_, '_>, walk: &mut PartWalk) {
+    for clef in attributes
+        .children()
+        .filter(|child| child.tag_name().name() == "clef")
+    {
+        let number = clef
+            .attribute("number")
+            .and_then(|text| text.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1)
+            - 1;
+        let sign = child_text(clef, "sign")
+            .and_then(|text| text.trim().chars().next())
+            .unwrap_or('G');
+        let default_line = match sign {
+            'F' | 'f' => 4.0,
+            'C' | 'c' => 3.0,
+            _ => 2.0,
+        };
+        let line = child_text(clef, "line")
+            .and_then(|text| text.trim().parse::<f64>().ok())
+            .unwrap_or(default_line);
+        let octave_change = child_text(clef, "clef-octave-change")
+            .and_then(|text| text.trim().parse::<i8>().ok())
+            .unwrap_or(0);
+        if walk.clefs.len() <= number {
+            walk.clefs.resize(number + 1, None);
+        }
+        walk.clefs[number] = Some(Clef { sign, line, octave_change });
+    }
+}
+
+/// Parses MusicXML into note events plus the sheet-geometry sidecar.
+///
+/// Sheet placement (`measures`, `sheet`) follows the score's *first*
+/// part — the single-piano-part case OMR produces for sheet-music
+/// performance PDFs. Later parts still get notes and tracks; their
+/// metas keep the part's own measure indexes.
+pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
     // oemer (and MusicXML generally) emits a `<!DOCTYPE …>` declaration;
     // roxmltree rejects DTDs unless explicitly allowed. Allowing it is
     // safe here: roxmltree never fetches external entities, it just
@@ -198,6 +354,7 @@ pub fn notes_from_musicxml(xml: &str) -> Result<Vec<NoteEvent>, MusicXmlError> {
 
     let mut tempos: Vec<TempoChange> = Vec::new();
     let mut raw: Vec<RawNote> = Vec::new();
+    let mut raw_measures: Vec<RawMeasure> = Vec::new();
 
     for (part_index, part) in parts.iter().enumerate() {
         let part_id = part.attribute("id").unwrap_or_default();
@@ -206,15 +363,23 @@ pub fn notes_from_musicxml(xml: &str) -> Result<Vec<NoteEvent>, MusicXmlError> {
             .find(|(id, _)| id == part_id)
             .and_then(|(_, name)| name.clone());
         let base_track = part_index as u16 * 16;
+        let part_first_raw = raw.len();
 
         let mut walk = PartWalk {
             abs_q: 0.0,
             divisions: 4.0, // conventional default if <divisions> is missing
             last_start_q: 0.0,
             open_tie: None,
+            measure: 0,
+            measure_start_q: 0.0,
+            measure_max_q: 0.0,
+            clefs: Vec::new(),
         };
 
         for measure in part.children().filter(|node| node.tag_name().name() == "measure") {
+            walk.measure_start_q = walk.abs_q;
+            walk.measure_max_q = walk.abs_q;
+
             for element in measure.children() {
                 match element.tag_name().name() {
                     "attributes" => {
@@ -223,6 +388,11 @@ pub fn notes_from_musicxml(xml: &str) -> Result<Vec<NoteEvent>, MusicXmlError> {
                             .filter(|divisions| *divisions > 0.0)
                         {
                             walk.divisions = divisions;
+                        }
+                        // Clefs govern where written pitches sit on staff
+                        // lines; later parts reuse the walk's table.
+                        if part_index == 0 {
+                            read_clefs(element, &mut walk);
                         }
                     }
                     "direction" => {
@@ -267,7 +437,37 @@ pub fn notes_from_musicxml(xml: &str) -> Result<Vec<NoteEvent>, MusicXmlError> {
                     }
                     _ => {}
                 }
+                walk.measure_max_q = walk.measure_max_q.max(walk.abs_q);
             }
+
+            // The measure's written length lands on every note it owns.
+            // Scoped from this part's first raw so multi-part scores
+            // (same measure indexes in every part) can't cross-stamp.
+            let length_q = ((walk.measure_max_q - walk.measure_start_q).max(0.0) as f32).max(0.0);
+            let walked_measure = walk.measure;
+            for raw_note in &mut raw[part_first_raw..] {
+                if raw_note.measure == walked_measure {
+                    raw_note.measure_len_q = length_q;
+                }
+            }
+            if walk
+                .open_tie
+                .as_ref()
+                .is_some_and(|note| note.measure == walked_measure)
+            {
+                walk.open_tie.as_mut().expect("checked just above").measure_len_q = length_q;
+            }
+            if part_index == 0 {
+                // Measures drive scroll geometry: the score's first part
+                // defines them.
+                raw_measures.push(RawMeasure {
+                    measure: walked_measure,
+                    start_q: walk.measure_start_q,
+                    end_q: walk.measure_max_q,
+                    length_q,
+                });
+            }
+            walk.measure += 1;
         }
 
         // A tie left open at the part's end still becomes a note.
@@ -281,26 +481,72 @@ pub fn notes_from_musicxml(xml: &str) -> Result<Vec<NoteEvent>, MusicXmlError> {
         (a.quarters - b.quarters).abs() < 1e-9 && (a.bpm - b.bpm).abs() < 1e-9
     });
 
-    let mut notes: Vec<NoteEvent> = raw
+    let mut pairs: Vec<(NoteEvent, SheetNoteMeta)> = raw
         .into_iter()
         .filter(|note| note.dur_q > 0.0)
-        .map(|note| NoteEvent {
-            pitch: note.pitch,
-            start_time: seconds_at(&tempos, note.start_q),
-            end_time: seconds_at(&tempos, note.start_q + note.dur_q),
-            velocity: note.velocity,
-            track: note.track,
-            instrument: note.instrument,
+        .map(|note| {
+            (
+                NoteEvent {
+                    pitch: note.pitch,
+                    start_time: seconds_at(&tempos, note.start_q),
+                    end_time: seconds_at(&tempos, note.start_q + note.dur_q),
+                    velocity: note.velocity,
+                    track: note.track,
+                    instrument: note.instrument,
+                },
+                SheetNoteMeta {
+                    // One page per XML; the transcriber fills the number in.
+                    page: 0,
+                    measure: note.measure,
+                    staff: note.staff,
+                    step: note.step,
+                    alter: note.alter,
+                    octave: note.octave,
+                    bottom_line_diatonic: note.bottom_line,
+                    position_q: note.position_q,
+                    measure_len_q: note.measure_len_q,
+                },
+            )
         })
         .collect();
-    notes.sort_by(|a, b| {
+    // Same key as the merge's global sort: (start, pitch), stable through
+    // the track order this leaves intact for exact ties.
+    pairs.sort_by(|(a, _), (b, _)| {
         a.start_time
             .partial_cmp(&b.start_time)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.pitch.cmp(&b.pitch))
             .then(a.track.cmp(&b.track))
     });
-    Ok(notes)
+
+    let measures = raw_measures
+        .into_iter()
+        .map(|measure| {
+            let start_time = seconds_at(&tempos, measure.start_q);
+            let end_time = seconds_at(&tempos, measure.end_q);
+            MeasureSpan {
+                measure: measure.measure,
+                start_time,
+                duration: (end_time - start_time).max(0.0),
+                length_q: measure.length_q,
+            }
+        })
+        .collect();
+
+    Ok(ParsedScore {
+        notes: pairs.iter().map(|(note, _)| note.clone()).collect(),
+        sheet: pairs.into_iter().map(|(_, meta)| meta).collect(),
+        measures,
+    })
+}
+
+/// Parses MusicXML into note events, in ascending start-time order.
+///
+/// The notes-only convenience over [`parse_musicxml`] — the sheet
+/// sidecar is what the merged pipeline ([`parsed_score`](fn@parse_musicxml))
+/// exists for.
+pub fn notes_from_musicxml(xml: &str) -> Result<Vec<NoteEvent>, MusicXmlError> {
+    Ok(parse_musicxml(xml)?.notes)
 }
 
 /// Applies one `<note>` element to the walk state. Rests and grace notes
@@ -362,6 +608,19 @@ fn handle_note(
             }
         }
 
+        // The printed placement rides along with the sounding note. A
+        // tie's later segments are placement-equivalent — the merged
+        // event keeps the first segment's meta.
+        let (step, alter, octave) = written_pitch_of(note);
+        let staff = staff.clamp(0, u8::MAX as u16) as u8;
+        let bottom_line = walk
+            .clefs
+            .get((staff as usize) - 1)
+            .copied()
+            .flatten()
+            .map_or(32, |clef| {
+                bottom_line_diatonic(clef.sign, clef.line, clef.octave_change)
+            });
         let raw = RawNote {
             start_q,
             dur_q,
@@ -369,6 +628,14 @@ fn handle_note(
             velocity: velocity_of(note),
             track,
             instrument: instrument.clone(),
+            staff,
+            measure: walk.measure,
+            step,
+            alter,
+            octave,
+            bottom_line,
+            position_q: ((start_q - walk.measure_start_q).max(0.0) as f32).max(0.0),
+            measure_len_q: 0.0, // stamped when the measure's walk ends
         };
         if tied_start {
             walk.open_tie = Some(raw);
@@ -762,5 +1029,137 @@ mod tests {
         let parsed = notes(&xml);
         assert_eq!(parsed[0].pitch, 0);
         assert_eq!(parsed[1].pitch, 127);
+    }
+
+    fn parsed(xml: &str) -> ParsedScore {
+        parse_musicxml(xml).expect("parses")
+    }
+
+    #[test]
+    fn sheet_meta_rides_along_one_to_one() {
+        let upper = note_xml("C", 5, 4, "<staff>1</staff>");
+        let lower = note_xml("E", 3, 8, "<staff>2</staff>");
+        let xml = score(&[
+            (
+                "1",
+                &format!(
+                    "<attributes><divisions>4</divisions><staves>2</staves><sound tempo=\"60\"/>\
+                     <clef number=\"1\"><sign>G</sign><line>2</line></clef>\
+                     <clef number=\"2\"><sign>F</sign><line>4</line></clef></attributes>{upper}"
+                ),
+            ),
+            ("2", &format!("{lower}{upper}")),
+        ]);
+        let score = parsed(&xml);
+        assert_eq!(score.notes.len(), 3);
+        assert_eq!(score.sheet.len(), 3, "one meta per note");
+        // The C5 on staff 1: diatonic C5 = 5*7+0 = 35, treble bottom line
+        // = 30 (E4). The first staff-1 note opens measure 0, which holds
+        // exactly its own quarter.
+        let high = score
+            .sheet
+            .iter()
+            .find(|meta| meta.staff == 1)
+            .expect("staff-1 note");
+        assert_eq!(high.step, 0);
+        assert_eq!(high.octave, 5);
+        assert_eq!(high.bottom_line_diatonic, 30);
+        assert_eq!(high.measure, 0);
+        assert_eq!(high.position_q, 0.0);
+        assert_eq!(high.measure_len_q, 1.0, "one quarter in this measure");
+        // The staff-2 E3 is measure 1's first note (no backup here): it
+        // opens the measure, which totals 3.0 quarters.
+        let low = score
+            .sheet
+            .iter()
+            .find(|meta| meta.staff == 2)
+            .expect("staff-2 note");
+        assert_eq!(low.measure, 1);
+        assert_eq!(low.position_q, 0.0);
+        assert_eq!(low.measure_len_q, 3.0);
+    }
+
+    #[test]
+    fn clef_change_replaces_the_bottom_line() {
+        // Staff 1 switches from treble to bass clef mid-score.
+        let xml = score(&[
+            (
+                "1",
+                &format!(
+                    "<attributes><divisions>4</divisions><staves>1</staves>\
+                     <clef><sign>G</sign></clef></attributes>{}",
+                    note_xml("C", 4, 4, "")
+                ),
+            ),
+            (
+                "2",
+                &format!(
+                    "<attributes><clef><sign>F</sign><line>4</line></clef></attributes>{}",
+                    note_xml("C", 4, 4, "")
+                ),
+            ),
+        ]);
+        let score = parsed(&xml);
+        assert_eq!(score.sheet[0].bottom_line_diatonic, 30, "treble: E4");
+        assert_eq!(score.sheet[1].bottom_line_diatonic, 18, "bass: G2");
+    }
+
+    #[test]
+    fn measures_span_the_written_length() {
+        // Pickup measure: one quarter out of a nominal 4/4.
+        let xml = score(&[
+            (
+                "1",
+                &format!(
+                    "<attributes><divisions>4</divisions></attributes>{}",
+                    note_xml("C", 4, 4, "")
+                ),
+            ),
+            ("2", &format!("{}{}", note_xml("C", 4, 4, ""), note_xml("C", 4, 8, ""))),
+        ]);
+        let spans = parsed(&xml).measures;
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].measure, 0);
+        assert_eq!(spans[0].length_q, 1.0, "pickup = its actual content");
+        assert_eq!(spans[1].length_q, 3.0);
+        // 60 bpm (sound=60 above? no → default 120): start times 0 and 0.5s.
+        assert_eq!(spans[0].start_time, 0.0);
+        assert_eq!(spans[1].start_time, 0.5);
+        assert_eq!(spans[1].duration, 1.5);
+    }
+
+    #[test]
+    fn chord_notes_share_the_printed_slot() {
+        let xml = score(&[(
+            "1",
+            "<attributes><divisions>4</divisions></attributes>\
+             <note><pitch><step>G</step><octave>4</octave></pitch>\
+             <duration>4</duration><type>quarter</type></note>\
+             <note><chord/><pitch><step>B</step><octave>4</octave></pitch>\
+             <duration>4</duration><type>quarter</type></note>",
+        )]);
+        let score = parsed(&xml);
+        assert_eq!(score.sheet.len(), 2);
+        assert_eq!(score.sheet[0].position_q, 0.0);
+        assert_eq!(score.sheet[1].position_q, 0.0, "chord tone, same slot");
+        assert_eq!(score.sheet[1].step, 6);
+        assert_eq!(score.sheet[1].octave, 4);
+    }
+
+    #[test]
+    fn written_pitch_survives_a_malformed_pitch() {
+        let broken = note_xml("X", 4, 4, "")
+            .replace("<step>X</step>", "<step></step>");
+        let xml = score(&[(
+            "1",
+            &format!("<attributes><divisions>4</divisions></attributes>{broken}"),
+        )]);
+        let score = parsed(&xml);
+        assert_eq!(score.sheet.len(), 1);
+        // Defaults (C4) instead of a dropped row: the note keeps its
+        // measure/time identity even when the pitch text is unreadable.
+        assert_eq!(score.sheet[0].step, 0);
+        assert_eq!(score.sheet[0].octave, 4);
+        assert_eq!(score.notes[0].pitch, 0);
     }
 }

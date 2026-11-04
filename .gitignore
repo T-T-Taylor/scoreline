@@ -18,3 +18,7 @@ Thumbs.db
 .idea
 .vscode
 *.swp
+
+# Generated render output (any run of the CLI)
+/composed.mp4
+/annotated.mp4
