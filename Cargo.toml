@@ -34,4 +34,7 @@ scoreline-video-io = { path = "crates/video-io" }
 scoreline-compositing = { path = "crates/compositing" }
 scoreline-pdf-input = { path = "crates/pdf-input" }
 scoreline-alignment = { path = "crates/alignment" }
+scoreline-preview = { path = "crates/preview" }
 scoreline-cli = { path = "crates/cli" }
+cpal = "0.18"
+winit = { version = "0.30", default-features = false, features = ["x11", "wayland", "rwh_06"] }

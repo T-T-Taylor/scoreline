@@ -28,7 +28,7 @@ queue (rest of Step 9), the Tauri + Svelte GUI (Step 10).
 | `crates/render` | wgpu render engine: style layout (pure CPU math) → instanced-quad GPU paint (Falling shipped) |
 | `crates/video-io` | FFmpeg decode/encode: video frames in as RGBA8, composited video out with the original audio passed through |
 | `crates/compositing` | Export pipeline: decode → falling-notes overlay → blend → encode, source audio passed through |
-| `crates/preview` | *(planned)* Real-time preview with split-test variants |
+| `crates/preview` | Real-time preview: the aligned overlay playing live over the recording, paced by the audio clock |
 | `crates/export` | *(planned)* Batch export queue |
 | `crates/cli` | The `scoreline` binary: PDF + recording → aligned, annotated video in one command |
 | `frontend/` + `src-tauri/` | *(planned)* Tauri + Svelte GUI |
@@ -233,13 +233,6 @@ $ cargo run -p scoreline-cli --release -- \
     testdata/stars-were-gleaming-christmas-medley.pdf "testdata/Winter 1.mp4"
 ```
 
-```console
-$ export SCORELINE_PDFIUM_LIB="$PWD/testdata/lib/libpdfium.so"
-$ export PATH="$HOME/.venvs/omr/bin:$PATH"          # oemer in its venv
-$ cargo run -p scoreline-cli --release -- \
-    testdata/stars-were-gleaming-christmas-medley.pdf "testdata/Winter 1.mp4"
-```
-
 oemer is picky about its Python environment: its 2022-era ONNX models
 fail on onnxruntime ≥ 1.16 (negative `pads` attributes, rejected at
 load) and the 1.15.1 wheels carry a stale executable-stack ELF flag that
@@ -248,6 +241,47 @@ an equivalent header tweak) after installing. Python ≤ 3.12 is needed:
 older onnxruntime wheels don't exist for 3.13. On this dev machine the
 working combo lives in `~/.venvs/omr` (Python 3.11 + onnxruntime 1.15.1,
 numpy < 2).
+
+## Trying the preview
+
+`crates/preview` plays the aligned overlay **live** instead of
+re-encoding: the audio track is the master clock (the device callback
+counts delivered samples, and media time is simply
+`samples / device_rate` — rate mismatches are a stateless linear
+resampler on the producer side), video frames present as the clock
+reaches them, and without audio or display hardware the same story
+degrades silently/nonzero-exit rather than crashing:
+
+```console
+$ export SCORELINE_PDFIUM_LIB="$PWD/testdata/lib/libpdfium.so"
+$ export PATH="$HOME/.venvs/omr/bin:$PATH"   # oemer, for a cold OMR cache
+$ cargo run -p scoreline-preview --example preview -- \
+    score.pdf performance.mp4
+[1/3] transcribing sheet music (cold OMR cache: minutes per page)…
+      596 notes
+[2/3] extracting audio features…
+[3/3] aligning score to recording…
+      overall confidence 0.40
+
+[4/4] opening the preview window (close it to stop)…
+```
+
+Same OMR cache and options as the CLI (`--dpi`, `--cache`, `--no-cache`).
+Architecture notes, since they lock the later GUI in:
+
+* the pure, unit-tested sync core is `Clock` (sample-accurate playback
+  clock), `SampleRing` (SPSC ring, underrun = silence while the clock
+  keeps flowing), and `resample_at` (rate mismatch handled by the
+  producer);
+* audio out is cpal; no device → the same clock is advanced by a wall
+  ticker and the preview plays silent;
+* the window is pinned to the video's pixel size (no rescaling), frames
+  ship as RGBA over a bounded mpsc, uploaded via `queue.write_texture`;
+  pacing stays on the player thread so the window never blocks on audio.
+
+The headless failure mode on a display-less machine is a clean error —
+`Present("can't open a display: …")` — after the alignment completes,
+which is how CI can assert the whole chain minus the window itself.
 
 ## Conventions
 

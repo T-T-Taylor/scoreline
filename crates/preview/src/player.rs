@@ -1,0 +1,238 @@
+//! The preview loop: decode → lay out → paint → present, paced by the
+//! playback [`Clock`].
+//!
+//! Audio position is the master clock: a decoded frame with timestamp
+//! *t* is presented once the audio callback has delivered up to *t*
+//! (or once the wall clock says so, in silent mode). The [`Presenter`]
+//! trait is the seam that keeps everything upstream of it hardware-free:
+//! the window implementation lives in [`crate::window`], and headless
+//! tests can present into a recorder instead.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use scoreline_audio_features::DecodedAudio;
+use scoreline_compositing::overlay_onto;
+use scoreline_core::{AlignedTimeline, Color, RenderConfig};
+use scoreline_render::{RenderError, Renderer, StyleContext, falling_quads};
+use scoreline_video_io::{VideoDecoder, VideoError};
+
+use crate::clock::{Clock, SampleRing, resample_at};
+use crate::PreviewError;
+
+/// Destinations the composed frames are shown through — a window in
+/// [`crate::window`], a snapshot recorder in tests.
+pub trait Presenter {
+    fn present(&mut self, rgba: &[u8], size: (u32, u32), time: f64) -> Result<(), PreviewError>;
+}
+
+/// The alignment's context — one preview run.
+#[derive(Debug, Clone)]
+pub struct Preview {
+    pub video_path: PathBuf,
+    pub timeline: AlignedTimeline,
+    pub config: RenderConfig,
+}
+
+/// How much audio the feeder keeps between the play position and the
+/// write cursor, in seconds of device samples. Enough slack to survive
+/// scheduler hiccups, little enough to start fast.
+const FEEDER_KEEP_AHEAD_SECONDS: f64 = 0.2;
+/// Seconds of audio pre-buffered before the first video frame is
+/// presented, so the opening isn't played over a cold ring.
+const PREBUFFER_SECONDS: f64 = 0.1;
+/// Batches the feeder resamples per poll — small enough to track the
+/// play position closely, large enough not to thrash the ring on
+/// single-sample work.
+const FEEDER_BATCH: usize = 512;
+/// The silent fallback's virtual sample rate: the wall-clock ticker
+/// advances this many "samples" per second, so [`Clock::now`] stays a
+/// plain division in both modes.
+const SILENT_TICK_RATE: f64 = 1000.0;
+/// The ring is sized before the device's rate is known, so it's built
+/// to hold a quarter second at a generous ceiling of real device rates
+/// — oversized is merely sunk memory (~200 KiB).
+const RING_CAPACITY: usize = (0.25 * 96_000.0) as usize;
+
+/// Runs the preview against `presenter`, blocking until the video ends.
+///
+/// Audio comes from `video_path`'s own track (any codec [`dec`] already
+/// handles), played through the output device with each channel fed the
+/// same mono sample. Without an audio device the same loop runs on the
+/// wall clock, silently.
+///
+/// [`dec`]: scoreline_audio_features::decode_file
+pub fn run(preview: &Preview, presenter: &mut impl Presenter) -> Result<(), PreviewError> {
+    let decoded = scoreline_audio_features::decode_file(&preview.video_path)
+        .map_err(|error| PreviewError::AudioDecode(error.to_string()))?;
+
+    let ring = Arc::new(SampleRing::new(RING_CAPACITY));
+    let audio_out = match crate::audio::open(Arc::clone(&ring), decoded.sample_rate) {
+        Ok(out) => Some(out),
+        Err(PreviewError::NoAudio(reason)) => {
+            eprintln!("[preview] {reason}");
+            None
+        }
+        Err(other) => return Err(other),
+    };
+
+    // The device's clock, or — silently — a virtual 1 kHz wall clock the
+    // ticker advances in place of a device callback.
+    let clock = match &audio_out {
+        Some(audio) => audio.clock(),
+        None => {
+            let clock = Arc::new(Clock::new(SILENT_TICK_RATE));
+            spawn_silent_ticker(Arc::clone(&clock));
+            clock
+        }
+    };
+
+    // The feeder owns the decoded audio; nothing downstream needs it.
+    let feeder_done = match &audio_out {
+        Some(_) => {
+            let done = Arc::new(AtomicBool::new(false));
+            spawn_feeder(decoded, Arc::clone(&ring), Arc::clone(&clock), Arc::clone(&done));
+            Some(done)
+        }
+        None => {
+            drop(decoded);
+            None
+        }
+    };
+
+    // Pre-buffer before the very first frame so the opening doesn't
+    // play over a cold ring. The feeder's own exhaustion (a short
+    // recording) also unblocks — those rings never fill.
+    if let (Some(done), Some(audio)) = (&feeder_done, &audio_out) {
+        let target = (audio.device_rate() as f64 * PREBUFFER_SECONDS) as u64;
+        while !done.load(Ordering::Relaxed) && ring.available() < target {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    let renderer = Renderer::new().map_err(render_error)?;
+    let mut decoder = VideoDecoder::open(&preview.video_path).map_err(video_error)?;
+    let (width, height) = decoder.dimensions();
+
+    for decoded_frame in decoder.by_ref() {
+        let frame = decoded_frame.map_err(video_error)?;
+        wait_until(&clock, frame.time);
+
+        let context = StyleContext {
+            timeline: &preview.timeline,
+            config: &preview.config,
+            canvas: (width as f32, height as f32),
+            now: frame.time,
+        };
+        let quads = falling_quads(&context);
+        let overlay = renderer
+            .paint_rgba(Color::TRANSPARENT, &quads, (width, height))
+            .map_err(render_error)?;
+
+        let mut base = frame.pixels;
+        overlay_onto(&mut base, &overlay.pixels).map_err(|error| {
+            PreviewError::Compose(format!("compositing frame at {:.2}s: {error}", frame.time))
+        })?;
+        presenter.present(&base, (width, height), frame.time)?;
+    }
+
+    Ok(())
+}
+
+/// Opens the device — success or the silent fallback, which is
+/// `Err(NoAudio)`'s meaning in this pipeline, not a hard failure.
+fn spawn_silent_ticker(clock: Arc<Clock>) {
+    std::thread::Builder::new()
+        .name("scoreline-preview-silent-tick".into())
+        .spawn(move || loop {
+            // 50 ms beats → advance 50 "samples" at the 1 kHz rate.
+            std::thread::sleep(Duration::from_millis(50));
+            clock.advance(50);
+        })
+        .expect("spawning the silent ticker thread");
+}
+
+/// The ring's supply thread: keeps [`FEEDER_KEEP_AHEAD_SECONDS`] of
+/// resampled media between the play position and the write cursor,
+/// pushing exactly the device slots it owns — slot numbers come from
+/// `ring.written()`, so producer indexing and the clock's counting can
+/// never disagree.
+fn spawn_feeder(
+    decoded: DecodedAudio,
+    ring: Arc<SampleRing>,
+    clock: Arc<Clock>,
+    done: Arc<AtomicBool>,
+) {
+    std::thread::Builder::new()
+        .name("scoreline-preview-feeder".into())
+        .spawn(move || {
+            let media_rate = decoded.sample_rate as f64;
+            let device_rate = clock.rate();
+            // Every media sample, mapped onto the device grid once.
+            let total_device_samples =
+                ((decoded.samples.len() as f64) * device_rate / media_rate).ceil() as u64;
+            let keep_ahead_samples =
+                (device_rate * FEEDER_KEEP_AHEAD_SECONDS) as u64;
+
+            loop {
+                let next = ring.written();
+                if next >= total_device_samples {
+                    break;
+                }
+                if next >= clock.played().saturating_add(keep_ahead_samples) {
+                    // Enough buffered — the callback needs to catch up.
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                let batch_end = (next + FEEDER_BATCH as u64).min(total_device_samples);
+                let batch: Vec<f32> = (next..batch_end)
+                    .map(|index| resample_at(&decoded.samples, media_rate, device_rate, index))
+                    .collect();
+                // A full ring takes what fits; un-pushed indices are
+                // simply retried on the next round (recomputed from
+                // `written()` — nothing is ever lost or duplicated).
+                ring.push(&batch);
+                std::thread::yield_now();
+            }
+            done.store(true, Ordering::Release);
+        })
+        .expect("spawning the feeder thread");
+}
+
+/// Sleeps until the clock reaches `target` — the frame-pacing beat.
+/// One-millisecond sleeps give a 30 fps frame ~33× scheduling slack.
+pub fn wait_until(clock: &Clock, target: f64) {
+    while clock.now() < target {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn render_error(error: RenderError) -> PreviewError {
+    match error {
+        RenderError::NoAdapter(_) => PreviewError::NoAdapter,
+        other => PreviewError::Render(other.to_string()),
+    }
+}
+
+fn video_error(error: VideoError) -> PreviewError {
+    PreviewError::Video(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_until_returns_immediately_for_elapsed_time() {
+        let clock = Clock::new(1000.0);
+        clock.advance(2000);
+        let started = std::time::Instant::now();
+        wait_until(&clock, 1.0);
+        assert!(
+            started.elapsed().as_secs_f64() < 0.1,
+            "past time must not block"
+        );
+    }
+}
