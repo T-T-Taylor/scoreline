@@ -19,8 +19,9 @@ horizontal strip scrolling right-to-left under a fixed playhead, with
 sounding notes' ink recolored live (that is now the default `scoreline`
 output; `--style falling` opts back into the waterfall). Batch export
 jobs (score + recording pairs on worker threads, with progress events
-and cancellation) live in the export queue, ready for the GUI. Next:
-the Tauri + Svelte GUI.
+and cancellation) live in the export queue, ready for the GUI. The
+Svelte + Vite frontend is scaffolded; next is the Tauri shell
+(`src-tauri/`) that drives the workspace crates.
 
 ## Repository layout
 
@@ -38,7 +39,8 @@ the Tauri + Svelte GUI.
 | `crates/preview` | Real-time preview: the aligned overlay playing live over the recording, paced by the audio clock |
 | `crates/export` | Batch export queue: full pipelines as jobs — progress events, cancellation, bounded parallelism |
 | `crates/cli` | The `scoreline` binary: PDF + recording → aligned, annotated video in one command |
-| `frontend/` + `src-tauri/` | *(planned)* Tauri + Svelte GUI |
+| `frontend/` | Svelte 5 + Vite GUI (scaffolded: shell view on Tauri dev conventions) |
+| `src-tauri/` | *(planned)* Tauri shell bridging the GUI to the workspace crates |
 
 ## Building
 

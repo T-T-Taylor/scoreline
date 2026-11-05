@@ -1,0 +1,23 @@
+:root {
+  /* Scoreline palette: paper-white sheet over dark stage, mint/sky
+     accents matching the render themes. */
+  --paper: #f7f5ee;
+  --stage: #101215;
+  --ink: #26221c;
+  --accent-mint: #5dd39e;
+  --accent-sky: #6ec1e4;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--ink);
+  background: var(--stage);
+}
+
+* {
+  margin: 0;
+  box-sizing: border-box;
+}
+
+body {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+}
