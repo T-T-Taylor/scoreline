@@ -12,6 +12,7 @@ scoreline-audio-features = { workspace = true }
 scoreline-compositing = { workspace = true }
 scoreline-core = { workspace = true }
 scoreline-render = { workspace = true }
+scoreline-sheet = { workspace = true }
 scoreline-video-io = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }

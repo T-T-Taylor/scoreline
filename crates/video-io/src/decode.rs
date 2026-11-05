@@ -43,10 +43,19 @@ pub struct VideoDecoder {
     stream_index: usize,
     /// The stream's time base; decoded frame PTS convert through this.
     time_base: Rational,
-    /// YUV/whatever → RGBA converter, configured from the decoder.
-    scaler: scaling::Context,
+    /// YUV/whatever → RGBA converter. Built from the *first decoded
+    /// frame*, not from the header: files whose codec parameters are
+    /// still unspecified at open (a seek-trimmed export whose stream
+    /// starts mid-GOP is one) abort inside swscale if the scaler is
+    /// built from the open-time guess.
+    scaler: Option<scaling::Context>,
+    /// The pixel format the current `scaler` was built for.
+    scaler_format: Option<Pixel>,
     scale_src: frame::Video,
     scale_dst: frame::Video,
+    /// Encoded dimensions from the stream parameters.
+    width: u32,
+    height: u32,
     fps: f64,
     /// Duration hint from the container, seconds.
     duration: f64,
@@ -117,31 +126,24 @@ impl VideoDecoder {
         };
 
         let (width, height) = (decoder.width(), decoder.height());
-        let source_format = decoder.format();
 
-        // Same-dimensions scale: the scaler's only job here is pixel-format
-        // conversion into a predictable RGBA layout.
-        let scaler = scaling::Context::get(
-            source_format,
-            width,
-            height,
-            Pixel::RGBA,
-            width,
-            height,
-            scaling::flag::Flags::BILINEAR,
-        )
-        .map_err(ff)?;
-        let scale_src = ffmpeg::frame::Video::new(source_format, width, height);
-        let scale_dst = ffmpeg::frame::Video::new(Pixel::RGBA, width, height);
+        // The pixel format is whatever the first decoded frame says;
+        // `receive_frame` replaces `scale_src`'s contents wholesale, so
+        // its open-time format is a placeholder only.
+        let scale_src = frame::Video::new(Pixel::RGBA, width, height);
+        let scale_dst = frame::Video::new(Pixel::RGBA, width, height);
 
         Ok(Self {
             ictx,
             decoder,
             stream_index,
             time_base,
-            scaler,
+            scaler: None,
+            scaler_format: None,
             scale_src,
             scale_dst,
+            width,
+            height,
             fps,
             duration,
             pending: VecDeque::new(),
@@ -154,7 +156,7 @@ impl VideoDecoder {
 
     /// Encoded frame dimensions.
     pub fn dimensions(&self) -> (u32, u32) {
-        (self.scale_src.width(), self.scale_src.height())
+        (self.width, self.height)
     }
 
     /// Average frame rate of the underlying stream (0.0 when unknown).
@@ -228,7 +230,26 @@ impl VideoDecoder {
                             / f64::from(self.time_base.denominator());
                     self.scale_src.set_kind(ffmpeg::picture::Type::None);
                     self.scale_dst.set_pts(Some(pts));
-                    self.scaler.run(&self.scale_src, &mut self.scale_dst).map_err(ff)?;
+                    // First frame (or first after a format change) —
+                    // now the source format is knowable for real.
+                    if self.scaler_format != Some(self.scale_src.format()) {
+                        self.scaler_format = Some(self.scale_src.format());
+                        self.scaler = Some(
+                            scaling::Context::get(
+                                self.scale_src.format(),
+                                self.scale_src.width(),
+                                self.scale_src.height(),
+                                Pixel::RGBA,
+                                self.width,
+                                self.height,
+                                scaling::flag::Flags::BILINEAR,
+                            )
+                            .map_err(ff)?,
+                        );
+                    }
+                    if let Some(scaler) = self.scaler.as_mut() {
+                        scaler.run(&self.scale_src, &mut self.scale_dst).map_err(ff)?;
+                    }
 
                     self.pending.push_back(VideoFrame {
                         index: self.next_index,

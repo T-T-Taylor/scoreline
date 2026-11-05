@@ -12,28 +12,34 @@
 //!    track into chroma frames (works straight off a video file).
 //! 3. **align** — scoreline-alignment's banded DTW maps every score note
 //!    into the recording's time axis.
-//! 4. **compose** — scoreline-compositing paints the falling-notes
-//!    overlay over the video frames and re-encodes, audio untouched.
+//! 4. **compose** — scoreline-compositing paints the overlay over the
+//!    video frames and re-encodes, audio untouched: the sheet-scroll
+//!    band (default) or the falling-notes overlay (`--style falling`).
 
 use std::path::PathBuf;
 
 use scoreline_compositing::{ComposeParams, compose_video};
-use scoreline_pdf_input::{TranscribeOptions, pdf_to_notes};
+use scoreline_core::{Rect, RenderConfig, StyleType};
+use scoreline_pdf_input::{TranscribeOptions, transcribe_score};
+use scoreline_sheet::{DEFAULT_BAND, SheetLayer};
 
 const USAGE: &str = "\
-scoreline — falling-notes overlays for real recordings
+scoreline — sheet-scroll & falling-note overlays for real recordings
 
 usage:
   scoreline <score.pdf> <recording.(mp4|mov|mkv|mp3|wav|m4a)> [options]
 
 options:
-  --out <file>    output video path (default: composed.mp4)
-  --start <sec>   compose from this time, with --end (default: whole video)
-  --end <sec>     compose up to this time, with --start
-  --dpi <n>       PDF rasterization DPI (default: 300)
-  --cache <dir>   OMR cache directory (default: per-user cache dir)
-  --no-cache      don't read or write any OMR cache
-  -h, --help      show this help";
+  --out <file>      output video path (default: composed.mp4)
+  --style <s>       sheet (default: printed score scrolling under a
+                    playhead, sounding notes recolored) or falling
+                    (Synthesia-style waterfall)
+  --start <sec>     compose from this time, with --end (default: whole video)
+  --end <sec>       compose up to this time, with --start
+  --dpi <n>         PDF rasterization DPI (default: 300)
+  --cache <dir>     OMR cache directory (default: per-user cache dir)
+  --no-cache        don't read or write any OMR cache
+  -h, --help        show this help";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = match parse_args(std::env::args().skip(1)) {
@@ -45,10 +51,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(message) => return Err(format!("{message}\n\n{USAGE}").into()),
     };
 
-    // [1/4] PDF → notes. oemer's per-page inference is minutes-long on a
-    // cold cache, so say so before the quiet stretch.
+    // [1/4] PDF → transcribed score. oemer's per-page inference is
+    // minutes-long on a cold cache, so say so before the quiet stretch.
     println!("[1/4] transcribing sheet music (cold OMR cache: minutes per page)…");
-    let notes = pdf_to_notes(&cli.pdf, &cli.options)?;
+    let score = transcribe_score(&cli.pdf, &cli.options)?;
+    let notes = &score.notes;
     let score_length = notes
         .iter()
         .map(|note| note.end_time)
@@ -75,7 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // [3/4] DTW: score notes ↔ recording chroma.
     println!("[3/4] aligning score to recording…");
-    let aligned = scoreline_alignment::align(&notes, &chroma, Default::default())?;
+    let aligned = scoreline_alignment::align(notes, &chroma, Default::default())?;
     println!(
         "      overall confidence {:.2}",
         aligned.overall_confidence()
@@ -85,8 +92,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // [4/4] Overlay + re-encode (original audio passes through).
+    // Sheet mode (the default) builds its layer from the score and the
+    // alignment's warp path; falling mode composites full-canvas.
     println!("[4/4] composing overlay…");
+    let (config, sheet) = if cli.sheet {
+        println!("      sheet-scroll band (strip + scroll map)…");
+        let layer = SheetLayer::build(&score, &aligned.timeline, score.staves_per_system)?;
+        (
+            RenderConfig {
+                style: StyleType::Horizontal,
+                position: DEFAULT_BAND,
+                ..RenderConfig::default()
+            },
+            Some(layer),
+        )
+    } else {
+        (
+            RenderConfig {
+                style: StyleType::Falling,
+                position: Rect::default(),
+                ..RenderConfig::default()
+            },
+            None,
+        )
+    };
     let params = ComposeParams {
+        config,
+        sheet,
         window: cli.window,
         ..ComposeParams::default()
     };
@@ -111,6 +143,8 @@ struct Cli {
     out: PathBuf,
     /// Composition time window, `(start, end)` seconds.
     window: Option<(f64, f64)>,
+    /// Sheet-scroll (true, default) or falling notes.
+    sheet: bool,
     options: TranscribeOptions,
 }
 
@@ -139,6 +173,7 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<ParseOutcome, Strin
         video,
         out: PathBuf::from("composed.mp4"),
         window: None,
+        sheet: true,
         options: TranscribeOptions {
             cache_dir: default_cache_dir(),
             ..TranscribeOptions::default()
@@ -159,6 +194,16 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<ParseOutcome, Strin
             "--out" => {
                 cli.out = value("--out")?.into();
                 index += 1; // consumed the flag's value too — the loop adds the flag itself
+            }
+            "--style" => {
+                cli.sheet = match value("--style")?.as_str() {
+                    "sheet" | "horizontal" => true,
+                    "falling" => false,
+                    other => {
+                        return Err(format!("--style wants sheet or falling, got {other}"));
+                    }
+                };
+                index += 1;
             }
             "--start" => {
                 start = Some(value("--start")?.parse().map_err(|_| "--start wants a number")?);
@@ -251,6 +296,21 @@ mod tests {
         assert_eq!(cli.options.cache_dir, Some(PathBuf::from("/tmp/omr")));
         let cli = parse(&["s.pdf", "r.mp4", "--no-cache"]);
         assert_eq!(cli.options.cache_dir, None);
+    }
+
+    #[test]
+    fn style_defaults_to_sheet_and_falling_opts_out() {
+        assert!(parse(&["s.pdf", "r.mp4"]).sheet, "sheet is the default");
+        assert!(parse(&["s.pdf", "r.mp4", "--style", "sheet"]).sheet);
+        assert!(!parse(&["s.pdf", "r.mp4", "--style", "falling"]).sheet);
+        let message = |args: &[&str]| {
+            parse_args(args.iter().map(|arg| arg.to_string())).expect_err("errors")
+        };
+        assert_eq!(
+            message(&["s.pdf", "r.mp4", "--style", "pulse"]),
+            "--style wants sheet or falling, got pulse"
+        );
+        assert_eq!(message(&["s.pdf", "r.mp4", "--style"]), "--style needs a value");
     }
 
     #[test]

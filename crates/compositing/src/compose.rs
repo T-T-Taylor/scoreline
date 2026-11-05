@@ -5,12 +5,12 @@
 //! 1. **probe** the source — stream metadata (fps fills the encoder's
 //!    options when unset).
 //! 2. **decode** the source's video frames (RGBA8, seconds timestamps).
-//! 3. per frame: **falling_quads** for `now = frame.time` over the video
-//!    dimensions, **painted** by the GPU with a transparent clear — the
-//!    renderer's premultiplied overlay contract.
-//! 4. **blend** the overlay onto the decoded frame in place (pure math
-//!    from [`crate::blend`], tested separately).
-//! 5. **encode** the composited frame at its original timestamp, with the
+//! 3. per frame, by style: the sheet-scroll band draws onto the frame
+//!    in place (CPU), or **falling_quads** for `now = frame.time` is
+//!    **painted** by the GPU with a transparent clear — the renderer's
+//!    premultiplied overlay contract — and **blended** onto the decoded
+//!    frame (pure math from [`crate::blend`], tested separately).
+//! 4. **encode** the composited frame at its original timestamp, with the
 //!    source's audio track passed through untouched (registered before
 //!    the first frame, as the muxer requires).
 //!
@@ -18,8 +18,9 @@
 
 use std::path::Path;
 
-use scoreline_core::{AlignedTimeline, Color, RenderConfig};
+use scoreline_core::{AlignedTimeline, Color, RenderConfig, StyleType};
 use scoreline_render::{Renderer, StyleContext, falling_quads};
+use scoreline_sheet::SheetLayer;
 use scoreline_video_io::{VideoDecoder, VideoEncoder, VideoEncoderOptions, probe};
 
 use crate::blend::overlay_onto;
@@ -32,6 +33,11 @@ pub struct ComposeParams {
     /// The normalized `position` region is resolved against the video's
     /// pixel dimensions.
     pub config: RenderConfig,
+    /// The sheet-scroll layer for `StyleType::Horizontal` runs: the
+    /// re-flowed strip, scroll map, and highlight windows, built once
+    /// from the transcribed score and the aligned timeline. Required
+    /// when `config.style` is `Horizontal`, ignored otherwise.
+    pub sheet: Option<SheetLayer>,
     /// Source-video time window to composite, `(start, end)` seconds.
     /// `None` composites the whole video. Frames are decoded from the
     /// keyframe at-or-before `start` and stop once past `end`.
@@ -53,12 +59,15 @@ pub struct ComposeStats {
     pub size: (u32, u32),
 }
 
-/// Composites the aligned timeline's falling-notes visualization over
-/// `source`'s video frames and encodes the result (original audio passed
-/// through) to `output`.
+/// Composites the aligned timeline's visualization over `source`'s
+/// video frames and encodes the result (original audio passed through)
+/// to `output`.
 ///
-/// GPU note: the overlay painter needs a wgpu adapter — on headless
-/// machines without one this fails with
+/// Style decides the paint path: `StyleType::Horizontal` draws the
+/// sheet-scroll band from `params.sheet` (pure CPU — no GPU adapter
+/// needed), everything else paints the falling-notes overlay on the
+/// GPU. On headless machines without a GPU adapter the falling path
+/// fails with
 /// [`CompositingError::Render`]([`scoreline_render::RenderError::NoAdapter`]).
 pub fn compose_video(
     source: impl AsRef<Path>,
@@ -69,14 +78,24 @@ pub fn compose_video(
     let source = source.as_ref();
     let output = output.as_ref();
 
-    // Cheap parameter validation first: invalid windows must error before
-    // any GPU/FFmpeg work so callers get the precise error.
+    // Cheap parameter validation first: invalid windows and a missing
+    // sheet layer must error before any GPU/FFmpeg work so callers get
+    // the precise error.
     let (window_start, window_end) = match params.window {
         None => (None, None),
         Some((start, end)) if start.is_finite() && end.is_finite() && start >= 0.0 && end >= start => {
             (Some(start), Some(end))
         }
         Some((start, end)) => return Err(CompositingError::InvalidWindow { start, end }),
+    };
+    let config = params.config;
+    let sheet = match config.style {
+        StyleType::Horizontal => Some(
+            params
+                .sheet
+                .ok_or(CompositingError::SheetLayerMissing)?,
+        ),
+        _ => None,
     };
 
     let info = probe::probe(source)?;
@@ -85,9 +104,15 @@ pub fn compose_video(
     let mut decoder = VideoDecoder::open(source)?;
     let (width, height) = decoder.dimensions();
 
-    // The GPU painter is created before the output file so a missing
-    // adapter fails the call without leaving a half-written export.
-    let renderer = Renderer::new()?;
+    // The GPU painter is only needed by the falling path, and created
+    // before the output file so a missing adapter fails the call
+    // without leaving a half-written export. The sheet path paints on
+    // the CPU and never touches the GPU.
+    let renderer = if sheet.is_none() {
+        Some(Renderer::new()?)
+    } else {
+        None
+    };
 
     let mut encoder_options = params.encoder;
     if encoder_options.fps.is_none() && source_fps > 0.0 {
@@ -105,7 +130,6 @@ pub fn compose_video(
         decoder.seek_to(start)?;
     }
 
-    let config = params.config;
     let mut stats = ComposeStats {
         frames_written: 0,
         seconds: 0.0,
@@ -121,17 +145,26 @@ pub fn compose_video(
             }
         }
 
-        let context = StyleContext {
-            timeline,
-            config: &config,
-            canvas: (width as f32, height as f32),
-            now: frame.time,
-        };
-        let quads = falling_quads(&context);
-        let overlay = renderer.paint_rgba(Color::TRANSPARENT, &quads, (width, height))?;
-
         let mut base = frame.pixels;
-        overlay_onto(&mut base, &overlay.pixels)?;
+        if let Some(sheet) = &sheet {
+            // Sheet-scroll: the band draws over the frame on the CPU —
+            // paper over the video, ink highlighted as notes sound.
+            sheet.draw(&mut base, (width, height), config.position, frame.time, &config);
+        } else {
+            // Falling: GPU-painted overlay blended onto the frame.
+            let context = StyleContext {
+                timeline,
+                config: &config,
+                canvas: (width as f32, height as f32),
+                now: frame.time,
+            };
+            let quads = falling_quads(&context);
+            let overlay = renderer
+                .as_ref()
+                .expect("falling style implies a renderer")
+                .paint_rgba(Color::TRANSPARENT, &quads, (width, height))?;
+            overlay_onto(&mut base, &overlay.pixels)?;
+        }
         encoder.write_frame(&base, frame.time)?;
 
         let first = *first_time.get_or_insert(frame.time);
@@ -164,5 +197,26 @@ mod tests {
                 "{window:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn horizontal_style_without_sheet_is_rejected_before_any_io() {
+        // Sheet-scroll needs its layer; the missing-source paths would
+        // fail later with a vaguer error, so the style/layer mismatch
+        // must win.
+        let params = ComposeParams {
+            config: RenderConfig {
+                style: StyleType::Horizontal,
+                ..RenderConfig::default()
+            },
+            sheet: None,
+            ..ComposeParams::default()
+        };
+        let timeline = AlignedTimeline::new(vec![], 10.0, 44_100, vec![]);
+        let result = compose_video("definitely-missing.mp4", "also-missing.mp4", &timeline, params);
+        assert!(
+            matches!(result, Err(CompositingError::SheetLayerMissing)),
+            "got {result:?}"
+        );
     }
 }

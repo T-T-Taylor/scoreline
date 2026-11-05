@@ -13,8 +13,12 @@ over the artist's own video footage. Open source, MIT licensed.
 and PDF input are in (handoff Steps 1–8), plus the headless `scoreline`
 CLI (Step 9) chaining them end to end: a sheet-music PDF plus the
 artist's recording in, an annotated video out — no MIDI required, that
-path is the product's primary one. Next: real-time preview + export
-queue (rest of Step 9), the Tauri + Svelte GUI (Step 10).
+path is the product's primary one. Step 10 ships the sheet-scroll view:
+the score's *actual printed notation*, re-flowed into one long
+horizontal strip scrolling right-to-left under a fixed playhead, with
+sounding notes' ink recolored live (that is now the default `scoreline`
+output; `--style falling` opts back into the waterfall). Next: export
+queue, the Tauri + Svelte GUI.
 
 ## Repository layout
 
@@ -27,7 +31,8 @@ queue (rest of Step 9), the Tauri + Svelte GUI (Step 10).
 | `crates/alignment` | Banded DTW alignment: score chroma ↔ recording chroma → `AlignedTimeline` |
 | `crates/render` | wgpu render engine: style layout (pure CPU math) → instanced-quad GPU paint (Falling shipped) |
 | `crates/video-io` | FFmpeg decode/encode: video frames in as RGBA8, composited video out with the original audio passed through |
-| `crates/compositing` | Export pipeline: decode → falling-notes overlay → blend → encode, source audio passed through |
+| `crates/compositing` | Export pipeline: decode → overlay (falling notes on the GPU, sheet band on the CPU) → blend → encode, source audio passed through |
+| `crates/sheet` | The sheet-scroll view: staff/barline detection, the page systems re-flowed into one strip, time→x scroll map, per-frame band draw |
 | `crates/preview` | Real-time preview: the aligned overlay playing live over the recording, paced by the audio clock |
 | `crates/export` | *(planned)* Batch export queue |
 | `crates/cli` | The `scoreline` binary: PDF + recording → aligned, annotated video in one command |
@@ -36,7 +41,59 @@ queue (rest of Step 9), the Tauri + Svelte GUI (Step 10).
 ## Building
 
 ```console
-$ cargo test          # 92 tests, zero warnings
+$ cargo test          # 132 tests, zero warnings
+```
+
+## Trying the sheet-scroll view
+
+The product's default view is the score's *printed notation* itself:
+every detected staff system is re-flowed into one long horizontal strip,
+scrolled right-to-left under a fixed playhead (a third of the band in
+from the left — two thirds of read-ahead), with the notes sounding
+*right now* recolored in their track color, Synthesia-lit-keys style.
+The band occupies the full frame width, top 45%; the artist's video
+stays visible below it. It is the `scoreline` CLI's default output:
+
+```console
+$ scoreline score.pdf performance.mp4 --out annotated.mp4
+[4/4] composing overlay…
+      sheet-scroll band (strip + scroll map)…
+      wrote annotated.mp4 (1920×1080, 204.3s span, 6129 frames) — original audio passed through
+```
+
+`--style falling` opts back into the Synthesia-style waterfall. The
+band scrolls through the alignment's warp path, so it tracks the
+artist's rubato rather than a constant speed, and it needs no GPU —
+the sheet path draws on the CPU (`SheetLayer::draw`), the same function
+the real-time preview calls. The preview example shares the flag
+(`--style sheet|falling`, default sheet).
+
+How the strip is built (`crates/sheet`):
+
+1. **detect** — staff lines group into systems (2 per system for a
+   grand staff, from the score's `<staves>` declaration); barline
+   columns are found by ink coverage over each system's rows, with
+   near-adjacent clusters fused (double barlines, dropouts).
+2. **strip** — each system is cropped, rescaled to one uniform band
+   height, and blitted left-to-right. Measures and notes carry strip
+   pixel geometry: detection's boxes are geometry ground truth, oemer's
+   MusicXML measures are time ground truth, and where the two disagree
+   (oemer merges printed measures it couldn't see barlines for) each
+   page's boxes are distributed across its measures proportionally to
+   measure duration, every measure keeping at least one box.
+3. **scroll** — recording time → strip x, composed of the DTW warp
+   (audio↔score seconds) and the measure boxes' score-time windows.
+4. **layer** — per-frame band draw: paper over the video, ink
+   recolored where notes sound, playhead line.
+
+The `strip_probe` example runs the whole sheet stage on a real PDF and
+writes annotated diagnostics (detected systems/barlines on each page,
+the assembled strip with note spots painted as squares) for eyeballing:
+
+```console
+$ cargo run -p scoreline-sheet --release --example strip_probe -- \
+    testdata/stars-were-gleaming-christmas-medley.pdf /tmp/sheet-probe \
+    --cache ~/.cache/scoreline/omr
 ```
 
 ## Trying MIDI parsing
@@ -134,9 +191,11 @@ wrote composed.mp4 (1920×1080, 10.00s span, 250 frames) — original audio pass
 
 The example uses an identity timeline (score time = audio time), exactly
 like `render_frame`; real exports pass an aligned timeline from Step 4
-into the very same `compose_video` call. Like the GPU tests, compositing
-needs a wgpu adapter — headless machines without one get `NoAdapter`
-instead of a half-written export file.
+into the very same `compose_video` call. The falling style needs a wgpu
+adapter — headless machines without one get `NoAdapter` instead of a
+half-written export file. Sheet-scroll runs (style `horizontal` with a
+`SheetLayer` in `ComposeParams::sheet`) draw on the CPU and compose
+headless with no adapter at all.
 
 ## Trying PDF input
 
@@ -180,6 +239,7 @@ $ scoreline score.pdf performance.mp4 --out annotated.mp4
 [3/4] aligning score to recording…
       overall confidence 0.50
 [4/4] composing overlay…
+      sheet-scroll band (strip + scroll map)…
       wrote annotated.mp4 (1920×1080, 204.3s span, 6129 frames) — original audio passed through
 ```
 
@@ -256,17 +316,19 @@ $ export SCORELINE_PDFIUM_LIB="$PWD/testdata/lib/libpdfium.so"
 $ export PATH="$HOME/.venvs/omr/bin:$PATH"   # oemer, for a cold OMR cache
 $ cargo run -p scoreline-preview --example preview -- \
     score.pdf performance.mp4
-[1/3] transcribing sheet music (cold OMR cache: minutes per page)…
+[1/4] transcribing sheet music (cold OMR cache: minutes per page)…
       596 notes
-[2/3] extracting audio features…
-[3/3] aligning score to recording…
+[2/4] extracting audio features…
+[3/4] aligning score to recording…
       overall confidence 0.40
+      building the sheet band (strip + scroll map)…
 
 [4/4] opening the preview window (close it to stop)…
 ```
 
-Same OMR cache and options as the CLI (`--dpi`, `--cache`, `--no-cache`).
-Architecture notes, since they lock the later GUI in:
+Same OMR cache and options as the CLI (`--style sheet|falling`,
+`--dpi`, `--cache`, `--no-cache`). Architecture notes, since they lock
+the later GUI in:
 
 * the pure, unit-tested sync core is `Clock` (sample-accurate playback
   clock), `SampleRing` (SPSC ring, underrun = silence while the clock
@@ -335,6 +397,21 @@ which is how CI can assert the whole chain minus the window itself.
   (deskew off — renders are straight), and a pure MusicXML parser yields
   note events. Pages merge sequentially in time: page *n* starts after
   page *n−1* ends, each page keeping its own tempo map.
+* **The sheet-scroll band is the printed score, re-flowed:** detected
+  systems stack into one uniform-height strip; the playhead anchors a
+  third of the band in from the left; sounding notes' ink is recolored
+  outright (not tinted) to the track color, coverage-driven so
+  anti-aliased noteheads keep their shape. Highlights key on the exact
+  identity triple `(score_start, pitch, track)` the alignment preserves.
+* **Sheet geometry reconciles two sources of truth:** detection boxes
+  are geometry ground truth, oemer's measures are time ground truth;
+  each page's boxes are distributed across its measures proportionally
+  to duration (every measure ≥ 1 box, last measure to the page's final
+  box), so scroll anchors always agree with the note clock even where
+  oemer merged printed measures.
+* **The sheet path uses no GPU:** `SheetLayer::draw` is pure CPU over
+  RGBA buffers — exports compose headless, and the compositing GPU
+  painter is only created for falling-style runs.
 * **OMR results cache content-keyed:** with `TranscribeOptions::cache_dir`,
   each page's MusicXML lands in `<cache>/<key>/page-NNN.xml` where `<key>`
   is FNV-1a-64 over the PDF's bytes plus the DPI — deterministic, std-only,
@@ -354,12 +431,12 @@ which is how CI can assert the whole chain minus the window itself.
 * **Video I/O binds system FFmpeg 9** via `ffmpeg-next` 9 (shared libs,
   pkg-config). It uses the registered H.264 encoder and swscale only —
   no `libavdevice`, no filters.
-* **Compositing is a five-stage one-call pipeline:** probe → decode →
-  paint (`falling_quads` at each frame's own timestamp over the video's
-  pixel dimensions, cleared transparent) → blend in place → encode.
-  Invalid windows are rejected before any I/O, and the GPU painter is
-  created before the output file, so failures never leave a half-written
-  export.
+* **Compositing is a one-call pipeline:** probe → decode → paint
+  (sheet band drawn in place, or `falling_quads` at each frame's own
+  timestamp painted on the GPU and blended in place) → encode. Invalid
+  windows and a missing sheet layer are rejected before any I/O, and
+  the GPU painter is created before the output file, so failures never
+  leave a half-written export.
 * **The overlay blend is premultiplied-over with integer rounding:** per
   channel `out = src + (base × (255 − a) + 127) / 255` — exact copy at
   `a = 255`, skip at `a = 0`, and idempotent (re-blending a result over
@@ -367,6 +444,10 @@ which is how CI can assert the whole chain minus the window itself.
 * **Decoding yields every frame the file contains:** one packet can
   complete several frames (B-frame reordering, end-of-input flush), so
   the decoder queues completed frames instead of keeping only the first.
+* **The RGBA converter is built from the first decoded frame, not the
+  header:** files whose codec parameters are still unspecified at open
+  (a seek-trimmed export starting mid-GOP is one) would otherwise abort
+  inside swscale on the open-time guess.
 * **Known quirk of this dev machine's FFmpeg 9.0.2:** its H.264 decoder
   never emits a stream's *final* frame, though the file itself contains
   it (verified against stock libav C APIs, with two independent encoders

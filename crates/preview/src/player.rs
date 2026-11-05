@@ -15,8 +15,9 @@ use std::time::Duration;
 
 use scoreline_audio_features::DecodedAudio;
 use scoreline_compositing::overlay_onto;
-use scoreline_core::{AlignedTimeline, Color, RenderConfig};
+use scoreline_core::{AlignedTimeline, Color, RenderConfig, StyleType};
 use scoreline_render::{RenderError, Renderer, StyleContext, falling_quads};
+use scoreline_sheet::SheetLayer;
 use scoreline_video_io::{VideoDecoder, VideoError};
 
 use crate::clock::{Clock, SampleRing, resample_at};
@@ -34,6 +35,10 @@ pub struct Preview {
     pub video_path: PathBuf,
     pub timeline: AlignedTimeline,
     pub config: RenderConfig,
+    /// The sheet-scroll layer for `StyleType::Horizontal` runs — same
+    /// contract as [`scoreline_compositing::ComposeParams::sheet`]:
+    /// required when the style is `Horizontal`, ignored otherwise.
+    pub sheet: Option<SheetLayer>,
 }
 
 /// How much audio the feeder keeps between the play position and the
@@ -112,7 +117,23 @@ pub fn run(preview: &Preview, presenter: &mut impl Presenter) -> Result<(), Prev
         }
     }
 
-    let renderer = Renderer::new().map_err(render_error)?;
+    // Style decides the paint path, exactly as compositing does: the
+    // sheet band draws on the CPU (no adapter needed), falling paints
+    // on the GPU. The renderer is created before the decoder so a
+    // missing adapter fails before any decode work.
+    let sheet = match preview.config.style {
+        StyleType::Horizontal => Some(preview.sheet.as_ref().ok_or_else(|| {
+            PreviewError::Compose(
+                "style `horizontal` needs Preview::sheet — build one with SheetLayer::build".into(),
+            )
+        })?),
+        _ => None,
+    };
+    let renderer = if sheet.is_none() {
+        Some(Renderer::new().map_err(render_error)?)
+    } else {
+        None
+    };
     let mut decoder = VideoDecoder::open(&preview.video_path).map_err(video_error)?;
     let (width, height) = decoder.dimensions();
 
@@ -120,21 +141,26 @@ pub fn run(preview: &Preview, presenter: &mut impl Presenter) -> Result<(), Prev
         let frame = decoded_frame.map_err(video_error)?;
         wait_until(&clock, frame.time);
 
-        let context = StyleContext {
-            timeline: &preview.timeline,
-            config: &preview.config,
-            canvas: (width as f32, height as f32),
-            now: frame.time,
-        };
-        let quads = falling_quads(&context);
-        let overlay = renderer
-            .paint_rgba(Color::TRANSPARENT, &quads, (width, height))
-            .map_err(render_error)?;
-
         let mut base = frame.pixels;
-        overlay_onto(&mut base, &overlay.pixels).map_err(|error| {
-            PreviewError::Compose(format!("compositing frame at {:.2}s: {error}", frame.time))
-        })?;
+        if let Some(sheet) = sheet {
+            sheet.draw(&mut base, (width, height), preview.config.position, frame.time, &preview.config);
+        } else {
+            let context = StyleContext {
+                timeline: &preview.timeline,
+                config: &preview.config,
+                canvas: (width as f32, height as f32),
+                now: frame.time,
+            };
+            let quads = falling_quads(&context);
+            let overlay = renderer
+                .as_ref()
+                .expect("falling style implies a renderer")
+                .paint_rgba(Color::TRANSPARENT, &quads, (width, height))
+                .map_err(render_error)?;
+            overlay_onto(&mut base, &overlay.pixels).map_err(|error| {
+                PreviewError::Compose(format!("compositing frame at {:.2}s: {error}", frame.time))
+            })?;
+        }
         presenter.present(&base, (width, height), frame.time)?;
     }
 

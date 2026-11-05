@@ -167,7 +167,12 @@ impl Default for Rect {
 pub enum StyleType {
     /// Synthesia-style vertical waterfall; notes descend onto a strike line.
     Falling,
-    /// Karaoke ticker scrolling left-to-right past a playhead.
+    /// Sheet-scroll: the printed notation re-flowed into one long
+    /// horizontal strip that glides right-to-left under a fixed
+    /// playhead (a third in from the band's left edge); the notes
+    /// sounding right now have their printed ink recolored to their
+    /// track color. Needs a [`crate::types::SheetNoteMeta`]-carrying
+    /// transcription (see `scoreline-sheet`).
     Horizontal,
     /// Static piano-roll grid; notes light up in place.
     PianoRoll,

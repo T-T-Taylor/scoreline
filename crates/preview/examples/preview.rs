@@ -1,11 +1,13 @@
-//! Scoreline's windowed preview: the aligned falling-notes overlay
-//! playing live, over the artist's own recording — sheet music from a
-//! PDF, video and audio straight from the video file.
+//! Scoreline's windowed preview: the aligned overlay playing live, over
+//! the artist's own recording — sheet-scroll band by default (the
+//! printed notation scrolling under a playhead), falling notes with
+//! `--style falling`.
 //!
 //! ```console
 //! $ cargo run -p scoreline-preview --example preview -- \
 //!     <score.pdf> <recording.(mp4|mov|mkv|mp3|wav|m4a)> [options]
 //! options:
+//!   --style <s>   sheet (default) or falling
 //!   --dpi <n>     PDF rasterization DPI (default: 300)
 //!   --cache <dir> OMR cache directory (default: per-user cache dir)
 //!   --no-cache    don't read or write any OMR cache
@@ -14,19 +16,23 @@
 //! The pipeline up to the window is the CLI's: oemer OMR per page →
 //! chroma features → banded-DTW alignment. Then instead of re-encoding
 //! a new video, this opens a live window driven by the audio clock:
-//! frames present as the recording plays; notes fall toward the strike
-//! line in real time.
+//! frames present as the recording plays — the sheet band scrolls
+//! under its playhead (or notes fall toward the strike line) in real
+//! time.
 //!
 //! Headless machines (CI, servers without audio/display) degrade by
 //! design: no audio device → silent wall-clock playback; no display →
-//! `NoAdapter`-family errors, the run exits nonzero with the reason.
-//! Like the other examples, pdfium must be reachable via
-//! `SCORELINE_PDFIUM_LIB`.
+//! `NoAdapter`-family errors on the falling path, the run exits
+//! nonzero with the reason. Sheet-scroll needs no GPU at all. Like the
+//! other examples, pdfium must be reachable via `SCORELINE_PDFIUM_LIB`
+//! (auto-discovered next to testdata on dev machines).
 
 use std::path::PathBuf;
 
-use scoreline_pdf_input::{TranscribeOptions, pdf_to_notes};
+use scoreline_core::{Rect, RenderConfig, StyleType};
+use scoreline_pdf_input::{TranscribeOptions, transcribe_score};
 use scoreline_preview::player::Preview;
+use scoreline_sheet::{DEFAULT_BAND, SheetLayer};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = match parse_args(std::env::args().skip(1))? {
@@ -34,33 +40,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(args) => args,
     };
 
-    // [1/3] PDF → notes (oemer's cold OMR runs for minutes per page).
-    println!("[1/3] transcribing sheet music (cold OMR cache: minutes per page)…");
-    let notes = pdf_to_notes(&args.pdf, &args.options)?;
+    // [1/4] PDF → transcribed score (oemer's cold OMR runs for minutes
+    // per page). The full score comes through even for falling mode:
+    // the extra page images only matter to sheet mode, and keeping one
+    // entry point keeps the two paths honest about their shared data.
+    println!("[1/4] transcribing sheet music (cold OMR cache: minutes per page)…");
+    let score = transcribe_score(&args.pdf, &args.options)?;
+    let notes = &score.notes;
     if notes.is_empty() {
         return Err("the score transcribed to no notes — is this really sheet music?".into());
     }
     println!("      {} notes", notes.len());
 
-    // [2/3] Recording audio → chroma.
-    println!("[2/3] extracting audio features…");
+    // [2/4] Recording audio → chroma.
+    println!("[2/4] extracting audio features…");
     let chroma = scoreline_audio_features::extract_chroma_file(&args.video)?;
 
-    // [3/3] DTW: score notes ↔ recording chroma.
-    println!("[3/3] aligning score to recording…");
-    let aligned = scoreline_alignment::align(&notes, &chroma, Default::default())?;
+    // [3/4] DTW: score notes ↔ recording chroma.
+    println!("[3/4] aligning score to recording…");
+    let aligned = scoreline_alignment::align(notes, &chroma, Default::default())?;
     println!(
         "      overall confidence {:.2}",
         aligned.overall_confidence()
     );
 
-    // [4/3 → live] The window runs until it's closed or the recording
+    // Sheet mode builds its layer from the score + warp path; falling
+    // mode leaves it out and uses the default full-canvas config.
+    let (config, sheet) = if args.sheet {
+        println!("      building the sheet band (strip + scroll map)…");
+        let layer = SheetLayer::build(&score, &aligned.timeline, score.staves_per_system)?;
+        (
+            RenderConfig {
+                style: StyleType::Horizontal,
+                position: DEFAULT_BAND,
+                ..RenderConfig::default()
+            },
+            Some(layer),
+        )
+    } else {
+        (
+            RenderConfig {
+                style: StyleType::Falling,
+                position: Rect::default(),
+                ..RenderConfig::default()
+            },
+            None,
+        )
+    };
+
+    // [4/4 → live] The window runs until it's closed or the recording
     // ends; audio comes from the recording, paced by the audio clock.
     println!("\n[4/4] opening the preview window (close it to stop)…");
     let preview = Preview {
         video_path: PathBuf::from(&args.video),
         timeline: aligned.timeline,
-        config: scoreline_core::RenderConfig::default(),
+        config,
+        sheet,
     };
     Ok(scoreline_preview::window::play(preview)?)
 }
@@ -70,7 +105,7 @@ fn parse_args<I: Iterator<Item = String>>(
 ) -> Result<Option<ExampleArgs>, Box<dyn std::error::Error>> {
     let args = args.collect::<Vec<_>>();
     if args.iter().any(|arg| arg == "-h" || arg == "--help") {
-        println!("usage: preview <score.pdf> <recording> [--dpi <n>] [--cache <dir>] [--no-cache]");
+        println!("usage: preview <score.pdf> <recording> [--style sheet|falling] [--dpi <n>] [--cache <dir>] [--no-cache]");
         return Ok(None);
     }
     let [pdf, video, rest @ ..] = &args[..] else {
@@ -80,6 +115,7 @@ fn parse_args<I: Iterator<Item = String>>(
         cache_dir: default_cache_dir(),
         ..TranscribeOptions::default()
     };
+    let mut sheet = true; // sheet-scroll is the product's default view
     let mut index = 0;
     while index < rest.len() {
         let value = |flag: &str, index: usize| -> Result<String, String> {
@@ -88,6 +124,14 @@ fn parse_args<I: Iterator<Item = String>>(
                 .ok_or_else(|| format!("{flag} needs a value"))
         };
         match rest[index].as_str() {
+            "--style" => {
+                sheet = match value("--style", index)?.as_str() {
+                    "sheet" | "horizontal" => true,
+                    "falling" => false,
+                    other => return Err(format!("--style wants sheet or falling, got {other}").into()),
+                };
+                index += 1;
+            }
             "--dpi" => {
                 options.dpi = value("--dpi", index)?
                     .parse()
@@ -107,6 +151,7 @@ fn parse_args<I: Iterator<Item = String>>(
         pdf: pdf.clone(),
         video: video.clone(),
         options,
+        sheet,
     }))
 }
 
@@ -114,6 +159,8 @@ struct ExampleArgs {
     pdf: String,
     video: String,
     options: TranscribeOptions,
+    /// Sheet-scroll (true, default) or falling notes.
+    sheet: bool,
 }
 
 /// The per-user OMR cache location (same rule as the CLI).

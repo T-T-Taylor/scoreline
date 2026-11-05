@@ -22,6 +22,11 @@ use crate::strip::{build_strip, NoteSpot, SheetError, SheetStrip};
 /// behind it.
 pub const PLAYHEAD_FRACTION: f32 = 1.0 / 3.0;
 
+/// The default normalized band for sheet-scroll mode: full width, top
+/// 45% of the frame — the printed music sits above, the artist's
+/// video stays visible below it.
+pub const DEFAULT_BAND: Rect = Rect::new(0.0, 0.0, 1.0, 0.45);
+
 /// Width of the playhead line, px.
 const PLAYHEAD_LINE_WIDTH: f32 = 2.0;
 

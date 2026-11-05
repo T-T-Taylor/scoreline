@@ -368,3 +368,157 @@ fn winter_composes_with_audio_passthrough() {
     drop(decoder);
     let _ = std::fs::remove_file(&composed);
 }
+
+// ---- Sheet-scroll mode: pure CPU, no GPU adapter anywhere in the path ----
+
+use scoreline_core::{MeasureSpan, NoteEvent, Rect, RenderConfig, SheetNoteMeta, StyleType};
+use scoreline_pdf_input::{PageImage, PageTranscription, TranscribedScore};
+use scoreline_sheet::{DEFAULT_BAND, SheetLayer};
+
+/// A 2-measure one-staff page, synthetic but detection-friendly —
+/// the same fixture shape the sheet crate's own tests use.
+fn tiny_page() -> PageImage {
+    let width = 300_usize;
+    let height = 60_usize;
+    let mut rgba = vec![255_u8; width * height * 4];
+    let fill = |x: usize, y: usize, rgba: &mut [u8]| {
+        let index = (y * width + x) * 4;
+        rgba[index] = 20;
+        rgba[index + 1] = 20;
+        rgba[index + 2] = 20;
+        rgba[index + 3] = 255;
+    };
+    for line in 0..5 {
+        for x in 0..width {
+            fill(x, 10 + line * 10, &mut rgba); // lines at 10,20,30,40,50
+        }
+    }
+    for x in [20, 160, 300 - 1] {
+        for y in 10..50 {
+            fill(x, y, &mut rgba);
+        }
+    }
+    PageImage {
+        width: width as u32,
+        height: height as u32,
+        rgba,
+    }
+}
+
+/// Two notes, one per measure; the sheet metas mirror them.
+fn tiny_score() -> TranscribedScore {
+    let note = |pitch, start, track| NoteEvent {
+        pitch,
+        start_time: start,
+        end_time: start + 1.0,
+        velocity: 100,
+        track,
+        instrument: None,
+    };
+    let meta = |measure, step, octave| SheetNoteMeta {
+        page: 0,
+        measure,
+        staff: 1,
+        step,
+        alter: 0,
+        octave,
+        bottom_line_diatonic: 30, // treble: bottom line = E4
+        position_q: 0.0,
+        measure_len_q: 4.0,
+    };
+    TranscribedScore {
+        notes: vec![note(60, 0.0, 0), note(64, 4.0, 0)],
+        sheet: vec![meta(0, 0, 4), meta(1, 2, 4)],
+        pages: vec![PageTranscription {
+            image: Some(tiny_page()),
+            notes: Vec::new(),
+            sheet: Vec::new(),
+            measures: vec![
+                MeasureSpan { measure: 0, start_time: 0.0, duration: 4.0, length_q: 4.0 },
+                MeasureSpan { measure: 1, start_time: 4.0, duration: 4.0, length_q: 4.0 },
+            ],
+        }],
+        measures: vec![
+            MeasureSpan { measure: 0, start_time: 0.0, duration: 4.0, length_q: 4.0 },
+            MeasureSpan { measure: 1, start_time: 4.0, duration: 4.0, length_q: 4.0 },
+        ],
+        staves_per_system: 1,
+    }
+}
+
+#[test]
+fn sheet_mode_composes_the_band_headlessly_without_a_gpu() {
+    let clip = temp_path("clip-sheet");
+    let composed = temp_path("composed-sheet");
+    build_synthetic_clip(&clip);
+
+    let score = tiny_score();
+    // The alignment's identity triple must match the score's notes:
+    // (score_start, pitch, track) — audio times are the recording's.
+    let aligned_note = |pitch: u8, score_start: f64, audio_start: f64| AlignedNoteEvent {
+        pitch,
+        audio_start,
+        audio_end: audio_start + 1.0,
+        score_start,
+        score_end: score_start + 1.0,
+        velocity: 100,
+        track: 0,
+        confidence: 1.0,
+    };
+    let timeline = AlignedTimeline::new(
+        vec![aligned_note(60, 0.0, 0.3), aligned_note(64, 4.0, 4.0)],
+        10.0,
+        44_100,
+        vec![],
+    );
+
+    let layer = SheetLayer::build(&score, &timeline, score.staves_per_system).expect("layer");
+    let config = RenderConfig {
+        style: StyleType::Horizontal,
+        position: DEFAULT_BAND,
+        ..RenderConfig::default()
+    };
+
+    // No compose_or_skip here: this path must succeed with no adapter.
+    let stats = compose_video(
+        &clip,
+        &composed,
+        &timeline,
+        ComposeParams {
+            config,
+            sheet: Some(layer),
+            ..ComposeParams::default()
+        },
+    )
+    .expect("sheet mode draws on the CPU — no GPU needed");
+
+    assert_eq!(stats.size, (192, 108));
+    assert!(
+        (7..=8).contains(&stats.frames_written),
+        "every decodable source frame composed, got {}",
+        stats.frames_written
+    );
+
+    // The band (top 45% = rows 0..48) is paper-white over the blue
+    // video; below it the source shows through untouched.
+    let mut decoder = VideoDecoder::open(&composed).expect("re-open composed");
+    let mut checked = 0;
+    for frame in decoder.by_ref() {
+        let frame = frame.expect("composed frame");
+        if frame.time > 0.05 {
+            break; // one early frame is enough (before any note sounds)
+        }
+        assert_pixel_close(&frame, 10, 8, [255, 255, 255, 255], 30, "band paper");
+        assert_pixel_close(&frame, 10, 96, [20, 50, 90, 255], 30, "video below the band");
+        checked += 1;
+    }
+    assert!(checked > 0, "no early frame to check");
+
+    drop(decoder);
+    let _ = std::fs::remove_file(&composed);
+    let _ = std::fs::remove_file(&clip);
+}
+
+/// Silence an unused-import warning if Rect ever falls out of the
+/// assertions above — DEFAULT_BAND already is one.
+const _: Option<Rect> = None;

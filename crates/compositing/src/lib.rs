@@ -1,11 +1,14 @@
-//! Compositing: the falling-notes visualization over the artist's video.
+//! Compositing: the visualization overlay over the artist's video.
 //!
 //! The crate owns two things and stays out of everything else's business:
 //!
 //! * [`blend`] — the pixel math of putting an (opaque, straight-alpha)
 //!   video frame *under* the renderer's (premultiplied) overlay.
-//! * [`compose`] — the pipeline glue: probe → decode → lay out → GPU paint
+//! * [`compose`] — the pipeline glue: probe → decode → lay out → paint
 //!   → blend → encode, with the original audio passed through untouched.
+//!   Two paint paths, per render style: the falling-notes overlay
+//!   painted by the GPU renderer, and the sheet-scroll band drawn on
+//!   the CPU by [`scoreline_sheet::SheetLayer`] — no GPU in that path.
 //!
 //! `scoreline-video-io` and `scoreline-render` stay dumb: decoding/encoding
 //! knows nothing about notes; the renderer knows nothing about video. All
@@ -39,4 +42,9 @@ pub enum CompositingError {
 
     #[error("invalid composition window {start}…{end} s: need 0 ≤ start ≤ end")]
     InvalidWindow { start: f64, end: f64 },
+
+    #[error(
+        "style `horizontal` needs a sheet layer — build one from the transcribed score and alignment (SheetLayer::build) and pass it in ComposeParams::sheet"
+    )]
+    SheetLayerMissing,
 }

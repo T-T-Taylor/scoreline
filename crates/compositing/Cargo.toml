@@ -9,8 +9,10 @@ authors.workspace = true
 [dependencies]
 scoreline-core = { workspace = true }
 scoreline-render = { workspace = true }
+scoreline-sheet = { workspace = true }
 scoreline-video-io = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 scoreline-midi-input = { workspace = true }
+scoreline-pdf-input = { workspace = true }

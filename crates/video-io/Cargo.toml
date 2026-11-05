@@ -11,4 +11,5 @@ ffmpeg-next = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+image = { workspace = true }
 scoreline-core = { workspace = true }
