@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# The Tauri app is its own standalone package (its dependency stack and
+# profiles are unrelated to the library workspace's).
+exclude = ["src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

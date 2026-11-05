@@ -1,0 +1,3 @@
+// Generated schemas and mobile glue are build artifacts.
+/target
+/gen/schemas

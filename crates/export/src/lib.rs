@@ -13,6 +13,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use serde::Serialize;
+
 use scoreline_alignment::AlignmentError;
 use scoreline_audio_features::AudioError;
 use scoreline_compositing::{ComposeParams, ComposeStats, CompositingError, compose_video};
@@ -53,7 +55,7 @@ impl Default for ExportJob {
 
 /// What happened inside a job, in order. Structured rather than
 /// pre-formatted so callers (CLI, GUI) present it their own way.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub enum Progress {
     /// Rasterizing + OMR-ing the PDF (minutes on a cold OMR cache).
     TranscribeStarted,

@@ -14,6 +14,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
+use serde::Serialize;
+
 use crate::{CancelToken, ExportError, ExportJob, Progress, run_job};
 use scoreline_compositing::ComposeStats;
 
@@ -26,7 +28,7 @@ pub type Runner = dyn Fn(&ExportJob, &CancelToken, &mut dyn FnMut(Progress))
 
 /// How a job ended, as reported in [`Event::Finished`]. The message on
 /// `Failed` is the formatted [`ExportError`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum Outcome {
     Completed,
     Failed(String),
@@ -36,7 +38,7 @@ pub enum Outcome {
 /// A job's lifecycle state — coarse on purpose: failures carry their
 /// message through [`Event::Finished`]/[`Outcome`], and compose
 /// progress through [`Event::Progress`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum JobStatus {
     Queued,
     Running,
@@ -46,7 +48,7 @@ pub enum JobStatus {
 }
 
 /// Everything the queue wants a listener to know, in order.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Event {
     /// A worker picked the job up.
     Started(u64),
@@ -81,7 +83,10 @@ struct Shared {
     runner: Arc<Runner>,
     state: Mutex<State>,
     signal: Condvar,
-    events: Sender<Event>,
+    // Mutex wraps the channel end so `Shared` stays Sync and the whole
+    // queue can live in shared app state (Tauri's managed state). The
+    // lock is never held across blocking work — mpsc sends don't block.
+    events: Mutex<Sender<Event>>,
 }
 
 /// A batch export queue. Clone-free shared handle: all methods take
@@ -107,7 +112,7 @@ impl ExportQueue {
             runner,
             state: Mutex::new(State::default()),
             signal: Condvar::new(),
-            events,
+            events: Mutex::new(events),
         });
         let mut handles = Vec::new();
         for _ in 0..workers.max(1) {
@@ -166,6 +171,8 @@ impl ExportQueue {
             let _ = self
                 .shared
                 .events
+                .lock()
+                .expect("event channel")
                 .send(Event::Finished(id, Outcome::Cancelled));
         }
         drop(state);
@@ -236,10 +243,18 @@ fn worker(shared: Arc<Shared>) {
             entry
         };
         shared.signal.notify_all();
-        let _ = shared.events.send(Event::Started(entry.id));
+        let _ = shared
+            .events
+            .lock()
+            .expect("event channel")
+            .send(Event::Started(entry.id));
 
         let outcome = match (shared.runner)(&entry.job, &entry.cancel, &mut |progress| {
-            let _ = shared.events.send(Event::Progress(entry.id, progress));
+            let _ = shared
+                .events
+                .lock()
+                .expect("event channel")
+                .send(Event::Progress(entry.id, progress));
         }) {
             Ok(_) => Outcome::Completed,
             Err(ExportError::Cancelled) => Outcome::Cancelled,
@@ -255,7 +270,11 @@ fn worker(shared: Arc<Shared>) {
                 Outcome::Cancelled => JobStatus::Cancelled,
             };
         }
-        let _ = shared.events.send(Event::Finished(entry.id, outcome));
+        let _ = shared
+            .events
+            .lock()
+            .expect("event channel")
+            .send(Event::Finished(entry.id, outcome));
         shared.signal.notify_all();
     }
 }

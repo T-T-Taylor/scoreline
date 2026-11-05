@@ -2083,6 +2083,7 @@ dependencies = [
  "scoreline-core",
  "scoreline-pdf-input",
  "scoreline-sheet",
+ "serde",
  "thiserror 2.0.21",
 ]
 

@@ -215,11 +215,7 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<ParseOutcome, Strin
 /// home directory is discoverable — the pipeline still works, just
 /// re-transcribes every run.
 fn default_cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))?;
-    Some(base.join("scoreline").join("omr"))
+    scoreline_pdf_input::default_cache_dir()
 }
 
 #[cfg(test)]

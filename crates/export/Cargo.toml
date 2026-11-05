@@ -13,4 +13,5 @@ scoreline-compositing = { workspace = true }
 scoreline-core = { workspace = true }
 scoreline-pdf-input = { workspace = true }
 scoreline-sheet = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }

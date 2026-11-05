@@ -313,6 +313,18 @@ fn transcribe_with_scratch(
     })
 }
 
+/// The default OMR cache location: per-user cache dir (`XDG_CACHE_HOME`
+/// or `~/.cache` on Linux, `%LOCALAPPDATA%` on Windows) + `scoreline/omr`.
+/// `None` when no user cache dir can be resolved — callers fall back to
+/// no caching. Shared by the CLI and the GUI so both warm the same cache.
+pub fn default_cache_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))?;
+    Some(base.join("scoreline").join("omr"))
+}
+
 /// FNV-1a 64 over the PDF's bytes with the DPI folded in — a stable,
 /// std-only content key for the [`TranscribeOptions::cache_dir`] layout
 /// (`<cache_dir>/<key>/page-NNN.xml`). Exposed so tooling can answer
