@@ -1,0 +1,16 @@
+[package]
+name = "scoreline-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Scoreline's batch export queue: full pipelines as jobs, with progress events and cancellation."
+
+[dependencies]
+scoreline-alignment = { workspace = true }
+scoreline-audio-features = { workspace = true }
+scoreline-compositing = { workspace = true }
+scoreline-core = { workspace = true }
+scoreline-pdf-input = { workspace = true }
+scoreline-sheet = { workspace = true }
+thiserror = { workspace = true }

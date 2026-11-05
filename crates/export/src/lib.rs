@@ -1,0 +1,211 @@
+//! The export pipeline as a job: one score PDF plus one recording in,
+//! an annotated video out — the same transcribe → extract → align →
+//! compose chain the CLI drives, packaged with typed progress events
+//! and a cancellation check between phases so a queue (or a GUI) can
+//! run many jobs and stop them.
+//!
+//! [`run_job`] is the single-job entry point; [`queue::ExportQueue`]
+//! runs a FIFO of them on worker threads with bounded parallelism.
+
+pub mod queue;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use scoreline_alignment::AlignmentError;
+use scoreline_audio_features::AudioError;
+use scoreline_compositing::{ComposeParams, ComposeStats, CompositingError, compose_video};
+use scoreline_core::{Rect, RenderConfig, StyleType};
+use scoreline_pdf_input::{PdfInputError, TranscribeOptions, transcribe_score};
+use scoreline_sheet::{DEFAULT_BAND, SheetError, SheetLayer};
+
+/// One export: score PDF + recording → annotated video at `output`.
+#[derive(Debug, Clone)]
+pub struct ExportJob {
+    /// The sheet-music PDF to transcribe.
+    pub score: PathBuf,
+    /// The artist's recording (audio or video file).
+    pub recording: PathBuf,
+    /// Where the annotated video is written.
+    pub output: PathBuf,
+    /// Sheet-scroll (the default) or falling notes.
+    pub style: StyleType,
+    /// Composition time window, `(start, end)` seconds; `None`
+    /// composites the whole recording.
+    pub window: Option<(f64, f64)>,
+    /// PDF rasterization / OMR options (DPI, cache).
+    pub transcribe: TranscribeOptions,
+}
+
+impl Default for ExportJob {
+    fn default() -> Self {
+        ExportJob {
+            score: PathBuf::new(),
+            recording: PathBuf::new(),
+            output: PathBuf::new(),
+            style: StyleType::Horizontal,
+            window: None,
+            transcribe: TranscribeOptions::default(),
+        }
+    }
+}
+
+/// What happened inside a job, in order. Structured rather than
+/// pre-formatted so callers (CLI, GUI) present it their own way.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Progress {
+    /// Rasterizing + OMR-ing the PDF (minutes on a cold OMR cache).
+    TranscribeStarted,
+    /// The score's note count and written length, seconds.
+    Transcribed { notes: usize, score_seconds: f64 },
+    /// Decoding the recording's audio into chroma frames.
+    ExtractStarted,
+    Extracted {
+        sample_rate: u32,
+        seconds: f64,
+        frames: usize,
+        hop_ms: f64,
+    },
+    /// Banded DTW.
+    AlignStarted,
+    /// Overall alignment confidence (0.0–1.0).
+    Aligned { confidence: f64 },
+    /// Painting + re-encoding the overlay. `sheet` is true for the
+    /// sheet-scroll band, false for falling notes.
+    ComposeStarted { sheet: bool },
+    Composed {
+        frames: u64,
+        seconds: f64,
+        size: (u32, u32),
+    },
+}
+
+/// Cooperative cancellation: the token is checked between a job's
+/// phases, so a cancel stops the job at the next phase boundary (a
+/// running compose still finishes). Clone and hand out freely; all
+/// clones share the flag.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    /// Requests cancellation on every clone of this token.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether cancellation was requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Why a job failed. Source errors keep their crate's meaning; a job
+/// also fails when its score transcribed to nothing, or when it was
+/// cancelled (reported distinctly so queues can tell the two apart).
+#[derive(Debug, thiserror::Error)]
+pub enum ExportError {
+    #[error("transcribing the score: {0}")]
+    Transcribe(#[from] PdfInputError),
+    #[error("the score transcribed to no notes — is this really sheet music?")]
+    NoNotes,
+    #[error("extracting audio features: {0}")]
+    Extract(#[from] AudioError),
+    #[error("aligning: {0}")]
+    Align(#[from] AlignmentError),
+    #[error("compositing: {0}")]
+    Compose(#[from] CompositingError),
+    #[error("building the sheet layer: {0}")]
+    Sheet(#[from] SheetError),
+    #[error("cancelled")]
+    Cancelled,
+}
+
+/// Runs one export to completion, reporting [`Progress`] events as it
+/// goes. Cancels between phases when `cancel` says so — the phase in
+/// flight is never interrupted, only the next one never starts.
+pub fn run_job(
+    job: &ExportJob,
+    cancel: &CancelToken,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<ComposeStats, ExportError> {
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
+
+    on_progress(Progress::TranscribeStarted);
+    let score = transcribe_score(&job.score, &job.transcribe)?;
+    let notes = &score.notes;
+    if notes.is_empty() {
+        return Err(ExportError::NoNotes);
+    }
+    on_progress(Progress::Transcribed {
+        notes: notes.len(),
+        score_seconds: notes
+            .iter()
+            .map(|note| note.end_time)
+            .fold(0.0_f64, f64::max),
+    });
+
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
+    on_progress(Progress::ExtractStarted);
+    let chroma = scoreline_audio_features::extract_chroma_file(&job.recording)?;
+    on_progress(Progress::Extracted {
+        sample_rate: chroma.sample_rate,
+        seconds: chroma.audio_duration,
+        frames: chroma.frame_count(),
+        hop_ms: chroma.hop_time * 1000.0,
+    });
+
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
+    on_progress(Progress::AlignStarted);
+    let aligned = scoreline_alignment::align(notes, &chroma, Default::default())?;
+    let confidence = aligned.overall_confidence();
+    on_progress(Progress::Aligned { confidence });
+
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled);
+    }
+    on_progress(Progress::ComposeStarted {
+        sheet: job.style == StyleType::Horizontal,
+    });
+    // Sheet mode (the default) builds its layer from the score and the
+    // alignment's warp path; falling mode composites full-canvas.
+    let (config, sheet) = if job.style == StyleType::Horizontal {
+        let layer = SheetLayer::build(&score, &aligned.timeline, score.staves_per_system)?;
+        (
+            RenderConfig {
+                style: StyleType::Horizontal,
+                position: DEFAULT_BAND,
+                ..RenderConfig::default()
+            },
+            Some(layer),
+        )
+    } else {
+        (
+            RenderConfig {
+                style: StyleType::Falling,
+                position: Rect::default(),
+                ..RenderConfig::default()
+            },
+            None,
+        )
+    };
+    let params = ComposeParams {
+        config,
+        sheet,
+        window: job.window,
+        ..ComposeParams::default()
+    };
+    let stats = compose_video(&job.recording, &job.output, &aligned.timeline, params)?;
+    on_progress(Progress::Composed {
+        frames: stats.frames_written,
+        seconds: stats.seconds,
+        size: stats.size,
+    });
+    Ok(stats)
+}

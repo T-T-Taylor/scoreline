@@ -37,5 +37,6 @@ scoreline-sheet = { path = "crates/sheet" }
 scoreline-alignment = { path = "crates/alignment" }
 scoreline-preview = { path = "crates/preview" }
 scoreline-cli = { path = "crates/cli" }
+scoreline-export = { path = "crates/export" }
 cpal = "0.18"
 winit = { version = "0.30", default-features = false, features = ["x11", "wayland", "rwh_06"] }

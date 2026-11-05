@@ -17,8 +17,10 @@ path is the product's primary one. Step 10 ships the sheet-scroll view:
 the score's *actual printed notation*, re-flowed into one long
 horizontal strip scrolling right-to-left under a fixed playhead, with
 sounding notes' ink recolored live (that is now the default `scoreline`
-output; `--style falling` opts back into the waterfall). Next: export
-queue, the Tauri + Svelte GUI.
+output; `--style falling` opts back into the waterfall). Batch export
+jobs (score + recording pairs on worker threads, with progress events
+and cancellation) live in the export queue, ready for the GUI. Next:
+the Tauri + Svelte GUI.
 
 ## Repository layout
 
@@ -34,14 +36,14 @@ queue, the Tauri + Svelte GUI.
 | `crates/compositing` | Export pipeline: decode → overlay (falling notes on the GPU, sheet band on the CPU) → blend → encode, source audio passed through |
 | `crates/sheet` | The sheet-scroll view: staff/barline detection, the page systems re-flowed into one strip, time→x scroll map, per-frame band draw |
 | `crates/preview` | Real-time preview: the aligned overlay playing live over the recording, paced by the audio clock |
-| `crates/export` | *(planned)* Batch export queue |
+| `crates/export` | Batch export queue: full pipelines as jobs — progress events, cancellation, bounded parallelism |
 | `crates/cli` | The `scoreline` binary: PDF + recording → aligned, annotated video in one command |
 | `frontend/` + `src-tauri/` | *(planned)* Tauri + Svelte GUI |
 
 ## Building
 
 ```console
-$ cargo test          # 132 tests, zero warnings
+$ cargo test          # 138 tests, zero warnings
 ```
 
 ## Trying the sheet-scroll view

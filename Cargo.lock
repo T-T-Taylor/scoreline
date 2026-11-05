@@ -2046,10 +2046,9 @@ dependencies = [
  "image",
  "scoreline-alignment",
  "scoreline-audio-features",
- "scoreline-compositing",
  "scoreline-core",
+ "scoreline-export",
  "scoreline-pdf-input",
- "scoreline-sheet",
  "scoreline-video-io",
 ]
 
@@ -2072,6 +2071,19 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "scoreline-export"
+version = "0.1.0"
+dependencies = [
+ "scoreline-alignment",
+ "scoreline-audio-features",
+ "scoreline-compositing",
+ "scoreline-core",
+ "scoreline-pdf-input",
+ "scoreline-sheet",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

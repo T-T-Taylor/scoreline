@@ -1,5 +1,6 @@
-//! Scoreline's headless command line: the whole product pipeline in one
-//! invocation, driven by the crate-per-stage public APIs.
+//! Scoreline's headless command line: the whole product pipeline in
+//! one invocation — which is one export job (scoreline-export's
+//! `run_job`) whose progress events are printed as they arrive.
 //!
 //! ```console
 //! $ scoreline <score.pdf> <recording.(mp4|mov|mkv|mp3|wav|m4a)> [options]
@@ -18,10 +19,9 @@
 
 use std::path::PathBuf;
 
-use scoreline_compositing::{ComposeParams, compose_video};
-use scoreline_core::{Rect, RenderConfig, StyleType};
-use scoreline_pdf_input::{TranscribeOptions, transcribe_score};
-use scoreline_sheet::{DEFAULT_BAND, SheetLayer};
+use scoreline_core::StyleType;
+use scoreline_export::{CancelToken, ExportJob, Progress, run_job};
+use scoreline_pdf_input::TranscribeOptions;
 
 const USAGE: &str = "\
 scoreline — sheet-scroll & falling-note overlays for real recordings
@@ -51,78 +51,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(message) => return Err(format!("{message}\n\n{USAGE}").into()),
     };
 
-    // [1/4] PDF → transcribed score. oemer's per-page inference is
-    // minutes-long on a cold cache, so say so before the quiet stretch.
-    println!("[1/4] transcribing sheet music (cold OMR cache: minutes per page)…");
-    let score = transcribe_score(&cli.pdf, &cli.options)?;
-    let notes = &score.notes;
-    let score_length = notes
-        .iter()
-        .map(|note| note.end_time)
-        .fold(0.0_f64, f64::max);
-    println!(
-        "      {} notes, score length {score_length:.1}s",
-        notes.len()
-    );
-    if notes.is_empty() {
-        return Err("the score transcribed to no notes — is this really sheet music?".into());
-    }
-
-    // [2/4] Recording audio → chroma. Works straight off a video file:
-    // symphonia demuxes the container and decodes its audio track.
-    println!("[2/4] extracting audio features…");
-    let chroma = scoreline_audio_features::extract_chroma_file(&cli.video)?;
-    println!(
-        "      {} Hz, {:.1}s, {} frames @ {:.1}ms",
-        chroma.sample_rate,
-        chroma.audio_duration,
-        chroma.frame_count(),
-        chroma.hop_time * 1000.0
-    );
-
-    // [3/4] DTW: score notes ↔ recording chroma.
-    println!("[3/4] aligning score to recording…");
-    let aligned = scoreline_alignment::align(notes, &chroma, Default::default())?;
-    println!(
-        "      overall confidence {:.2}",
-        aligned.overall_confidence()
-    );
-    if aligned.overall_confidence() < 0.5 {
-        println!("      NOTE: below 0.5 — check that the recording is a performance of this score");
-    }
-
-    // [4/4] Overlay + re-encode (original audio passes through).
-    // Sheet mode (the default) builds its layer from the score and the
-    // alignment's warp path; falling mode composites full-canvas.
-    println!("[4/4] composing overlay…");
-    let (config, sheet) = if cli.sheet {
-        println!("      sheet-scroll band (strip + scroll map)…");
-        let layer = SheetLayer::build(&score, &aligned.timeline, score.staves_per_system)?;
-        (
-            RenderConfig {
-                style: StyleType::Horizontal,
-                position: DEFAULT_BAND,
-                ..RenderConfig::default()
-            },
-            Some(layer),
-        )
-    } else {
-        (
-            RenderConfig {
-                style: StyleType::Falling,
-                position: Rect::default(),
-                ..RenderConfig::default()
-            },
-            None,
-        )
-    };
-    let params = ComposeParams {
-        config,
-        sheet,
+    // The whole pipeline is one export job — the same one the batch
+    // queue runs — reported here as typed progress events printed as
+    // they arrive.
+    let job = ExportJob {
+        score: PathBuf::from(&cli.pdf),
+        recording: PathBuf::from(&cli.video),
+        output: cli.out.clone(),
+        style: if cli.sheet {
+            StyleType::Horizontal
+        } else {
+            StyleType::Falling
+        },
         window: cli.window,
-        ..ComposeParams::default()
+        transcribe: cli.options,
     };
-    let stats = compose_video(&cli.video, &cli.out, &aligned.timeline, params)?;
+    let stats = run_job(&job, &CancelToken::default(), &mut |progress| match progress {
+        // oemer's per-page inference is minutes-long on a cold cache,
+        // so say so before the quiet stretch.
+        Progress::TranscribeStarted => {
+            println!("[1/4] transcribing sheet music (cold OMR cache: minutes per page)…")
+        }
+        Progress::Transcribed {
+            notes,
+            score_seconds,
+        } => println!("      {notes} notes, score length {score_seconds:.1}s"),
+        Progress::ExtractStarted => println!("[2/4] extracting audio features…"),
+        Progress::Extracted {
+            sample_rate,
+            seconds,
+            frames,
+            hop_ms,
+        } => println!("      {sample_rate} Hz, {seconds:.1}s, {frames} frames @ {hop_ms:.1}ms"),
+        Progress::AlignStarted => println!("[3/4] aligning score to recording…"),
+        Progress::Aligned { confidence } => {
+            println!("      overall confidence {confidence:.2}");
+            if confidence < 0.5 {
+                println!("      NOTE: below 0.5 — check that the recording is a performance of this score");
+            }
+        }
+        Progress::ComposeStarted { sheet } => {
+            println!("[4/4] composing overlay…");
+            if sheet {
+                println!("      sheet-scroll band (strip + scroll map)…");
+            }
+        }
+        Progress::Composed { .. } => {}
+    })?;
     println!(
         "      wrote {} ({}×{}, {:.1}s span, {} frames) — original audio passed through",
         cli.out.display(),
