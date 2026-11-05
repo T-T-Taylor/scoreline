@@ -39,7 +39,7 @@ Svelte + Vite frontend is scaffolded; next is the Tauri shell
 | `crates/preview` | Real-time preview: the aligned overlay playing live over the recording, paced by the audio clock |
 | `crates/export` | Batch export queue: full pipelines as jobs — progress events, cancellation, bounded parallelism |
 | `crates/cli` | The `scoreline` binary: PDF + recording → aligned, annotated video in one command |
-| `frontend/` | Svelte 5 + Vite GUI (scaffolded: shell view on Tauri dev conventions) |
+| `frontend/` | Svelte 5 + Vite GUI: export form + live queue events over the Tauri bridge |
 | `src-tauri/` | Tauri shell: owns the export queue, bridges it to the frontend over commands + the `export://event` channel |
 
 ## Building
