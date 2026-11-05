@@ -14,7 +14,7 @@
 use scoreline_core::{AlignedTimeline, Color, Rect, RenderConfig};
 use scoreline_pdf_input::TranscribedScore;
 
-use crate::scroll::ScrollMap;
+use crate::scroll::{ScrollKnot, ScrollMap};
 use crate::strip::{build_strip, NoteSpot, SheetError, SheetStrip};
 
 /// Fraction of the band's width the playhead sits at. One third from
@@ -120,6 +120,18 @@ impl SheetLayer {
     /// The underlying strip (geometry + pixels) — for probes and tests.
     pub fn strip(&self) -> &SheetStrip {
         &self.strip
+    }
+
+    /// Strip x the playhead sits at for audio time `now` — the scroll
+    /// map's raw answer, for diagnostics and cross-checks.
+    pub fn playhead_x_at(&self, now: f64) -> f64 {
+        f64::from(self.scroll.x_at(now))
+    }
+
+    /// The scroll map's anchors — audio time / strip x — for
+    /// diagnostics.
+    pub fn scroll_knots(&self) -> &[ScrollKnot] {
+        self.scroll.knots()
     }
 
     /// Notes that carry highlight geometry, of all aligned notes.

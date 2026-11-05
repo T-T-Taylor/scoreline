@@ -2049,6 +2049,7 @@ dependencies = [
  "scoreline-compositing",
  "scoreline-core",
  "scoreline-pdf-input",
+ "scoreline-sheet",
  "scoreline-video-io",
 ]
 
@@ -2058,7 +2059,9 @@ version = "0.1.0"
 dependencies = [
  "scoreline-core",
  "scoreline-midi-input",
+ "scoreline-pdf-input",
  "scoreline-render",
+ "scoreline-sheet",
  "scoreline-video-io",
  "thiserror 2.0.21",
 ]
@@ -2102,6 +2105,7 @@ dependencies = [
  "scoreline-core",
  "scoreline-pdf-input",
  "scoreline-render",
+ "scoreline-sheet",
  "scoreline-video-io",
  "wgpu",
  "winit",
@@ -2122,6 +2126,8 @@ name = "scoreline-sheet"
 version = "0.1.0"
 dependencies = [
  "image",
+ "scoreline-alignment",
+ "scoreline-audio-features",
  "scoreline-core",
  "scoreline-pdf-input",
  "thiserror 2.0.21",
@@ -2132,6 +2138,7 @@ name = "scoreline-video-io"
 version = "0.1.0"
 dependencies = [
  "ffmpeg-next",
+ "image",
  "scoreline-core",
  "thiserror 2.0.21",
 ]

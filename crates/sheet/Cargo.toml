@@ -11,3 +11,7 @@ scoreline-core = { workspace = true }
 scoreline-pdf-input = { workspace = true }
 image = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+scoreline-alignment = { workspace = true }
+scoreline-audio-features = { workspace = true }

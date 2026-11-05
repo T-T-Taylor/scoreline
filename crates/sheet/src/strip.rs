@@ -205,10 +205,18 @@ pub fn build_strip(
     let mut measure_runs: Vec<MeasureRun> = Vec::new();
     let mut measure_offsets: Vec<u32> = Vec::with_capacity(score.pages.len() + 1);
     let mut measure_offset = 0_u32;
+    let mut span_base = 0_usize;
     let mut placement_base = 0_usize;
     for (page, systems) in page_systems.iter().enumerate() {
         measure_offsets.push(measure_offset);
-        let spans = &score.pages[page].measures;
+        // Time windows come from the score's global measure table: the
+        // per-page lists restart at 0:00 on every page (their documented
+        // contract), which would wind the scroll clock back to each
+        // page's first measure at every page turn. Pages own contiguous
+        // ids in the global table, so each page slices out its run.
+        let span_count = score.pages[page].measures.len();
+        let spans = &score.measures[span_base..span_base + span_count];
+        span_base += span_count;
 
         // Page-local box geometry (strip pixels) and each box's system.
         // The system's first box is inset past the clef–key–time
@@ -269,7 +277,7 @@ pub fn build_strip(
                 boxes.last().map_or((0.0, 0.0), |box_| (box_.1, box_.1))
             };
             measure_runs.push(MeasureRun {
-                measure: measure_offset + span.measure,
+                measure: span.measure,
                 system: system_of.get(first).copied().unwrap_or(0),
                 x0: run_x0,
                 x1: run_x1,
@@ -287,7 +295,7 @@ pub fn build_strip(
                     before += width;
                     let f1 = if run_width > 0.0 { before / run_width } else { 1.0 };
                     measures.push(MeasureBox {
-                        measure: measure_offset + span.measure,
+                        measure: span.measure,
                         x0: *x0,
                         x1: *x1,
                         score_start: span.start_time + f64::from(f0) * span.duration,
@@ -401,4 +409,103 @@ fn median(values: &[f32]) -> Option<f32> {
     let mut sorted: Vec<f32> = values.to_vec();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     Some(sorted[sorted.len() / 2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scoreline_core::{MeasureSpan, NoteEvent, SheetNoteMeta};
+    use scoreline_pdf_input::PageTranscription;
+
+    /// The same detection-friendly page layer.rs's fixture uses: five
+    /// staff lines, three barlines, nothing else.
+    fn staff_page() -> PageImage {
+        let width = 300_usize;
+        let height = 60_usize;
+        let mut rgba = vec![255_u8; width * height * 4];
+        let fill = |x: usize, y: usize, rgba: &mut [u8]| {
+            let index = (y * width + x) * 4;
+            rgba[index] = 20;
+            rgba[index + 1] = 20;
+            rgba[index + 2] = 20;
+            rgba[index + 3] = 255;
+        };
+        for line in 0..5 {
+            for x in 0..width {
+                fill(x, 10 + line * 10, &mut rgba);
+            }
+        }
+        for x in [20, 160, width - 1] {
+            for y in 10..50 {
+                fill(x, y, &mut rgba);
+            }
+        }
+        PageImage {
+            width: width as u32,
+            height: height as u32,
+            rgba,
+        }
+    }
+
+    /// Two pages × two measures. Per-page measure lists restart at 0:00
+    /// on every page (their documented contract); only the global table
+    /// carries the merged timeline. Boxes must take their score-time
+    /// windows from the global table — page-local windows rewind the
+    /// scroll clock at each page turn, which made the playhead race
+    /// ahead of the music mid-video on multi-page scores.
+    #[test]
+    fn measure_windows_come_from_the_global_timeline_across_pages() {
+        let span = |measure, start| MeasureSpan {
+            measure,
+            start_time: start,
+            duration: 4.0,
+            length_q: 4.0,
+        };
+        let meta = |page, measure| SheetNoteMeta {
+            page,
+            measure,
+            staff: 1,
+            step: 0,
+            alter: 0,
+            octave: 4,
+            bottom_line_diatonic: 30, // treble: bottom line = E4
+            position_q: 0.0,
+            measure_len_q: 4.0,
+        };
+        let note = |start| NoteEvent {
+            pitch: 60,
+            start_time: start,
+            end_time: start + 1.0,
+            velocity: 100,
+            track: 0,
+            instrument: None,
+        };
+        let page = || PageTranscription {
+            image: Some(staff_page()),
+            notes: Vec::new(),
+            sheet: Vec::new(),
+            // Page-local clock: every page restarts at 0:00.
+            measures: vec![span(0, 0.0), span(1, 4.0)],
+        };
+        let score = TranscribedScore {
+            notes: vec![note(0.0), note(4.0), note(8.0), note(12.0)],
+            sheet: vec![meta(0, 0), meta(0, 1), meta(1, 0), meta(1, 1)],
+            pages: vec![page(), page()],
+            measures: vec![span(0, 0.0), span(1, 4.0), span(2, 8.0), span(3, 12.0)],
+            staves_per_system: 1,
+        };
+
+        let strip = build_strip(&score, 1).expect("two clean pages build");
+        let boxes = &strip.measures;
+        assert_eq!(boxes.len(), 4, "one box per measure");
+        assert_eq!(boxes[2].measure, 2, "page 2's boxes carry global ids");
+        assert!(
+            boxes
+                .windows(2)
+                .all(|pair| pair[1].score_start >= pair[0].score_start),
+            "score windows advance across the page turn"
+        );
+        assert_eq!(boxes[2].score_start, 8.0, "page 2 keeps the global clock");
+        assert_eq!(boxes[3].score_end, 16.0);
+    }
 }

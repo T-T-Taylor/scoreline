@@ -37,6 +37,10 @@ pub struct ScrollMap {
 }
 
 impl ScrollMap {
+    /// The anchors — audio time / strip x pairs — for diagnostics.
+    pub fn knots(&self) -> &[ScrollKnot] {
+        &self.knots
+    }
     /// Builds the map from the strip's measure boxes — each already
     /// carrying its score-time window — and the alignment's warp path.
     ///

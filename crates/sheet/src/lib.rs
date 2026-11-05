@@ -27,5 +27,5 @@ pub mod scroll;
 pub mod strip;
 
 pub use layer::{DEFAULT_BAND, SheetLayer, PLAYHEAD_FRACTION};
-pub use scroll::ScrollMap;
+pub use scroll::{ScrollKnot, ScrollMap};
 pub use strip::{MeasureBox, NoteSpot, SheetError, SheetStrip};
