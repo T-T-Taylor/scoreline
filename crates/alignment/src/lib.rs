@@ -51,4 +51,4 @@ pub mod dtw;
 pub mod score_chroma;
 
 pub use dtw::{align, AlignmentError, AlignmentOptions, AlignmentResult};
-pub use score_chroma::{box_smooth, synthesized_score_chroma};
+pub use score_chroma::{box_smooth, note_chroma_pattern, synthesized_score_chroma};

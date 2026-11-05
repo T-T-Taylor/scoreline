@@ -33,6 +33,13 @@ const PLAYHEAD_LINE_WIDTH: f32 = 2.0;
 /// How strongly the playhead line shows (0.0–1.0 against the paper).
 const PLAYHEAD_LINE_STRENGTH: f32 = 0.35;
 
+/// Floor for a highlight's audio window: two 30fps video frames. The
+/// alignment can produce zero- or sub-frame-length windows for very
+/// short notes (or imperfect alignment); without a floor such notes
+/// fall between rendered frame times and never light up. Two frames is
+/// the shortest flash a viewer can actually see.
+const MIN_VISIBLE_SECONDS: f64 = 2.0 / 30.0;
+
 /// One highlightable note: its aligned audio window plus where it sits
 /// on the strip.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -94,12 +101,19 @@ impl SheetLayer {
             let key = (aligned.score_start.to_bits(), aligned.pitch, aligned.track);
             if let Some(index) = spot_of.get(&key) {
                 if let Some(Some(spot)) = strip.notes.get(*index) {
+                    // A window shorter than a rendered video frame can
+                    // fall between frame times and never light up.
+                    // Very short notes get a floor of two 30fps frames —
+                    // a quick blink, but a seen one.
+                    let audio_end = aligned
+                        .audio_end
+                        .max(aligned.audio_start + MIN_VISIBLE_SECONDS);
                     highlights.push(Highlight {
                         audio_start: aligned.audio_start,
-                        audio_end: aligned.audio_end,
+                        audio_end,
                         spot: *spot,
                     });
-                    max_window = max_window.max(aligned.audio_end - aligned.audio_start);
+                    max_window = max_window.max(audio_end - aligned.audio_start);
                 }
             }
         }
@@ -367,6 +381,30 @@ mod tests {
         let layer = SheetLayer::build(&score, &timeline, 1).expect("builds");
         assert_eq!(layer.strip().measures.len(), 2, "two boxes");
         assert_eq!(layer.highlighted_notes(), 2, "both aligned notes matched");
+    }
+
+    #[test]
+    fn zero_length_window_still_lights_up() {
+        // The alignment can hand back audio_end == audio_start for very
+        // short notes. The note must still flash: the layer floors the
+        // window at two 30fps frames so a rendered frame time inside it
+        // exists.
+        let score = tiny_score();
+        let mut event = aligned(0.0, 0);
+        event.audio_end = event.audio_start; // degenerate window
+        let timeline = AlignedTimeline::new(vec![event], 10.0, 44_100, vec![]);
+        let layer = SheetLayer::build(&score, &timeline, 1).expect("builds");
+
+        let (w, h) = (120_u32, 90_u32);
+        let mut frame = vec![0_u8; (w * h * 4) as usize];
+        let config = RenderConfig::default();
+        // One 30fps frame past the note's start — with the floor the
+        // window covers it; without, `now >= audio_end` skips the note.
+        layer.draw(&mut frame, (w, h), Rect::new(0.0, 0.0, 1.0, 0.5), 1.0 / 30.0, &config);
+        let any_accent = frame[..45 * w as usize * 4]
+            .chunks(4)
+            .any(|px| px[0] < 120 && px[1] > 150 && px[2] > 100);
+        assert!(any_accent, "zero-length window must still highlight at its start");
     }
 
     #[test]

@@ -9,7 +9,7 @@
 use scoreline_audio_features::ChromaFeatures;
 use scoreline_core::{AlignedNoteEvent, AlignedTimeline, NoteEvent};
 
-use crate::score_chroma::{box_smooth, synthesized_score_chroma};
+use crate::score_chroma::{box_smooth, note_chroma_pattern, synthesized_score_chroma};
 
 /// Alignment knobs.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -61,6 +61,15 @@ pub enum AlignmentError {
 
 /// Aligns score notes to audio chroma features, producing an
 /// [`AlignedTimeline`] with per-note confidences and the raw warp path.
+///
+/// Per-note confidence answers "was this pitch actually played around
+/// the note's aligned time": the note's own harmonic chroma pattern vs
+/// the audio mix (best over a ±3-frame neighborhood). It stays robust
+/// when the performance's voicing or arrangement differs from the
+/// printed score — a full-mix comparison would punish those mismatches
+/// as if the note itself were missing. On a matched pair (see the
+/// `harmonic_performance_scores_high_per_note_presence` test) the
+/// metric confirms the vast majority of notes.
 pub fn align(
     notes: &[NoteEvent],
     audio: &ChromaFeatures,
@@ -95,16 +104,28 @@ pub fn align(
         let audio_start = note_map.audio_time_at(score_start);
         let audio_end = note_map.audio_time_at(score_end).max(audio_start);
 
-        // Confidence from the cost cell at the note's midpoint chroma — the
-        // note body says whether the audio actually sounds like this pitch
-        // there, without onset-transient noise from the boundaries.
+        // Confidence: does the audio actually sound like THIS note
+        // around its mapped midpoint? The note's own chroma pattern vs
+        // the audio mix answers "was this pitch played here" directly,
+        // and stays robust when the performance's voicing differs from
+        // the printed arrangement — a full-mix comparison would punish
+        // those differences as if the note itself were missing. The
+        // ±3-frame neighborhood (~±32 ms) tolerates warp jitter below
+        // note granularity.
         let midpoint_frame = (score_start + score_end) / 2;
         let audio_frame = note_map
             .audio_frames[midpoint_frame]
             .round()
             .clamp(0.0, audio.frames.len() as f64 - 1.0) as usize;
-        let confidence =
-            1.0 - cosine_cost(&audio.frames[audio_frame], &score[midpoint_frame]);
+        let pattern = note_chroma_pattern(note.pitch);
+        let neighborhood = 3_usize;
+        let confidence = (0..=2 * neighborhood)
+            .map(|offset| {
+                let frame = (audio_frame + offset).saturating_sub(neighborhood)
+                    .min(audio.frames.len() - 1);
+                1.0 - cosine_cost(&audio.frames[frame], &pattern)
+            })
+            .fold(0.0_f64, f64::max);
 
         aligned_notes.push(AlignedNoteEvent {
             pitch: note.pitch,
@@ -408,6 +429,72 @@ mod tests {
             .enumerate()
             .map(|(k, &pitch)| note(pitch, 0.5 * k as f64, 0.5 * k as f64 + 0.5))
             .collect()
+    }
+
+    /// Renders notes as a piano-ish tone: fundamental plus harmonics
+    /// (k = 2, 3, 4, 5 at 1/k amplitude) so the audio carries the
+    /// harmonic content real recordings have — the confidence metric's
+    /// honest control condition.
+    fn render_harmonic(notes: &[NoteEvent], rate: u32) -> Vec<f32> {
+        let rate = f64::from(rate);
+        let total = notes.iter().map(|n| n.end_time).fold(0.0, f64::max);
+        let mut samples = vec![0.0_f32; (total * rate).ceil() as usize];
+        let fade = 0.005 * rate;
+        for note in notes {
+            let frequency = freq(note.pitch);
+            let first = (note.start_time * rate).floor() as usize;
+            let last_excl = ((note.end_time * rate).ceil() as usize).min(samples.len());
+            for (offset, sample) in samples[first..last_excl].iter_mut().enumerate() {
+                let i = first + offset;
+                let t = i as f64 / rate;
+                let envelope_in = ((i as f64 / rate - note.start_time) / fade).clamp(0.0, 1.0);
+                let envelope_out = ((note.end_time - i as f64 / rate) / fade).clamp(0.0, 1.0);
+                let envelope = envelope_in.min(envelope_out);
+                let mut value = 0.0_f64;
+                for k in 1..=5_u32 {
+                    value += (TAU * frequency * k as f64 * t).sin() / k as f64;
+                }
+                *sample += (envelope * value) as f32;
+            }
+        }
+        samples
+    }
+
+    #[test]
+    fn harmonic_performance_scores_high_per_note_presence() {
+        // Control for the presence-confidence metric: a performance
+        // that matches the score exactly (harmonic-rich tones, 8%
+        // tempo stretch) must yield high per-note confidence —
+        // otherwise "did this note sound?" is measuring noise.
+        let score = melody();
+        const STRETCH: f64 = 1.08;
+        let performance: Vec<NoteEvent> = score
+            .iter()
+            .map(|n| note(n.pitch, STRETCH * n.start_time, STRETCH * n.end_time))
+            .collect();
+        let chroma = chroma_of(&render_harmonic(&performance, RATE));
+
+        let result = align(&score, &chroma, AlignmentOptions::default()).unwrap();
+        let strong = result
+            .timeline
+            .notes
+            .iter()
+            .filter(|n| n.confidence > 0.6)
+            .count();
+        assert!(
+            strong >= score.len() * 9 / 10,
+            "only {strong}/{} notes above 0.6 on a matched pair",
+            score.len()
+        );
+        for aligned in &result.timeline.notes {
+            assert!(
+                (aligned.audio_start - STRETCH * aligned.score_start).abs() < 0.06,
+                "pitch {}: start {:.3}, expected {:.3}",
+                aligned.pitch,
+                aligned.audio_start,
+                STRETCH * aligned.score_start
+            );
+        }
     }
 
     #[test]
