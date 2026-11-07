@@ -33,12 +33,14 @@ const PLAYHEAD_LINE_WIDTH: f32 = 2.0;
 /// How strongly the playhead line shows (0.0–1.0 against the paper).
 const PLAYHEAD_LINE_STRENGTH: f32 = 0.35;
 
-/// Floor for a highlight's audio window: two 30fps video frames. The
-/// alignment can produce zero- or sub-frame-length windows for very
-/// short notes (or imperfect alignment); without a floor such notes
-/// fall between rendered frame times and never light up. Two frames is
-/// the shortest flash a viewer can actually see.
-const MIN_VISIBLE_SECONDS: f64 = 2.0 / 30.0;
+/// Floor for a highlight's audio window: three 30fps video frames.
+/// The alignment can produce zero- or sub-frame-length windows for
+/// very short notes (or imperfect alignment); without a floor such
+/// notes fall between rendered frame times and never light up. Two
+/// frames still misses one of every few renders when frame sampling
+/// lands near the window edges — three guarantees at least one
+/// rendered frame time lands inside.
+const MIN_VISIBLE_SECONDS: f64 = 3.0 / 30.0;
 
 /// One highlightable note: its aligned audio window plus where it sits
 /// on the strip.
@@ -49,13 +51,22 @@ struct Highlight {
     spot: NoteSpot,
 }
 
-/// A screen-space recolor box for one frame.
+/// A screen-space recolor region for one frame: the bounding box
+/// gates per-row pixel work, the inscribed ellipse is what actually
+/// recolors — a notehead blob, not the staff lines and stems a full
+/// rectangle used to swallow.
 #[derive(Debug, Clone, Copy)]
 struct ActiveBox {
     x0: f32,
     x1: f32,
     y0: f32,
     y1: f32,
+    /// Ellipse centre, screen space.
+    cx: f32,
+    cy: f32,
+    /// Ellipse radii, screen space (always ≥ half a pixel).
+    rx: f32,
+    ry: f32,
     color: Color,
 }
 
@@ -103,8 +114,8 @@ impl SheetLayer {
                 if let Some(Some(spot)) = strip.notes.get(*index) {
                     // A window shorter than a rendered video frame can
                     // fall between frame times and never light up.
-                    // Very short notes get a floor of two 30fps frames —
-                    // a quick blink, but a seen one.
+                    // Very short notes get a floor of three 30fps
+                    // frames — a quick blink, but a seen one.
                     let audio_end = aligned
                         .audio_end
                         .max(aligned.audio_start + MIN_VISIBLE_SECONDS);
@@ -188,11 +199,19 @@ impl SheetLayer {
                 continue;
             }
             let spot = highlight.spot;
+            let x0 = playhead_screen_x(spot.x - spot.half_w, bx, scroll_left, scale);
+            let x1 = playhead_screen_x(spot.x + spot.half_w, bx, scroll_left, scale);
+            let y0 = by as f32 + (spot.y - spot.half_h) * scale;
+            let y1 = by as f32 + (spot.y + spot.half_h) * scale;
             active.push(ActiveBox {
-                x0: playhead_screen_x(spot.x - spot.half_w, bx, scroll_left, scale),
-                x1: playhead_screen_x(spot.x + spot.half_w, bx, scroll_left, scale),
-                y0: by as f32 + (spot.y - spot.half_h) * scale,
-                y1: by as f32 + (spot.y + spot.half_h) * scale,
+                x0,
+                x1,
+                y0,
+                y1,
+                cx: (x0 + x1) * 0.5,
+                cy: (y0 + y1) * 0.5,
+                rx: ((x1 - x0) * 0.5).max(0.5),
+                ry: ((y1 - y0) * 0.5).max(0.5),
                 color: theme.track_color(spot.track),
             });
         }
@@ -225,11 +244,19 @@ impl SheetLayer {
                     );
                     // Highlight: ink coverage drives the recolor, so
                     // anti-aliased noteheads keep their shape in the
-                    // accent color and the paper stays paper.
+                    // accent color and the paper stays paper. The
+                    // elliptical region keeps the recolor on the
+                    // notehead blob itself — a rectangle reaches the
+                    // staff lines and stems the box overlaps.
                     for active_box in &row_boxes {
                         if (col as f32) >= active_box.x0.floor()
                             && (col as f32) < active_box.x1.ceil()
                         {
+                            let dx = (col as f32 - active_box.cx) / active_box.rx;
+                            let dy = (row as f32 - active_box.cy) / active_box.ry;
+                            if dx * dx + dy * dy > 1.0 {
+                                continue;
+                            }
                             let coverage = 1.0 - r.min(g).min(b) as f32 / 255.0;
                             let accent = &active_box.color;
                             r = (accent.r * 255.0 * coverage + r as f32 * (1.0 - coverage)).round() as u8;
@@ -289,7 +316,12 @@ mod tests {
     use scoreline_core::{MeasureSpan, NoteEvent, SheetNoteMeta};
 
     /// A 2-measure one-staff page, synthetic but detection-friendly:
-    /// five lines, two barlines, nothing else.
+    /// five lines, two barlines, and a notehead-sized blob under each
+    /// note's spot (note 1 sits one space below the bottom line, note 2
+    /// right on it — the blob fuses with the staff line there, which
+    /// is the case the snap's bridge logic exists for). With no blobs
+    /// the recolor tests used to pass by lighting the staff line a
+    /// too-big box reached — the defect they exist to catch.
     fn tiny_page() -> PageImage {
         let width = 300_usize;
         let height = 60_usize;
@@ -309,6 +341,20 @@ mod tests {
         for x in [20, 160, 300 - 1] {
             for y in 10..50 {
                 fill(x, y, &mut rgba);
+            }
+        }
+        // Notehead blobs (axis-aligned ellipses) at the two notes'
+        // positions: ~x=30 (measure 1's start) and ~x=230 (halfway
+        // through measure 2), on the bottom staff line.
+        for (cx, cy) in [(30_usize, 50_usize), (230, 50)] {
+            for y in (cy - 4)..=(cy + 4) {
+                for x in (cx - 6)..=(cx + 6) {
+                    let dx = (x as f32 - cx as f32) / 6.0;
+                    let dy = (y as f32 - cy as f32) / 4.0;
+                    if dx * dx + dy * dy <= 1.0 {
+                        fill(x, y, &mut rgba);
+                    }
+                }
             }
         }
         PageImage {

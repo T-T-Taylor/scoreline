@@ -109,6 +109,11 @@ pub struct SheetStrip {
     pub notes: Vec<Option<NoteSpot>>,
     /// How many notes found no measure box (detection misses).
     pub skipped_notes: usize,
+    /// Spots whose recolor box was snapped onto actual notehead ink.
+    pub ink_snapped: usize,
+    /// Spots with no usable ink near the prediction (they keep a
+    /// tightened prediction box).
+    pub inkless_notes: usize,
 }
 
 /// Where one system's band landed on the strip. Systems are indexed
@@ -129,10 +134,26 @@ struct Placement {
 /// in strip pixels.
 const MARGIN: u32 = 24;
 
-/// Recolor-box half size, in staff spaces: the box hugs the notehead
-/// with a little air for stems and accidentals.
-const BOX_HALF_WIDTH_SPACES: f32 = 1.1;
-const BOX_HALF_HEIGHT_SPACES: f32 = 1.6;
+/// Dark-ink threshold for the notehead snap: a channel average below
+/// this counts as ink.
+const SNAP_INK_AVERAGE: i32 = 150;
+/// Search window around the predicted position, in staff spaces
+/// (half-width each way / half-height each way): far enough to catch
+/// OMR/beat-fraction drift, tight enough not to reach the neighbour
+/// chord.
+const SNAP_WINDOW_WIDTH_SPACES: f32 = 2.6;
+const SNAP_WINDOW_HEIGHT_SPACES: f32 = 3.0;
+/// Ink runs longer than this are staff lines or beams, in staff spaces.
+const SNAP_LINE_RUN_WIDTH_SPACES: f32 = 3.0;
+/// Ink runs taller than this are barlines or stems, in staff spaces.
+const SNAP_LINE_RUN_HEIGHT_SPACES: f32 = 2.5;
+/// A snapped box grows from the blob's bounds by this factor, clamped
+/// to notehead scale.
+const SNAP_BOX_GROW: f32 = 1.25;
+/// Tightened fallback box when no usable ink sits near the prediction
+/// (the old 1.1/1.6 boxes recolored staff lines and neighbours).
+const FALLBACK_HALF_WIDTH_SPACES: f32 = 1.0;
+const FALLBACK_HALF_HEIGHT_SPACES: f32 = 0.9;
 
 /// Builds the strip from a fully transcribed score.
 pub fn build_strip(
@@ -310,9 +331,14 @@ pub fn build_strip(
     }
     measure_offsets.push(measure_offset);
 
-    // Pass 4: note spots.
+    // Pass 4: note spots. Each predicted spot snaps onto the notehead
+    // ink itself when ink is nearby — the raw prediction (OMR pitch
+    // row + linear beat-fraction x) drifts enough to miss the
+    // notehead or straddle a staff line.
     let mut notes: Vec<Option<NoteSpot>> = Vec::with_capacity(score.sheet.len());
     let mut skipped = 0_usize;
+    let mut ink_snapped = 0_usize;
+    let mut inkless = 0_usize;
     for (index, meta) in score.sheet.iter().enumerate() {
         let spot = place_note(
             meta,
@@ -321,12 +347,26 @@ pub fn build_strip(
             &placements,
             &measure_offsets,
         )
-        .map(|(x, y, space)| NoteSpot {
-            x,
-            y,
-            half_w: space * BOX_HALF_WIDTH_SPACES,
-            half_h: space * BOX_HALF_HEIGHT_SPACES,
-            track: score.notes.get(index).map_or(0, |note| note.track),
+        .map(|(x, y, space)| {
+            let snap = snap_spot_to_ink(&canvas, x, y, space);
+            let (sx, sy, half_w, half_h) = snap.unwrap_or((
+                x,
+                y,
+                space * FALLBACK_HALF_WIDTH_SPACES,
+                space * FALLBACK_HALF_HEIGHT_SPACES,
+            ));
+            if snap.is_some() {
+                ink_snapped += 1;
+            } else {
+                inkless += 1;
+            }
+            NoteSpot {
+                x: sx,
+                y: sy,
+                half_w,
+                half_h,
+                track: score.notes.get(index).map_or(0, |note| note.track),
+            }
         });
         if spot.is_none() {
             skipped += 1;
@@ -342,6 +382,8 @@ pub fn build_strip(
         measure_runs,
         notes,
         skipped_notes: skipped,
+        ink_snapped,
+        inkless_notes: inkless,
     })
 }
 
@@ -385,6 +427,296 @@ fn place_note(
     let y = bottom_row * placement.sy - (steps as f32) * space / 2.0;
 
     Some((x, y, space))
+}
+
+/// One connected ink component found by [`snap_spot_to_ink`].
+#[derive(Debug, Clone, Copy)]
+struct InkBlob {
+    pixels: usize,
+    sum_x: f32,
+    sum_y: f32,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+}
+
+/// Whether a blob is a line fragment rather than a notehead: wider
+/// than a few noteheads (staff line, beam — possibly a window-cut
+/// fragment of one) or taller than a notehead stack (barline, stem),
+/// or thinner than half a space in either direction (a leftover
+/// streak). The run erasure removes whole lines, but a line that
+/// crosses another loses a slice and can survive as exactly this
+/// shape.
+fn line_like(blob: &InkBlob, space: f32) -> bool {
+    let width = (blob.x1 - blob.x0 + 1) as f32;
+    let height = (blob.y1 - blob.y0 + 1) as f32;
+    width > space * SNAP_LINE_RUN_WIDTH_SPACES
+        || height > space * SNAP_LINE_RUN_HEIGHT_SPACES
+        || width.min(height) < space * 0.5
+}
+
+/// Snaps a predicted note spot onto the notehead ink itself.
+///
+/// The predicted position comes from OMR pitch rows plus a linear
+/// beat-fraction x, which drifts by a notehead or so in dense
+/// measures — a recolor box drawn at the prediction then misses the
+/// real notehead (it never lights up) or straddles a staff line
+/// (staff ink recolors). This searches a small window around the
+/// prediction for dark ink, erases line-like ink first (staff lines
+/// and beams: runs wider than a few noteheads; barlines and stems:
+/// runs taller than one), flood-fills the rest into blobs, and snaps
+/// to the blob whose centroid is nearest the prediction, sizing the
+/// recolor box from the blob's bounds (clamped to notehead scale).
+/// Where the erased runs pass through the notehead it loses a row —
+/// that shifts its bounds negligibly and its centroid not at all.
+///
+/// Returns `(x, y, half_w, half_h)` in strip pixels, or `None` when no
+/// usable ink sits in the window (the caller keeps a tightened
+/// prediction box).
+fn snap_spot_to_ink(
+    canvas: &RgbaImage,
+    x: f32,
+    y: f32,
+    space: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let width = canvas.width() as i64;
+    let height = canvas.height() as i64;
+    let wx0 = ((x - space * SNAP_WINDOW_WIDTH_SPACES).floor() as i64).clamp(0, width);
+    let wx1 = ((x + space * SNAP_WINDOW_WIDTH_SPACES).ceil() as i64).clamp(0, width);
+    let wy0 = ((y - space * SNAP_WINDOW_HEIGHT_SPACES).floor() as i64).clamp(0, height);
+    let wy1 = ((y + space * SNAP_WINDOW_HEIGHT_SPACES).ceil() as i64).clamp(0, height);
+    let w = (wx1 - wx0) as usize;
+    let h = (wy1 - wy0) as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    // Dark mask over the window.
+    let mut ink = vec![false; w * h];
+    for (row, wy) in (wy0..wy1).enumerate() {
+        for (col, wx) in (wx0..wx1).enumerate() {
+            let pixel = canvas.get_pixel(wx as u32, wy as u32);
+            let average =
+                (pixel[0] as i32 + pixel[1] as i32 + pixel[2] as i32) / 3;
+            ink[row * w + col] = average < SNAP_INK_AVERAGE;
+        }
+    }
+
+    // Erase line-like ink so staff lines, barlines, stems, and beams
+    // can neither win the nearest-blob contest nor drag the notehead
+    // blob's bounds across the whole window.
+    let width_run = (space * SNAP_LINE_RUN_WIDTH_SPACES).max(1.0) as usize;
+    let height_run = (space * SNAP_LINE_RUN_HEIGHT_SPACES).max(1.0) as usize;
+    for row in 0..h {
+        let base = row * w;
+        let mut run = 0_usize;
+        for col in 0..=w {
+            let dark = col < w && ink[base + col];
+            if dark {
+                run += 1;
+            } else {
+                if run > width_run {
+                    for cleared in col - run..col {
+                        ink[base + cleared] = false;
+                    }
+                }
+                run = 0;
+            }
+        }
+    }
+    for col in 0..w {
+        let mut run = 0_usize;
+        for row in 0..=h {
+            let dark = row < h && ink[row * w + col];
+            if dark {
+                run += 1;
+            } else {
+                if run > height_run {
+                    for cleared in row - run..row {
+                        ink[cleared * w + col] = false;
+                    }
+                }
+                run = 0;
+            }
+        }
+    }
+
+    // Re-bridge blobs the erasure cut through: an erased pixel with
+    // ink on both sides along the erased direction is where a
+    // notehead was fused to the line — restore it. Bare staff-line
+    // pixels have ink on one side only and stay erased, so lines
+    // still cannot chain blobs together.
+    for row in 1..h - 1 {
+        for col in 1..w - 1 {
+            let index = row * w + col;
+            if ink[index] {
+                continue;
+            }
+            let bridges = (ink[index - w] && ink[index + w])
+                || (ink[index - 1] && ink[index + 1]);
+            if bridges {
+                ink[index] = true;
+            }
+        }
+    }
+
+    // Connected components (4-neighbour flood fill).
+    let min_pixels = ((space * 0.5) * (space * 0.5)).max(4.0) as usize;
+    let mut label = vec![0_usize; w * h];
+    let mut blobs: Vec<InkBlob> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for seed in 0..w * h {
+        if !ink[seed] || label[seed] != 0 {
+            continue;
+        }
+        let id = blobs.len() + 1;
+        let mut blob = InkBlob {
+            pixels: 0,
+            sum_x: 0.0,
+            sum_y: 0.0,
+            x0: i64::MAX,
+            y0: i64::MAX,
+            x1: i64::MIN,
+            y1: i64::MIN,
+        };
+        stack.clear();
+        stack.push(seed);
+        label[seed] = id;
+        while let Some(current) = stack.pop() {
+            let cx = (current % w) as i64;
+            let cy = (current / w) as i64;
+            blob.pixels += 1;
+            blob.sum_x += cx as f32;
+            blob.sum_y += cy as f32;
+            blob.x0 = blob.x0.min(cx);
+            blob.y0 = blob.y0.min(cy);
+            blob.x1 = blob.x1.max(cx);
+            blob.y1 = blob.y1.max(cy);
+            for (dx, dy) in [(1_i64, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = cx + dx;
+                let ny = cy + dy;
+                if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                    continue;
+                }
+                let neighbour = (ny as usize) * w + nx as usize;
+                if ink[neighbour] && label[neighbour] == 0 {
+                    label[neighbour] = id;
+                    stack.push(neighbour);
+                }
+            }
+        }
+        if blob.pixels >= min_pixels && !line_like(&blob, space) {
+            blobs.push(blob);
+        }
+    }
+
+    let centre_x = x.round() as i64;
+    let centre_y = y.round() as i64;
+    // Pick by centroid distance, penalizing blobs that don't look
+    // like a notehead: wider than a notehead can be (beams — engraved
+    // beams run a full space thick, so width is what exposes them),
+    // wide-and-short (thin beam stubs, ledger-line fragments), or
+    // wide-and-tall (fused seconds, articulations). The penalty must
+    // exceed the prediction drift or a beam under the drift wins by a
+    // hair. An imperfect blob still snaps when nothing better is
+    // near — closer to the note than the raw prediction would be.
+    let score = |blob: &InkBlob| {
+        let dx = blob.sum_x / blob.pixels as f32 - centre_x as f32;
+        let dy = blob.sum_y / blob.pixels as f32 - centre_y as f32;
+        let distance = (dx * dx + dy * dy).sqrt();
+        let width = (blob.x1 - blob.x0 + 1) as f32;
+        let height = (blob.y1 - blob.y0 + 1) as f32;
+        // A blob wider than a notehead can be is a beam (engraved
+        // beams run a full space thick, so thickness alone doesn't
+        // expose them — width does). Wide-and-short is the thin-beam
+        // / ledger-stub case. Wide-and-tall only: a stem-down
+        // notehead keeps its stem (shorter than the erasure
+        // threshold) and reads as narrow-and-tall — that is a
+        // notehead, not a fused stack.
+        let wide = width > space * 1.7;
+        let stub = height < space * 0.8 && width > space * 1.4;
+        let tall = height > space * 1.5 && width > space * 1.4;
+        distance + if wide || stub || tall { space * 3.0 } else { 0.0 }
+    };
+    blobs
+        .iter()
+        .min_by(|a, b| score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|blob| {
+            let (mut cx, mut cy) = densest_patch(&ink, w, h, blob, space);
+            cx += wx0 as f32;
+            cy += wy0 as f32;
+            let half_w = (((blob.x1 - blob.x0 + 1) as f32) * 0.5 * SNAP_BOX_GROW)
+                .clamp(space * 0.35, space * 1.1);
+            let half_h = (((blob.y1 - blob.y0 + 1) as f32) * 0.5 * SNAP_BOX_GROW)
+                .clamp(space * 0.3, space * 0.95);
+            (cx, cy, half_w, half_h)
+        })
+}
+
+/// The densest notehead-scale patch of a blob, as window-local
+/// coordinates. The blob centroid lands on the middle of whatever it
+/// fused with — the stem of a stem-down notehead, the ledger line it
+/// sits on — while the notehead is the *densest* part: slide a
+/// space-sized window over the blob's bounds and take the window with
+/// the most ink. Patch side is at least 1 so degenerate bounds still
+/// return the centroid.
+fn densest_patch(
+    ink: &[bool],
+    w: usize,
+    h: usize,
+    blob: &InkBlob,
+    space: f32,
+) -> (f32, f32) {
+    let centroid_x = blob.sum_x / blob.pixels as f32;
+    let centroid_y = blob.sum_y / blob.pixels as f32;
+    let side = (space.round() as i64).max(1);
+    let x0 = blob.x0.max(0);
+    let y0 = blob.y0.max(0);
+    let x1 = (blob.x1 + 1).min(w as i64);
+    let y1 = (blob.y1 + 1).min(h as i64);
+    if x1 - x0 <= side || y1 - y0 <= side {
+        return (centroid_x, centroid_y);
+    }
+    let mut best: Option<(i64, i64, usize)> = None;
+    let patch_distance = |wx: i64, wy: i64| -> f32 {
+        let px = wx as f32 + side as f32 * 0.5;
+        let py = wy as f32 + side as f32 * 0.5;
+        ((px - centroid_x).powi(2) + (py - centroid_y).powi(2)).sqrt()
+    };
+    for wy in y0..=(y1 - side) {
+        for wx in x0..=(x1 - side) {
+            let mut count = 0_usize;
+            for row in wy..wy + side {
+                for col in wx..wx + side {
+                    if ink[(row as usize) * w + col as usize] {
+                        count += 1;
+                    }
+                }
+            }
+            // Most ink wins; ties go to the patch nearest the
+            // centroid, so symmetric blobs (a bare notehead) keep
+            // their centroid.
+            let better = match best {
+                None => true,
+                Some((bx, by, best_count)) => {
+                    count > best_count
+                        || (count == best_count
+                            && patch_distance(wx, wy) < patch_distance(bx, by))
+                }
+            };
+            if better {
+                best = Some((wx, wy, count));
+            }
+        }
+    }
+    let Some((wx, wy, _)) = best else {
+        return (centroid_x, centroid_y);
+    };
+    (
+        wx as f32 + side as f32 * 0.5,
+        wy as f32 + side as f32 * 0.5,
+    )
 }
 
 /// The staff a meta's `staff` number names, clamped into the system.
@@ -507,5 +839,85 @@ mod tests {
         );
         assert_eq!(boxes[2].score_start, 8.0, "page 2 keeps the global clock");
         assert_eq!(boxes[3].score_end, 16.0);
+    }
+
+    /// Fills an axis-aligned ellipse of dark ink into a white canvas.
+    fn fill_ellipse(canvas: &mut RgbaImage, cx: f32, cy: f32, rx: f32, ry: f32) {
+        for (x, y, pixel) in canvas.enumerate_pixels_mut() {
+            let dx = (x as f32 - cx) / rx;
+            let dy = (y as f32 - cy) / ry;
+            if dx * dx + dy * dy <= 1.0 {
+                *pixel = Rgba([20, 20, 20, 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn snap_finds_the_notehead_blob() {
+        // A notehead-shaped blob sitting on a staff line, plus a
+        // barline — exactly the ink mix around a real note. The
+        // prediction drifts a couple of pixels, as the linear
+        // beat-fraction x does.
+        let mut canvas = RgbaImage::from_pixel(80, 56, Rgba([255, 255, 255, 255]));
+        for x in 0..80 {
+            canvas.put_pixel(x, 24, Rgba([20, 20, 20, 255]));
+        }
+        for y in 8..44 {
+            canvas.put_pixel(60, y, Rgba([20, 20, 20, 255]));
+        }
+        fill_ellipse(&mut canvas, 40.0, 24.0, 5.0, 3.5);
+
+        let (x, y, half_w, half_h) =
+            snap_spot_to_ink(&canvas, 43.0, 27.0, 8.0).expect("notehead ink found");
+        assert!((x - 40.0).abs() < 2.0, "snapped x {x} near the blob centre");
+        assert!((y - 24.0).abs() < 2.0, "snapped y {y} near the blob centre");
+        // The box stays notehead-scale, whatever the blob swallowed.
+        assert!(half_w <= 8.0 * 1.1 + 0.01, "half_w {half_w} within notehead scale");
+        assert!(half_h <= 8.0 * 0.95 + 0.01, "half_h {half_h} within notehead scale");
+    }
+
+    #[test]
+    fn snap_ignores_staff_lines_and_barlines() {
+        // Only a staff line and a barline near the prediction — no
+        // notehead. Both are line-like and must be ignored, leaving
+        // nothing to snap to (the tiny_page fixture's world).
+        let mut canvas = RgbaImage::from_pixel(80, 56, Rgba([255, 255, 255, 255]));
+        for x in 0..80 {
+            canvas.put_pixel(x, 28, Rgba([20, 20, 20, 255]));
+        }
+        for y in 8..44 {
+            canvas.put_pixel(42, y, Rgba([20, 20, 20, 255]));
+        }
+        assert!(
+            snap_spot_to_ink(&canvas, 40.0, 28.0, 8.0).is_none(),
+            "line-like ink is not a notehead"
+        );
+    }
+
+    #[test]
+    fn snap_prefers_the_notehead_over_a_beam_stub() {
+        // A wide, thick beam stub (engraved beams run ~0.5-0.7 spaces
+        // tall) sits nearer the prediction than the notehead does —
+        // the snap must still take the notehead: stubs are exactly
+        // the ink that made highlights land on beams, not notes.
+        let mut canvas = RgbaImage::from_pixel(80, 56, Rgba([255, 255, 255, 255]));
+        for y in 20..25 {
+            for x in 20..40 {
+                canvas.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+            }
+        }
+        fill_ellipse(&mut canvas, 34.0, 38.0, 5.0, 3.5);
+        let (_x, y, _half_w, _half_h) =
+            snap_spot_to_ink(&canvas, 32.0, 30.0, 8.0).expect("ink found");
+        assert!(
+            (y - 38.0).abs() < 2.5,
+            "must snap to the notehead (y≈38), not the beam stub (y≈22): got y={y}"
+        );
+    }
+
+    #[test]
+    fn snap_without_ink_keeps_prediction() {
+        let canvas = RgbaImage::from_pixel(80, 56, Rgba([255, 255, 255, 255]));
+        assert!(snap_spot_to_ink(&canvas, 40.0, 28.0, 8.0).is_none());
     }
 }

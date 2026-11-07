@@ -188,9 +188,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\nhighlight audit:");
     println!("  score notes: {}", score.notes.len());
     println!(
-        "  strip: {} spots placed, {} skipped by place_note",
+        "  strip: {} spots placed, {} skipped by place_note, {} snapped to notehead ink, {} kept the prediction box",
         strip.notes.iter().flatten().count(),
-        strip.skipped_notes
+        strip.skipped_notes,
+        strip.ink_snapped,
+        strip.inkless_notes
     );
     println!(
         "  highlights matched to a spot: {}",
@@ -204,14 +206,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let zero = windows.iter().filter(|&&w| w < 1e-9).count();
     let subframe = windows
         .iter()
-        .filter(|&&w| 1e-9 <= w && w < 1.0 / 30.0)
+        .filter(|&&w| (1e-9..1.0 / 30.0).contains(&w))
         .count();
     println!("  zero-length windows: {zero}, sub-video-frame (<33ms): {subframe}");
     // Which notes render at 30fps frame times? Mirrors the sheet
-    // layer's visibility floor (audio_end.max(start + 2/30)) — that is
+    // layer's visibility floor (audio_end.max(start + 3/30)) — that is
     // what viewers actually see.
     let frame_step = 1.0 / 30.0;
-    let min_visible = 2.0 / 30.0;
+    let min_visible = 3.0 / 30.0;
     let mut frames = 0_usize;
     let mut visible_per_note = vec![0_usize; timeline.notes.len()];
     let mut now = 0.0_f64;
@@ -398,7 +400,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .zip(counts.iter())
         .enumerate()
-        .filter(|&(_, (&sum, &count))| count > 0)
+        .filter(|&(_, (_sum, &count))| count > 0)
         .min_by(|a, b| {
             (a.1.0 / *a.1.1 as f64)
                 .partial_cmp(&(b.1.0 / *b.1.1 as f64))
@@ -461,10 +463,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mean = sum / count as f64;
         let bar = "#".repeat((mean * 30.0).round() as usize);
         println!(
-            "    {:4.0}-{:<4.0}s {} {bar}",
+            "    {:4.0}-{:<4.0}s {:.2} {bar}",
             bucket as f64 * BUCKET_SECONDS,
             (bucket + 1) as f64 * BUCKET_SECONDS,
-            format!("{mean:.2}")
+            mean
         );
     }
 
