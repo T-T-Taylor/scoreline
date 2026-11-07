@@ -412,6 +412,12 @@ impl AudioPassthrough {
     /// Consumes `pending` first, then pulls source packets; `None` at end
     /// of the source audio stream. Skips packets from other streams.
     fn next(&mut self) -> Option<ffmpeg::Packet> {
+        // A packet held by `copy_up_to`'s one-packet lookahead comes
+        // back first. Skipping it would punch a hole in the audio on
+        // every video frame that ends in a hold — most of them.
+        if let Some(packet) = self.pending.take() {
+            return Some(packet);
+        }
         if self.exhausted {
             return None;
         }
@@ -496,6 +502,174 @@ mod tests {
         // Millisecond-internal base of the encoder.
         let ms = Rational(1, 1000);
         assert_eq!(packet_seconds(1_234, ms), 1.234);
+    }
+
+    /// Encodes mono f32 samples as AAC in an MP4 — the same shape as a
+    /// real recording's audio track, so the passthrough is exercised
+    /// exactly as production uses it.
+    fn write_test_aac(path: &Path, samples: &[f32], rate: u32) {
+        use ffmpeg::util::channel_layout::ChannelLayout;
+        use ffmpeg::util::format::sample::{Sample, Type};
+        ffmpeg::init().unwrap();
+        let mut octx = format::output(path).unwrap();
+        let codec = codec::encoder::find(codec::Id::AAC).expect("native aac encoder");
+        let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
+        let mut stream = octx.add_stream(codec.id()).unwrap();
+        let mut settings = codec::context::Context::new_with_codec(codec)
+            .encoder()
+            .audio()
+            .unwrap();
+        if global_header {
+            settings.set_flags(codec::Flags::GLOBAL_HEADER);
+        }
+        settings.set_rate(rate as i32);
+        settings.set_format(Sample::F32(Type::Planar));
+        settings.set_channel_layout(ChannelLayout::MONO);
+        settings.set_time_base(Rational(1, rate as i32));
+        let mut opened = settings.open().unwrap();
+        let stream_index = {
+            // Scoped so the StreamMut borrow releases before the
+            // header (the muxer rewrites stream properties there).
+            stream.set_parameters(&opened);
+            unsafe {
+                (*stream.parameters().as_mut_ptr()).codec_tag = 0;
+            }
+            stream.index()
+        };
+        octx.write_header().unwrap();
+        // The muxer settles the stream time base at header time.
+        let ost_time_base = octx.stream(stream_index).unwrap().time_base();
+
+        let frame_size = (opened.frame_size() as usize).max(1);
+        let mut pts = 0_i64;
+        let mut packet = ffmpeg::Packet::empty();
+
+        // Pad to a whole number of AAC frames with silence.
+        let mut chunks = samples.chunks_exact(frame_size);
+        for chunk in chunks.by_ref() {
+            let mut frame = ffmpeg::frame::audio::Audio::new(
+                Sample::F32(Type::Planar),
+                frame_size,
+                ChannelLayout::MONO,
+            );
+            frame.set_rate(rate);
+            frame.set_pts(Some(pts));
+            pts += frame_size as i64;
+            frame.plane_mut::<f32>(0).copy_from_slice(chunk);
+            opened.send_frame(&frame).unwrap();
+            loop {
+                match opened.receive_packet(&mut packet) {
+                    Ok(()) => {
+                        packet.set_stream(stream_index);
+                        packet.rescale_ts(Rational(1, rate as i32), ost_time_base);
+                        packet.write_interleaved(&mut octx).unwrap();
+                    }
+                    Err(ffmpeg::Error::Other { errno }) if errno == libc::EAGAIN => break,
+                    Err(error) => panic!("aac encode: {error}"),
+                }
+            }
+        }
+        let tail = chunks.remainder();
+        let mut frame = ffmpeg::frame::audio::Audio::new(
+            Sample::F32(Type::Planar),
+            frame_size,
+            ChannelLayout::MONO,
+        );
+        frame.set_rate(rate);
+        frame.set_pts(Some(pts));
+        {
+            let plane = frame.plane_mut::<f32>(0);
+            plane[..tail.len()].copy_from_slice(tail);
+            for value in &mut plane[tail.len()..] {
+                *value = 0.0;
+            }
+        }
+        opened.send_frame(&frame).unwrap();
+        opened.send_eof().unwrap();
+        loop {
+            match opened.receive_packet(&mut packet) {
+                Ok(()) => {
+                    packet.set_stream(stream_index);
+                    packet.rescale_ts(Rational(1, rate as i32), ost_time_base);
+                    packet.write_interleaved(&mut octx).unwrap();
+                }
+                Err(ffmpeg::Error::Other { errno }) if errno == libc::EAGAIN => continue,
+                Err(_) => break,
+            }
+        }
+        octx.write_trailer().unwrap();
+    }
+
+    #[test]
+    fn passthrough_keeps_every_audio_packet() {
+        // Regression: copy_up_to holds the first packet beyond the
+        // video time as lookahead, and next() used to skip the held
+        // packet — dropping (or deferring to the end) roughly one audio
+        // packet per video frame, ~2/3 of the track on a real export.
+        // The output must carry the full audio: a burst pattern that
+        // covers most of the timeline survives end to end.
+        let dir = std::env::temp_dir().join("scoreline-passthrough-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.m4a");
+        let output = dir.join("output.mp4");
+
+        const RATE: u32 = 48_000;
+        const SECONDS: usize = 4;
+        // A tone burst 0.1 s long at the start of every second: the
+        // bursts bracket the whole timeline, so dropping packets
+        // anywhere hurts a measurable burst.
+        let mut samples = vec![0.0_f32; SECONDS * RATE as usize];
+        for second in 0..SECONDS {
+            let start = second * RATE as usize;
+            for (offset, sample) in samples[start..start + RATE as usize / 10]
+                .iter_mut()
+                .enumerate()
+            {
+                *sample = 0.5
+                    * (std::f32::consts::TAU * 440.0 * offset as f32 / RATE as f32).sin();
+            }
+        }
+        write_test_aac(&source, &samples, RATE);
+
+        let mut encoder = VideoEncoder::create(
+            &output,
+            (64, 64),
+            VideoEncoderOptions {
+                codec: None,
+                fps: Some(30.0),
+                preset: Some("ultrafast".to_string()),
+                crf: Some(40),
+            },
+        )
+        .expect("encoder opens");
+        encoder.pass_audio_through(&source).expect("audio registered");
+        for frame in 0..(SECONDS * 30) {
+            let rgba = vec![128_u8; 64 * 64 * 4];
+            encoder
+                .write_frame(&rgba, frame as f64 / 30.0)
+                .expect("frame writes");
+        }
+        encoder.finish().expect("finish");
+
+        // The exported audio must span the full source duration and
+        // contain every burst: at each burst midpoint there must be
+        // real signal.
+        let decoded = scoreline_audio_features::decode_file(&output)
+            .expect("output decodes");
+        let out_seconds = decoded.samples.len() as f64 / f64::from(decoded.sample_rate);
+        assert!(
+            (out_seconds - SECONDS as f64).abs() < 0.25,
+            "output audio {out_seconds:.2}s, expected ~{SECONDS}s — packets were dropped"
+        );
+        for second in 0..SECONDS {
+            let mid = ((second as f64 + 0.05) * f64::from(decoded.sample_rate)) as usize;
+            let window = &decoded.samples[mid - RATE as usize / 40..mid + RATE as usize / 40];
+            let peak = window.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+            assert!(
+                peak > 0.05,
+                "burst at t={second}s missing from output (peak {peak:.3})"
+            );
+        }
     }
 }
 

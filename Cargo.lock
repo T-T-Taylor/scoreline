@@ -2152,6 +2152,8 @@ version = "0.1.0"
 dependencies = [
  "ffmpeg-next",
  "image",
+ "libc",
+ "scoreline-audio-features",
  "scoreline-core",
  "thiserror 2.0.21",
 ]

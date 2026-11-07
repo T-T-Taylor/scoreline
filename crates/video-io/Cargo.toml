@@ -13,3 +13,5 @@ thiserror = { workspace = true }
 [dev-dependencies]
 image = { workspace = true }
 scoreline-core = { workspace = true }
+scoreline-audio-features = { workspace = true }
+libc = "0.2"
