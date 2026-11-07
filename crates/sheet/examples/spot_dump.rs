@@ -122,6 +122,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Detected noteheads: cyan crosses at each head's centre. A
+    // notehead without a cyan cross went undetected; a cross on
+    // non-note ink sits on ink the score never claimed. (The head's
+    // object bbox is usually head+stem or a whole beamed group — its
+    // corners say nothing about the head's own position.)
+    println!(
+        "detected noteheads: {} ({} filled / {} hollow)",
+        strip.heads.len(),
+        strip
+            .heads
+            .iter()
+            .filter(|head| head.kind == scoreline_sheet::HeadKind::Filled)
+            .count(),
+        strip
+            .heads
+            .iter()
+            .filter(|head| head.kind == scoreline_sheet::HeadKind::Hollow)
+            .count()
+    );
+    for head in &strip.heads {
+        let cx = head.cx.round() as i64;
+        let cy = head.cy.round() as i64;
+        for (dx, dy) in [(-6, 0), (-3, 0), (3, 0), (6, 0), (0, -6), (0, -3), (0, 3), (0, 6)] {
+            let x = cx + dx;
+            let y = cy + dy;
+            if x >= 0 && y >= 0 && x < strip.width as i64 && y < strip.height as i64 {
+                image.put_pixel(x as u32, y as u32, image::Rgba([0, 220, 220, 255]));
+            }
+        }
+    }
+
     let image = match crop {
         Some((x0, x1)) => {
             let width = (x1 - x0).min(strip.width.saturating_sub(x0));

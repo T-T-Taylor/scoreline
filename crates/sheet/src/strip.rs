@@ -19,7 +19,7 @@ use scoreline_core::SheetNoteMeta;
 use scoreline_pdf_input::{PageImage, TranscribedScore};
 
 use crate::detect::{detect_systems, lead_in_end, Staff, System};
-use crate::ink::{self, InkObject};
+use crate::ink::{self, Head, InkObject};
 
 /// What the strip builder can fail with.
 #[derive(Debug, thiserror::Error)]
@@ -119,6 +119,10 @@ pub struct SheetStrip {
     /// every band, in strip pixels. Notehead detection matches
     /// against these instead of re-reading pixels.
     pub objects: Vec<InkObject>,
+    /// Noteheads detected directly from the strip's ink, in strip
+    /// coordinates — placement ground truth OMR pitch errors can't
+    /// displace.
+    pub heads: Vec<Head>,
 }
 
 /// Where one system's band landed on the strip. Systems are indexed
@@ -184,6 +188,9 @@ pub fn build_strip(
     let band_height = median(&band_rows).unwrap_or(200.0).round().max(60.0) as u32;
     let mut bands: Vec<RgbaImage> = Vec::new();
     let mut placements: Vec<Placement> = Vec::new();
+    // Per placement: the system's staff line rows in strip pixels —
+    // the position gate notehead detection applies.
+    let mut placement_staff_rows: Vec<Vec<f32>> = Vec::new();
     let mut total_width = MARGIN * 2;
     for (page, systems) in page_systems.iter().enumerate() {
         let image = score.pages[page].image.as_ref().expect("checked above");
@@ -210,6 +217,18 @@ pub fn build_strip(
                 sy,
                 space,
             });
+            placement_staff_rows.push(
+                system
+                    .staves
+                    .iter()
+                    .flat_map(|staff| {
+                        staff
+                            .lines
+                            .iter()
+                            .map(|&line| (line - system.band_top) * sy)
+                    })
+                    .collect(),
+            );
             total_width += scaled_width + MARGIN;
             bands.push(resized);
         }
@@ -384,20 +403,24 @@ pub fn build_strip(
     }
 
     // Pass 5: the global ink-object map. Every band's surviving ink
-    // components, in strip pixels — the candidates notehead detection
-    // classifies, and the exact-pixel sets an ink-true recolor
-    // iterates. Bands never share ink (white margins separate them),
-    // so per-band extraction sees whole objects.
+    // components and detected noteheads, in strip pixels — the exact
+    // pixel sets an ink-true recolor iterates. Bands never share ink
+    // (white margins separate them), so per-band extraction sees
+    // whole objects.
     let mut objects = Vec::new();
-    for placement in &placements {
-        objects.extend(ink::extract_objects(
+    let mut heads = Vec::new();
+    for (placement, staff_rows) in placements.iter().zip(&placement_staff_rows) {
+        let (band_objects, band_heads) = ink::extract_objects(
             &canvas,
             placement.x_offset.round() as u32,
             0,
             placement.band_width,
             band_height,
             placement.space,
-        ));
+            staff_rows,
+        );
+        objects.extend(band_objects);
+        heads.extend(band_heads);
     }
 
     Ok(SheetStrip {
@@ -411,6 +434,7 @@ pub fn build_strip(
         ink_snapped,
         inkless_notes: inkless,
         objects,
+        heads,
     })
 }
 
@@ -493,11 +517,20 @@ fn snap_spot_to_ink(
     }
 
     // The same pipeline the global object map runs, over the window:
-    // dark mask, line erasure, bridging, components.
-    let mut ink = ink::dark_mask(canvas, wx0 as u32, wy0 as u32, w as u32, h as u32);
-    ink::erase_line_runs(&mut ink, w, h, space);
-    ink::bridge_erased(&mut ink, w, h);
-    let objects = ink::components(&ink, w, h, space);
+    // dark mask, line erasure, bridging, components. The window's
+    // weak antialiasing mask is not needed — snapping keeps the
+    // strict ink.
+    let (mut ink, _weak) = ink::dark_mask(canvas, wx0 as u32, wy0 as u32, w as u32, h as u32);
+    let erased = ink::erase_line_runs(&mut ink, w, h, space);
+    ink::bridge_erased(&mut ink, &erased, w, h);
+    // The windowed snap keeps the line-fragment filter the global
+    // map can't use: a window-cut beam or stem fragment must not win
+    // the nearest-object contest.
+    let objects: Vec<InkObject> = ink::components(&ink, w, h, space)
+        .0
+        .into_iter()
+        .filter(|object| !ink::line_like(object, space))
+        .collect();
     if objects.is_empty() {
         return None;
     }

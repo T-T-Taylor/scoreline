@@ -192,6 +192,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         strip.objects.len(),
         strip.objects.iter().map(|o| o.pixels.len()).sum::<usize>()
     );
+    let filled = strip
+        .heads
+        .iter()
+        .filter(|head| head.kind == scoreline_sheet::HeadKind::Filled)
+        .count();
+    println!(
+        "  noteheads detected: {} ({} filled / {} hollow) against {} score notes",
+        strip.heads.len(),
+        filled,
+        strip.heads.len() - filled,
+        score.notes.len()
+    );
     println!(
         "  strip: {} spots placed, {} skipped by place_note, {} snapped to notehead ink, {} kept the prediction box",
         strip.notes.iter().flatten().count(),

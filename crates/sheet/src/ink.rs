@@ -18,6 +18,10 @@ use image::RgbaImage;
 
 /// Channel average below which a pixel counts as ink.
 pub(crate) const INK_AVERAGE: i32 = 150;
+/// Channel average below which a pixel counts as antialiasing gray
+/// — the partial-ink fringe around strokes. Hole-finding seals
+/// these as ink; everything else keeps the strict mask.
+pub(crate) const WEAK_AVERAGE: i32 = 210;
 /// Dark runs wider than this many staff spaces are horizontal line
 /// ink (staff lines, long beams).
 pub(crate) const LINE_RUN_WIDTH_SPACES: f32 = 3.0;
@@ -67,8 +71,93 @@ impl InkObject {
     }
 }
 
+/// What kind of notehead a detected head is — hollow rings (whole
+/// and half notes) light differently from solid heads (quarter and
+/// shorter) when the seasonal head-replacement feature lands, and
+/// the kinds sanity-check the detector against the score's note
+/// types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadKind {
+    /// Solid notehead, found by erosion: a head-sized elliptical
+    /// core of ink survives only inside a solid head.
+    Filled,
+    /// Ring notehead, found by its enclosed white hole.
+    Hollow,
+}
+
+/// One notehead detected directly from ink — placement ground truth
+/// that no OMR pitch error can displace.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Head {
+    /// Index into the same band's [`InkObject`] list: the ink this
+    /// head's pixels belong to.
+    pub object_index: usize,
+    /// The head's own ink: the object's pixels within a head-scale
+    /// window around the evidence (core or hole). An object can host
+    /// several heads — beamed groups, fused seconds, tied rings — and
+    /// a recolor must paint one note's head, not its neighbours'.
+    /// Canvas pixels.
+    pub pixels: Vec<(i32, i32)>,
+    /// Head centre, canvas pixels.
+    pub cx: f32,
+    /// Head centre, canvas pixels.
+    pub cy: f32,
+    pub kind: HeadKind,
+}
+
+/// Erosion element radii, in staff spaces. A notehead is ~1.3 × 1.0
+/// spaces but *slanted* — its dark span shifts several pixels between
+/// top and bottom rows — so the largest axis-aligned region every row
+/// shares is only ~0.8 × 0.6 spaces. The element must fit inside that
+/// shared region with margin, or no core survives any real head; it
+/// must still exceed stems (⅓ space wide), ring walls (~¼ space), and
+/// line stubs, which it does.
+const ERODE_RX_SPACES: f32 = 0.37;
+const ERODE_RY_SPACES: f32 = 0.24;
+/// Hole-area gate, in staff spaces squared: below the lower bound
+/// are the slivers accidentals and crossed strokes enclose; above
+/// the upper bound are gaps between symbols, not holes.
+const HOLE_MIN_AREA_SPACES2: f32 = 0.06;
+const HOLE_MAX_AREA_SPACES2: f32 = 1.5;
+/// Hole-scale gates, in staff spaces — measured on the hole itself,
+/// never on the object that walls it in: rings fuse with ties, slur
+/// arcs, and ledger lines into objects far larger than ring scale,
+/// and a ring whose ledger lines make it half a space taller than a
+/// ring would be rejected on object bounds while its hole sits right
+/// there. Hole width, then height: a ring's counter is wider than
+/// tall; a natural sign's counter is taller than wide and dies on
+/// aspect, a sharp's counters die on area.
+const HOLE_MIN_WIDTH_SPACES: f32 = 0.25;
+/// Width runs to 1.2 spaces: a ring's counter measures ~0.7 space at
+/// large-space bands but ~1.05 at small-space ones (same counter
+/// area, boxier render), and the gate must span both. The whites
+/// this admits beyond rings — slivers between a wall and the next
+/// staff line — run 1.8 spaces and wider, and still fail here.
+const HOLE_MAX_WIDTH_SPACES: f32 = 1.2;
+const HOLE_MIN_HEIGHT_SPACES: f32 = 0.15;
+/// Height runs loose (0.7, not the ~0.55 a ring's counter measures
+/// at large spaces): on small-space bands a ring's counter plus the
+/// slant of its walls reads up to ~0.68 space tall, and naturals —
+/// the shape a loose height would admit — die on the h ≤ w aspect
+/// and the rising-stroke check instead.
+const HOLE_MAX_HEIGHT_SPACES: f32 = 0.7;
+
 /// The extraction pipeline over one canvas region: dark mask, line
-/// erasure, bridging, components — returned in canvas coordinates.
+/// erasure, bridging, components — plus notehead detection over the
+/// surviving objects. `staff_rows` are the staff line rows in canvas
+/// pixels (position gate for heads; empty skips the gate). Everything
+/// comes back in canvas coordinates.
+/// The three masks one region scan keeps: the working mask after
+/// line erasure and bridging (components read it), the pre-erasure
+/// strict mask (holes read it — erasure would let an on-line ring's
+/// interior leak), and the antialiasing fringe (hole-finding seals
+/// it as ink so a hairline ring wall cannot leak sideways).
+pub(crate) struct Masks {
+    ink: Vec<bool>,
+    original: Vec<bool>,
+    weak: Vec<bool>,
+}
+
 pub(crate) fn extract_objects(
     canvas: &RgbaImage,
     x0: u32,
@@ -76,11 +165,22 @@ pub(crate) fn extract_objects(
     w: u32,
     h: u32,
     space: f32,
-) -> Vec<InkObject> {
-    let mut ink = dark_mask(canvas, x0, y0, w, h);
-    erase_line_runs(&mut ink, w as usize, h as usize, space);
-    bridge_erased(&mut ink, w as usize, h as usize);
-    let mut objects = components(&ink, w as usize, h as usize, space);
+    staff_rows: &[f32],
+) -> (Vec<InkObject>, Vec<Head>) {
+    let (original, weak) = dark_mask(canvas, x0, y0, w, h);
+    let mut ink = original.clone();
+    let erased = erase_line_runs(&mut ink, w as usize, h as usize, space);
+    bridge_erased(&mut ink, &erased, w as usize, h as usize);
+    let (mut objects, owner) = components(&ink, w as usize, h as usize, space);
+    let mut heads = detect_heads(
+        &Masks { ink, original, weak },
+        w as usize,
+        h as usize,
+        space,
+        &objects,
+        &owner,
+        staff_rows,
+    );
     for object in &mut objects {
         object.x0 += x0 as i32;
         object.y0 += y0 as i32;
@@ -91,28 +191,56 @@ pub(crate) fn extract_objects(
             pixel.1 += y0 as i32;
         }
     }
-    objects
+    for head in &mut heads {
+        head.cx += x0 as f32;
+        head.cy += y0 as f32;
+        for pixel in &mut head.pixels {
+            pixel.0 += x0 as i32;
+            pixel.1 += y0 as i32;
+        }
+    }
+    (objects, heads)
 }
 
 /// Dark mask over a canvas region: channel average below
-/// [`INK_AVERAGE`].
-pub(crate) fn dark_mask(canvas: &RgbaImage, x0: u32, y0: u32, w: u32, h: u32) -> Vec<bool> {
+/// [`INK_AVERAGE`]. The companion `weak` mask is the antialiasing
+/// ring around the ink — averages from [`INK_AVERAGE`] up to but
+/// not including [`WEAK_AVERAGE`] — which hole-finding seals as ink
+/// so a one-pixel rendering gap in a thin ring wall cannot merge a
+/// ring's interior with the white beyond it.
+pub(crate) fn dark_mask(
+    canvas: &RgbaImage,
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+) -> (Vec<bool>, Vec<bool>) {
     let stride = w as usize;
     let mut ink = vec![false; stride * h as usize];
+    let mut weak = vec![false; stride * h as usize];
     for (row, wy) in (y0..y0 + h).enumerate() {
         for (col, wx) in (x0..x0 + w).enumerate() {
             let pixel = canvas.get_pixel(wx, wy);
             let average = (i32::from(pixel[0]) + i32::from(pixel[1]) + i32::from(pixel[2])) / 3;
             ink[row * stride + col] = average < INK_AVERAGE;
+            weak[row * stride + col] = (INK_AVERAGE..WEAK_AVERAGE).contains(&average);
         }
     }
-    ink
+    (ink, weak)
 }
 
 /// Erases line-like ink so staff lines, barlines, stems, and beams
 /// can neither chain unrelated symbols together nor drag an
-/// object's bounds across the band.
-pub(crate) fn erase_line_runs(ink: &mut [bool], w: usize, h: usize, space: f32) {
+/// object's bounds across the band. Returns which pixels it cleared
+/// — [`bridge_erased`] may only restore those, so a ring's hole (the
+/// eraser never touched it) cannot be re-inked by a wall flanking it.
+pub(crate) fn erase_line_runs(
+    ink: &mut [bool],
+    w: usize,
+    h: usize,
+    space: f32,
+) -> Vec<bool> {
+    let mut erased = vec![false; w * h];
     let width_run = (space * LINE_RUN_WIDTH_SPACES).max(1.0) as usize;
     let height_run = (space * LINE_RUN_HEIGHT_SPACES).max(1.0) as usize;
     for row in 0..h {
@@ -126,6 +254,7 @@ pub(crate) fn erase_line_runs(ink: &mut [bool], w: usize, h: usize, space: f32) 
                 if run > width_run {
                     for cleared in col - run..col {
                         ink[base + cleared] = false;
+                        erased[base + cleared] = true;
                     }
                 }
                 run = 0;
@@ -142,24 +271,27 @@ pub(crate) fn erase_line_runs(ink: &mut [bool], w: usize, h: usize, space: f32) 
                 if run > height_run {
                     for cleared in row - run..row {
                         ink[cleared * w + col] = false;
+                        erased[cleared * w + col] = true;
                     }
                 }
                 run = 0;
             }
         }
     }
+    erased
 }
 
-/// Re-bridges ink the erasure cut through: an erased pixel with ink
-/// on both sides along the erased direction is where a notehead was
-/// fused to the line — restore it. Bare line pixels have ink on one
-/// side only and stay erased, so lines still cannot chain objects
-/// together.
-pub(crate) fn bridge_erased(ink: &mut [bool], w: usize, h: usize) {
+/// Re-bridges ink the erasure cut through: an *erased* pixel with
+/// ink on both sides along the erased direction is where a notehead
+/// was fused to the line — restore it. Bare line pixels have ink on
+/// one side only and stay erased, so lines still cannot chain
+/// objects together; white pixels the eraser never touched (a ring's
+/// hole) stay white however symmetric their walls are.
+pub(crate) fn bridge_erased(ink: &mut [bool], erased: &[bool], w: usize, h: usize) {
     for row in 1..h.saturating_sub(1) {
         for col in 1..w.saturating_sub(1) {
             let index = row * w + col;
-            if ink[index] {
+            if ink[index] || !erased[index] {
                 continue;
             }
             let bridges = (ink[index - w] && ink[index + w])
@@ -176,17 +308,31 @@ pub(crate) fn bridge_erased(ink: &mut [bool], w: usize, h: usize) {
 /// than half a space in either direction. Run erasure removes whole
 /// lines, but a line crossing another loses a slice and can survive
 /// as exactly this shape.
-fn line_like(object: &InkObject, space: f32) -> bool {
+pub(crate) fn line_like(object: &InkObject, space: f32) -> bool {
     object.width() > space * LINE_RUN_WIDTH_SPACES
         || object.height() > space * LINE_RUN_HEIGHT_SPACES
         || object.width().min(object.height()) < space * 0.5
 }
 
 /// Flood-fills the mask into objects (4-neighbour), dropping specks
-/// smaller than half a staff space across and line fragments.
-pub(crate) fn components(ink: &[bool], w: usize, h: usize, space: f32) -> Vec<InkObject> {
+/// smaller than half a staff space across. Every larger component is
+/// kept — beamed groups and tall stacks are legitimate homes for
+/// noteheads, so line-like *shapes* are not filtered here (the
+/// windowed snap filters them for its nearest-blob contest; the
+/// global map classifies instead). Also returns a per-pixel owner
+/// map: for each mask pixel, the index of its object in the returned
+/// list, or `u32::MAX` for ink that belonged to a dropped speck or
+/// no component at all — head detection needs it to attribute eroded
+/// cores and hole walls to objects.
+pub(crate) fn components(
+    ink: &[bool],
+    w: usize,
+    h: usize,
+    space: f32,
+) -> (Vec<InkObject>, Vec<u32>) {
     let min_pixels = ((space * 0.5) * (space * 0.5)).max(4.0) as usize;
     let mut seen = vec![false; w * h];
+    let mut owner = vec![u32::MAX; w * h];
     let mut objects: Vec<InkObject> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
     for seed in 0..w * h {
@@ -224,11 +370,482 @@ pub(crate) fn components(ink: &[bool], w: usize, h: usize, space: f32) -> Vec<In
                 }
             }
         }
-        if object.pixels.len() >= min_pixels && !line_like(&object, space) {
+        if object.pixels.len() >= min_pixels {
+            let index = objects.len() as u32;
+            for &(x, y) in &object.pixels {
+                owner[(y as usize) * w + x as usize] = index;
+            }
             objects.push(object);
         }
     }
-    objects
+    (objects, owner)
+}
+
+/// Detects noteheads among the objects, directly from ink.
+///
+/// Filled heads: erode the erased mask with a notehead-scale
+/// ellipse — a solid head keeps a core of survivors, while stems,
+/// ring arcs, and line stubs vanish; each surviving core claims its
+/// object (via the owner map) and its centroid becomes the head
+/// centre. Hollow heads: flood the white pixels of the *pre-erasure*
+/// mask from the region border; unreached areas are holes, and a
+/// hole of notehead scale is a ring's counter, its centroid the head
+/// centre. An object claimed as hollow has its filled heads dropped
+/// — bridging can thicken a ring enough to grow a small core, but
+/// the hole is the stronger evidence.
+///
+/// Accidentals are the classic false positives and are gated by
+/// shape: a flat's bowl or a sharp's counters sit below a rising
+/// stroke longer than half a space, and naturals' counters are
+/// taller than wide. Title text and other off-staff ink are gated by
+/// position: `staff_rows` (the staff line rows in canvas pixels)
+/// must bracket the head centre within ±3 spaces — empty
+/// `staff_rows` skips the gate (tests, and callers without staff
+/// geometry).
+pub(crate) fn detect_heads(
+    masks: &Masks,
+    w: usize,
+    h: usize,
+    space: f32,
+    objects: &[InkObject],
+    owner: &[u32],
+    staff_rows: &[f32],
+) -> Vec<Head> {
+    let mut heads: Vec<Head> = Vec::new();
+    let mut hollow_claimed = vec![false; objects.len()];
+
+    // Filled heads: erosion survivors. Heads that share an object —
+    // a beamed group's heads reconnected by the bridged beam row, a
+    // head and its neighbour's stem stub — still keep *disjoint*
+    // cores, because a full element fits only inside each head. So
+    // cores are grouped by pixel connectivity, never by object: one
+    // connected core cluster, one head candidate.
+    let offsets = erode_offsets(space);
+    let cores = erode_with(&masks.ink, w, h, &offsets);
+    // A head's core is the valid-centre region — most of the
+    // element's own area. Junk cores (text junctions, clef curls) are
+    // tiny slivers. The floor must scale with the element, not with
+    // space²: integer truncation of the radii makes small bands'
+    // cores a much smaller fraction of space² than large bands'.
+    let core_min = (offsets.len() / 8).max(4);
+    // The clef zone: the first four spaces of every system hold the
+    // clefs, key signature, and time signature — ink whose cores and
+    // counters pass every shape gate (a clef ball *is* head-scale;
+    // a time signature's lobes are counter-scale). No engraved score
+    // places a notehead there — clef, key, and meter alone run past
+    // five spaces — so heads simply may not live in it.
+    let clef_zone = space * 4.0;
+    let mut cluster_seen = vec![false; w * h];
+    let mut stack: Vec<usize> = Vec::new();
+    for seed in 0..w * h {
+        if !cores[seed] || cluster_seen[seed] {
+            continue;
+        }
+        let mut cluster: Vec<(i32, i32)> = Vec::new();
+        let (mut sum_x, mut sum_y) = (0.0_f32, 0.0_f32);
+        stack.clear();
+        stack.push(seed);
+        cluster_seen[seed] = true;
+        while let Some(current) = stack.pop() {
+            let cx = (current % w) as i32;
+            let cy = (current / w) as i32;
+            cluster.push((cx, cy));
+            sum_x += cx as f32;
+            sum_y += cy as f32;
+            for (dx, dy) in [(1_i32, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = cx + dx;
+                let ny = cy + dy;
+                if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                    continue;
+                }
+                let neighbour = (ny as usize) * w + nx as usize;
+                if cores[neighbour] && !cluster_seen[neighbour] {
+                    cluster_seen[neighbour] = true;
+                    stack.push(neighbour);
+                }
+            }
+        }
+        let n = cluster.len() as f32;
+        let (cx, cy) = (sum_x / n, sum_y / n);
+        // The object the cluster's ink belongs to, by majority of its
+        // pixels (a core is fully inside one object; the vote only
+        // tolerates border pixels whose neighbour ink was unowned).
+        let mut votes: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for &(x, y) in &cluster {
+            let object_index = owner[(y as usize) * w + x as usize];
+            if object_index != u32::MAX {
+                *votes.entry(object_index).or_default() += 1;
+            }
+        }
+        let Some((object_index, _)) = votes
+            .into_iter()
+            .min_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)))
+        else {
+            continue;
+        };
+        let core_w = cluster.iter().map(|&(x, _)| x).max().unwrap_or(0)
+            - cluster.iter().map(|&(x, _)| x).min().unwrap_or(0)
+            + 1;
+        let core_h = cluster.iter().map(|&(_, y)| y).max().unwrap_or(0)
+            - cluster.iter().map(|&(_, y)| y).min().unwrap_or(0)
+            + 1;
+        // Core shape gates, all measured on cores across this
+        // score's bands. A notehead is slanted: its core runs
+        // ~0.6 space wide and at least half as tall as wide.
+        //  - wider than 0.8 space: the bass clef's curl (a solid
+        //    blob nearly a space across) — real cores never exceed
+        //    ~0.7 space because the head's slant shrinks the common
+        //    region.
+        //  - less than half as tall as wide: a whole rest, a flat
+        //    slab whose core is long and thin where a slanted head's
+        //    core keeps ~0.65+ h/w.
+        //  - taller than 1.3 spaces or smaller than the area floor:
+        //    symbol fragments and text junctions.
+        let slab = core_h * 2 < core_w;
+        if cluster.len() < core_min
+            || core_w as f32 > space * 0.8
+            || slab
+            || core_h as f32 > space * 1.3
+        {
+            continue;
+        }
+        if cx < clef_zone {
+            continue;
+        }
+        if !within_staff_band(cy, space, staff_rows) {
+            continue;
+        }
+        let pixels = head_window(&objects[object_index as usize], cx, cy, space);
+        heads.push(Head {
+            object_index: object_index as usize,
+            pixels,
+            cx,
+            cy,
+            kind: HeadKind::Filled,
+        });
+    }
+
+    // Hollow heads: enclosed white holes of a *sealed* pre-erasure
+    // mask — the original with antialiasing gray counted as ink. The
+    // seal matters twice over: erasure would let a ring sitting on a
+    // staff line leak its interior into the open staff through the
+    // white the erasure leaves (the line merely dents the hole in
+    // the original), and thin ring walls that render a pixel or two
+    // of antialiasing gray — under no ink threshold that also serves
+    // stems and beams — would leak sideways through the gap. Sealing
+    // closes those gaps without touching true white: paper between
+    // separate symbols stays open, so a hole found on the sealed
+    // mask is a hole the ring itself walls in, its bounds a pixel
+    // smaller where the fringe hugged it. The ink that walls the
+    // hole in (majority vote over the hole's border, via the
+    // post-erasure owner map) owns the head's pixels — ties, ledger
+    // lines, and beams can be part of that object without
+    // disqualifying the ring they touched.
+    let sealed = sealed_mask(&masks.original, &masks.weak);
+    for hole in enclosed_holes(&sealed, w, h) {
+        let Hole {
+            pixels,
+            cx,
+            cy,
+            x0: hole_x0,
+            y0: hole_y0,
+            x1: hole_x1,
+            y1: hole_y1,
+            area,
+        } = hole;
+        let hole_w = (hole_x1 - hole_x0 + 1) as f32;
+        let hole_h = (hole_y1 - hole_y0 + 1) as f32;
+        if area < space * space * HOLE_MIN_AREA_SPACES2
+            || area > space * space * HOLE_MAX_AREA_SPACES2
+            || hole_w < space * HOLE_MIN_WIDTH_SPACES
+            || hole_w > space * HOLE_MAX_WIDTH_SPACES
+            || hole_h < space * HOLE_MIN_HEIGHT_SPACES
+            || hole_h > space * HOLE_MAX_HEIGHT_SPACES
+            // Rings are wider than tall; the tall thin counters of
+            // naturals and time signatures fail this.
+            || hole_h > hole_w
+            || flanked_by_rising_stroke(
+                &masks.original,
+                w,
+                h,
+                hole_x0,
+                hole_x1,
+                cy.round() as i32,
+                space,
+            )
+            || !within_staff_band(cy, space, staff_rows)
+        {
+            continue;
+        }
+        if cx < clef_zone {
+            continue;
+        }
+        // Which object walls this hole in? The ink pixels touching
+        // it, majority vote (a hole at a bridged line seam can touch
+        // two). Ties go to the lower object index so the result
+        // doesn't depend on hash order.
+        let mut votes: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for &(x, y) in &pixels {
+            for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+                if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                    continue;
+                }
+                let object_index = owner[(ny as usize) * w + nx as usize];
+                if object_index != u32::MAX {
+                    *votes.entry(object_index).or_default() += 1;
+                }
+            }
+        }
+        let Some((object_index, _)) = votes
+            .into_iter()
+            .min_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)))
+        else {
+            continue;
+        };
+        let ring = head_window(&objects[object_index as usize], cx, cy, space);
+        hollow_claimed[object_index as usize] = true;
+        heads.push(Head {
+            object_index: object_index as usize,
+            pixels: ring,
+            cx,
+            cy,
+            kind: HeadKind::Hollow,
+        });
+    }
+
+    // A ring thick enough to grow an erosion core is still a hollow
+    // head — the hole is the stronger evidence.
+    heads.retain(|head| !(head.kind == HeadKind::Filled && hollow_claimed[head.object_index]));
+    heads.sort_by_key(|head| head.object_index);
+    heads
+}
+
+/// Whether a candidate head centre sits where noteheads live: within
+/// ±3 spaces of some staff line row (a head's own staff plus two
+/// ledger lines beyond it). Title text, dynamics, and instrument
+/// names live further out and must not become heads. No known rows
+/// (tests) skips the gate.
+fn within_staff_band(cy: f32, space: f32, staff_rows: &[f32]) -> bool {
+    if staff_rows.is_empty() {
+        return true;
+    }
+    let top = staff_rows.iter().cloned().fold(f32::MAX, f32::min);
+    let bottom = staff_rows.iter().cloned().fold(f32::MIN, f32::max);
+    cy >= top - space * 3.0 && cy <= bottom + space * 3.0
+}
+
+/// Whether a vertical stroke rises beside the hole — a flat's
+/// ascender or a sharp/natural's stroke runs upward through the
+/// columns beside its counter for over half a staff space, while a
+/// ring's wall tops out within a third of a space of the hole. Only
+/// the upward walk: ink *below* a hole is legitimate ring company
+/// (a stacked tied pair's lower ring, a ledger line), and walking
+/// down would reject exactly the rings this detection exists to
+/// find. Rings fused with ties or ledger lines pass: those run
+/// horizontally, away from the two walked columns.
+fn flanked_by_rising_stroke(
+    ink: &[bool],
+    w: usize,
+    h: usize,
+    x0: i32,
+    x1: i32,
+    cy: i32,
+    space: f32,
+) -> bool {
+    let limit = (space * 0.45) as i32;
+    for col in [x0 - 1, x1 + 1] {
+        if col < 0 || col >= w as i32 || cy < 0 || cy >= h as i32 {
+            continue;
+        }
+        let c = col as usize;
+        if !ink[cy as usize * w + c] {
+            continue;
+        }
+        let mut up = 0;
+        let mut y = cy - 1;
+        while y >= 0 && ink[y as usize * w + c] {
+            up += 1;
+            y -= 1;
+        }
+        if up > limit {
+            return true;
+        }
+    }
+    false
+}
+
+/// The object's pixels within a head-scale window around a centre —
+/// the head's own ink for recolor, excluding the rest of whatever the
+/// object fused with (stems keep their stub, beams their corner, a
+/// second's partner stays dark). The window is generous: a slanted
+/// head spans ~1.3 × 1.0 spaces, and half a space of reach keeps the
+/// whole head inside it.
+fn head_window(object: &InkObject, cx: f32, cy: f32, space: f32) -> Vec<(i32, i32)> {
+    let reach = (space * 0.75) as i32;
+    let wx0 = cx as i32 - reach;
+    let wx1 = cx as i32 + reach;
+    let wy0 = cy as i32 - reach;
+    let wy1 = cy as i32 + reach;
+    object
+        .pixels
+        .iter()
+        .filter(|&&(x, y)| x >= wx0 && x <= wx1 && y >= wy0 && y <= wy1)
+        .copied()
+        .collect()
+}
+
+/// The erosion element: offsets of a notehead-scale ellipse.
+fn erode_offsets(space: f32) -> Vec<(i32, i32)> {
+    let rx = (space * ERODE_RX_SPACES) as i32;
+    let ry = (space * ERODE_RY_SPACES) as i32;
+    let mut offsets: Vec<(i32, i32)> = Vec::new();
+    for dy in -ry..=ry {
+        for dx in -rx..=rx {
+            let fx = dx as f32 / rx.max(1) as f32;
+            let fy = dy as f32 / ry.max(1) as f32;
+            if fx * fx + fy * fy <= 1.0 {
+                offsets.push((dx, dy));
+            }
+        }
+    }
+    offsets
+}
+
+/// The mask eroded by the given element: true where a full element
+/// centred on the pixel is ink. Bordered pixels can't host a full
+/// element and come out false.
+fn erode_with(ink: &[bool], w: usize, h: usize, offsets: &[(i32, i32)]) -> Vec<bool> {
+    let mut survival = vec![false; w * h];
+    let ry = offsets.iter().map(|&(_, dy)| dy.abs()).max().unwrap_or(0);
+    let rx = offsets.iter().map(|&(dx, _)| dx.abs()).max().unwrap_or(0);
+    for y in ry..h as i32 - ry {
+        for x in rx..w as i32 - rx {
+            let mut fits = true;
+            for &(dx, dy) in offsets {
+                if !ink[((y + dy) as usize) * w + (x + dx) as usize] {
+                    fits = false;
+                    break;
+                }
+            }
+            survival[(y as usize) * w + x as usize] = fits;
+        }
+    }
+    survival
+}
+
+/// One enclosed white region of the mask.
+struct Hole {
+    pixels: Vec<(i32, i32)>,
+    cx: f32,
+    cy: f32,
+    /// Bounding box, inclusive.
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    /// Pixel count — the area gate works in these units.
+    area: f32,
+}
+
+/// The pre-erasure ink mask with its antialiasing fringe sealed as
+/// ink. Hole-finding runs on this: a thin ring wall that renders a
+/// pixel or two of gray — under no ink threshold that also serves
+/// stems and beams — still walls its interior in, while true white
+/// (paper between separate symbols) stays white. Sealing only ever
+/// adds ink, so it can shrink or merge holes but never invent one.
+fn sealed_mask(ink: &[bool], weak: &[bool]) -> Vec<bool> {
+    let mut sealed = ink.to_vec();
+    for (pixel, &gray) in sealed.iter_mut().zip(weak) {
+        *pixel |= gray;
+    }
+    sealed
+}
+
+/// White regions the border-connected flood cannot reach: holes
+/// fully walled by ink (a ring's counter, a bowl, crossed strokes).
+fn enclosed_holes(ink: &[bool], w: usize, h: usize) -> Vec<Hole> {
+    // Reachability flood from every border white pixel.
+    let mut reachable = vec![false; w * h];
+    let mut stack: Vec<usize> = Vec::new();
+    for x in 0..w {
+        for &y in &[0, h - 1] {
+            let index = y * w + x;
+            if !ink[index] && !reachable[index] {
+                reachable[index] = true;
+                stack.push(index);
+            }
+        }
+    }
+    for y in 0..h {
+        for &x in &[0, w - 1] {
+            let index = y * w + x;
+            if !ink[index] && !reachable[index] {
+                reachable[index] = true;
+                stack.push(index);
+            }
+        }
+    }
+    while let Some(current) = stack.pop() {
+        let cx = (current % w) as i32;
+        let cy = (current / w) as i32;
+        for (dx, dy) in [(1_i32, 0), (-1, 0), (0, 1), (0, -1)] {
+            let nx = cx + dx;
+            let ny = cy + dy;
+            if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                continue;
+            }
+            let neighbour = (ny as usize) * w + nx as usize;
+            if !ink[neighbour] && !reachable[neighbour] {
+                reachable[neighbour] = true;
+                stack.push(neighbour);
+            }
+        }
+    }
+
+    // Unreached white = holes. Label them.
+    let mut holes: Vec<Hole> = Vec::new();
+    let mut seen = vec![false; w * h];
+    for seed in 0..w * h {
+        if ink[seed] || reachable[seed] || seen[seed] {
+            continue;
+        }
+        let mut pixels: Vec<(i32, i32)> = Vec::new();
+        let (mut sum_x, mut sum_y) = (0.0_f32, 0.0_f32);
+        stack.clear();
+        stack.push(seed);
+        seen[seed] = true;
+        while let Some(current) = stack.pop() {
+            let cx = (current % w) as i32;
+            let cy = (current / w) as i32;
+            pixels.push((cx, cy));
+            sum_x += cx as f32;
+            sum_y += cy as f32;
+            for (dx, dy) in [(1_i32, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = cx + dx;
+                let ny = cy + dy;
+                if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                    continue;
+                }
+                let neighbour = (ny as usize) * w + nx as usize;
+                if !ink[neighbour] && !reachable[neighbour] && !seen[neighbour] {
+                    seen[neighbour] = true;
+                    stack.push(neighbour);
+                }
+            }
+        }
+        let n = pixels.len() as f32;
+        holes.push(Hole {
+            cx: sum_x / n,
+            cy: sum_y / n,
+            x0: pixels.iter().map(|&(x, _)| x).min().unwrap_or(0),
+            y0: pixels.iter().map(|&(_, y)| y).min().unwrap_or(0),
+            x1: pixels.iter().map(|&(x, _)| x).max().unwrap_or(0),
+            y1: pixels.iter().map(|&(_, y)| y).max().unwrap_or(0),
+            area: n,
+            pixels,
+        });
+    }
+    holes
 }
 
 #[cfg(test)]
@@ -278,9 +895,13 @@ mod tests {
     fn extraction_isolates_heads_from_lines_beams_and_stems() {
         // A real band's ink mix: filled head with an up-stem on a
         // staff line, hollow head on a lower line, a beam, a
-        // barline, and a staccato dot. Everything except the two
-        // heads is line ink or sub-notehead speck — the object map
-        // must hold exactly the heads, with head-scale bounds.
+        // barline, and a staccato dot. Heads, beams, and dots must
+        // come out head-scale (or vanish as specks); the barline is
+        // the one intentional survivor as a tall object — line
+        // erasure cuts it into segments at the staff-line crossings
+        // and bridging re-inks the crossings (flanked above and below
+        // by barline segments), so it stays whole. Classification,
+        // not elimination, decides what it is.
         let mut canvas = RgbaImage::from_pixel(240, 60, PAPER);
         staff_lines(&mut canvas);
         fill_ellipse(&mut canvas, 50.0, 18.0, 4.0, 3.0);
@@ -291,30 +912,38 @@ mod tests {
         fill_rect(&mut canvas, 200, 2, 200, 50); // barline
         fill_ellipse(&mut canvas, 80.0, 10.0, 1.2, 1.2); // staccato dot
 
-        let objects = extract_objects(&canvas, 0, 0, 240, 60, 8.0);
-        assert_eq!(objects.len(), 2, "exactly the two heads: {objects:?}");
-
-        let filled = &objects[0];
-        assert!(
-            filled.centroid().0 < 60.0 && (filled.centroid().1 - 18.0).abs() < 3.0,
-            "filled head near (50,18): {filled:?}"
+        let (objects, _heads) = extract_objects(&canvas, 0, 0, 240, 60, 8.0, &[]);
+        assert_eq!(
+            objects.len(),
+            3,
+            "two heads + the re-bridged barline: {objects:?}"
         );
+
+        let filled = objects
+            .iter()
+            .find(|o| o.centroid().0 < 60.0 && (o.centroid().1 - 18.0).abs() < 3.0)
+            .expect("filled head object");
         assert!(
             filled.width() <= 10.0 && filled.height() <= 8.0,
             "filled head stays head-scale: {filled:?}"
         );
 
-        let hollow = &objects[1];
-        assert!(
-            hollow.centroid().0 > 100.0 && (hollow.centroid().1 - 34.0).abs() < 3.0,
-            "hollow head near (120,34): {hollow:?}"
-        );
+        let hollow = objects
+            .iter()
+            .find(|o| o.centroid().0 > 100.0 && (o.centroid().1 - 34.0).abs() < 3.0)
+            .expect("hollow head object");
         // The ring must not include its own hole: the centre the
         // line erased stays out of the pixel list.
         assert!(
             !hollow.pixels.contains(&(120, 34)),
             "ring centre must stay hollow: {hollow:?}"
         );
+
+        let barline = objects
+            .iter()
+            .find(|o| o.width() < 3.0 && o.height() > 40.0)
+            .expect("barline object");
+        assert_eq!(barline.x0, 200, "barline stays at its own x");
     }
 
     #[test]
@@ -324,7 +953,7 @@ mod tests {
         // the whole symbol, never past it.
         let mut canvas = RgbaImage::from_pixel(60, 40, PAPER);
         fill_ellipse(&mut canvas, 30.0, 20.0, 5.0, 3.5);
-        let objects = extract_objects(&canvas, 0, 0, 60, 40, 8.0);
+        let (objects, _heads) = extract_objects(&canvas, 0, 0, 60, 40, 8.0, &[]);
         assert_eq!(objects.len(), 1);
         let object = &objects[0];
         let mut dark = 0_usize;
@@ -353,10 +982,98 @@ mod tests {
         // must come back in canvas space, not band-local.
         let mut canvas = RgbaImage::from_pixel(100, 40, PAPER);
         fill_ellipse(&mut canvas, 70.0, 20.0, 5.0, 3.5);
-        let objects = extract_objects(&canvas, 40, 0, 60, 40, 8.0);
+        let (objects, _heads) = extract_objects(&canvas, 40, 0, 60, 40, 8.0, &[]);
         assert_eq!(objects.len(), 1);
         let (cx, cy) = objects[0].centroid();
         assert!((cx - 70.0).abs() < 1.5, "centroid x {cx} in canvas space");
         assert!((cy - 20.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn solid_and_ring_heads_are_detected_with_kinds() {
+        // One filled head on a staff line, one hollow head on a
+        // lower line, at engraved proportions (a head is ~1.25 × 0.9
+        // staff spaces). Detection must find both, with the right
+        // kinds and centres — this is the placement ground truth the
+        // whole object-map approach rests on.
+        let mut canvas = RgbaImage::from_pixel(240, 60, PAPER);
+        staff_lines(&mut canvas);
+        fill_ellipse(&mut canvas, 50.0, 18.0, 5.0, 3.5);
+        fill_ellipse(&mut canvas, 120.0, 34.0, 5.0, 3.5);
+        clear_ellipse(&mut canvas, 120.0, 34.0, 2.5, 1.2);
+        let (objects, heads) = extract_objects(&canvas, 0, 0, 240, 60, 8.0, &[]);
+        assert_eq!(heads.len(), 2, "both heads detected: {heads:?}");
+
+        let filled = heads.iter().find(|h| h.kind == HeadKind::Filled).expect("filled");
+        assert!((filled.cx - 50.0).abs() < 2.0, "filled cx {}", filled.cx);
+        assert!((filled.cy - 18.0).abs() < 2.0, "filled cy {}", filled.cy);
+        let hollow = heads.iter().find(|h| h.kind == HeadKind::Hollow).expect("hollow");
+        assert!((hollow.cx - 120.0).abs() < 2.0, "hollow cx {}", hollow.cx);
+        assert!((hollow.cy - 34.0).abs() < 2.0, "hollow cy {}", hollow.cy);
+        assert!(
+            objects[hollow.object_index].pixels.contains(&(118, 32)),
+            "the hollow head's object carries exact ring pixels"
+        );
+    }
+
+    #[test]
+    fn stems_dots_and_beams_produce_no_heads() {
+        // Non-note ink that survives extraction must not become
+        // noteheads: an eroded stem keeps no core, a staccato dot is
+        // dropped as a speck, a beam is erased as a line.
+        let mut canvas = RgbaImage::from_pixel(240, 60, PAPER);
+        staff_lines(&mut canvas);
+        fill_rect(&mut canvas, 60, 4, 60, 40); // stem, 36px tall
+        fill_ellipse(&mut canvas, 90.0, 10.0, 1.2, 1.2); // staccato dot
+        fill_rect(&mut canvas, 100, 6, 160, 8); // beam
+        let (_objects, heads) = extract_objects(&canvas, 0, 0, 240, 60, 8.0, &[]);
+        assert!(heads.is_empty(), "no heads in stem/dot/beam ink: {heads:?}");
+    }
+
+    #[test]
+    fn a_flat_sign_is_not_a_hollow_head() {
+        // The classic false positive: a flat's bowl encloses a
+        // head-scale hole, but the flat's object is ascender-tall —
+        // far beyond ring scale — so the hole must be rejected.
+        let mut canvas = RgbaImage::from_pixel(240, 60, PAPER);
+        staff_lines(&mut canvas);
+        // Ascender: a tall thin stroke; bowl at its foot.
+        fill_rect(&mut canvas, 80, 12, 82, 30);
+        fill_ellipse(&mut canvas, 84.0, 32.0, 4.0, 3.0);
+        clear_ellipse(&mut canvas, 84.0, 32.0, 2.0, 1.0);
+        let (_objects, heads) = extract_objects(&canvas, 0, 0, 240, 60, 8.0, &[]);
+        assert!(
+            !heads.iter().any(|h| h.kind == HeadKind::Hollow),
+            "a flat's bowl must not claim a hollow head: {heads:?}"
+        );
+    }
+
+    #[test]
+    fn ink_outside_the_staff_band_is_not_a_head() {
+        // Title text above a system grows erosion cores just fine —
+        // it is thick ink. The staff-position gate must reject it
+        // when staff rows are known, and admit it (detection can't
+        // know better) when they are not. The staff sits low in the
+        // canvas so the glyph is ~4 spaces above the top line; the
+        // glyph itself is head-scale, so only position can reject it.
+        let mut canvas = RgbaImage::from_pixel(240, 100, PAPER);
+        for y in [40, 48, 56, 64, 72] {
+            fill_rect(&mut canvas, 0, y, 239, y);
+        }
+        fill_ellipse(&mut canvas, 70.0, 4.0, 4.0, 3.5); // a bold glyph blob
+
+        let staff_rows = [40.0, 48.0, 56.0, 64.0, 72.0];
+        let (_objects, heads) = extract_objects(&canvas, 0, 0, 240, 100, 8.0, &staff_rows);
+        assert!(
+            heads.is_empty(),
+            "ink four spaces above the top line must not be a head: {heads:?}"
+        );
+
+        let (_objects, ungated) = extract_objects(&canvas, 0, 0, 240, 100, 8.0, &[]);
+        assert_eq!(
+            ungated.len(),
+            1,
+            "without staff rows the gate skips and the stroke is detected"
+        );
     }
 }
