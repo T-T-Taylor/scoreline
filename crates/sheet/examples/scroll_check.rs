@@ -188,6 +188,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\nhighlight audit:");
     println!("  score notes: {}", score.notes.len());
     println!(
+        "  ink objects: {} ({} pixels of surviving ink)",
+        strip.objects.len(),
+        strip.objects.iter().map(|o| o.pixels.len()).sum::<usize>()
+    );
+    println!(
         "  strip: {} spots placed, {} skipped by place_note, {} snapped to notehead ink, {} kept the prediction box",
         strip.notes.iter().flatten().count(),
         strip.skipped_notes,

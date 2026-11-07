@@ -22,10 +22,12 @@
 //! the same [`SheetLayer::draw`] — pure CPU, no GPU in this path.
 
 pub mod detect;
+pub mod ink;
 pub mod layer;
 pub mod scroll;
 pub mod strip;
 
+pub use ink::InkObject;
 pub use layer::{DEFAULT_BAND, SheetLayer, PLAYHEAD_FRACTION};
 pub use scroll::{ScrollKnot, ScrollMap};
 pub use strip::{MeasureBox, NoteSpot, SheetError, SheetStrip};
