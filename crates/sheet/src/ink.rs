@@ -142,11 +142,14 @@ const HOLE_MIN_HEIGHT_SPACES: f32 = 0.15;
 /// and the rising-stroke check instead.
 const HOLE_MAX_HEIGHT_SPACES: f32 = 0.7;
 
-/// The extraction pipeline over one canvas region: dark mask, line
-/// erasure, bridging, components — plus notehead detection over the
-/// surviving objects. `staff_rows` are the staff line rows in canvas
-/// pixels (position gate for heads; empty skips the gate). Everything
-/// comes back in canvas coordinates.
+/// One canvas region to scan: origin and size, canvas pixels.
+pub(crate) struct Region {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
 /// The three masks one region scan keeps: the working mask after
 /// line erasure and bridging (components read it), the pre-erasure
 /// strict mask (holes read it — erasure would let an on-line ring's
@@ -156,30 +159,45 @@ pub(crate) struct Masks {
     ink: Vec<bool>,
     original: Vec<bool>,
     weak: Vec<bool>,
+    /// Mask dimensions: `h` rows of `w` cells.
+    w: usize,
+    h: usize,
 }
 
+/// The extraction pipeline over one canvas region: dark mask, line
+/// erasure, bridging, components — plus notehead detection over the
+/// surviving objects. `staff_rows` are the staff line rows in canvas
+/// pixels (position gate for heads; empty skips the gate);
+/// `clef_zone` is that zone's right edge in the same coordinates.
+/// Everything comes back in canvas coordinates.
 pub(crate) fn extract_objects(
     canvas: &RgbaImage,
-    x0: u32,
-    y0: u32,
-    w: u32,
-    h: u32,
+    region: Region,
     space: f32,
     staff_rows: &[f32],
+    clef_zone: f32,
 ) -> (Vec<InkObject>, Vec<Head>) {
+    let Region { x: x0, y: y0, w, h } = region;
     let (original, weak) = dark_mask(canvas, x0, y0, w, h);
     let mut ink = original.clone();
     let erased = erase_line_runs(&mut ink, w as usize, h as usize, space);
     bridge_erased(&mut ink, &erased, w as usize, h as usize);
     let (mut objects, owner) = components(&ink, w as usize, h as usize, space);
     let mut heads = detect_heads(
-        &Masks { ink, original, weak },
-        w as usize,
-        h as usize,
+        &Masks {
+            ink,
+            original,
+            weak,
+            w: w as usize,
+            h: h as usize,
+        },
         space,
         &objects,
         &owner,
         staff_rows,
+        // The zone arrives in the caller's coordinates; detection
+        // sees window-local ones.
+        clef_zone - x0 as f32,
     );
     for object in &mut objects {
         object.x0 += x0 as i32;
@@ -308,12 +326,6 @@ pub(crate) fn bridge_erased(ink: &mut [bool], erased: &[bool], w: usize, h: usiz
 /// than half a space in either direction. Run erasure removes whole
 /// lines, but a line crossing another loses a slice and can survive
 /// as exactly this shape.
-pub(crate) fn line_like(object: &InkObject, space: f32) -> bool {
-    object.width() > space * LINE_RUN_WIDTH_SPACES
-        || object.height() > space * LINE_RUN_HEIGHT_SPACES
-        || object.width().min(object.height()) < space * 0.5
-}
-
 /// Flood-fills the mask into objects (4-neighbour), dropping specks
 /// smaller than half a staff space across. Every larger component is
 /// kept — beamed groups and tall stacks are legitimate homes for
@@ -404,13 +416,14 @@ pub(crate) fn components(
 /// geometry).
 pub(crate) fn detect_heads(
     masks: &Masks,
-    w: usize,
-    h: usize,
     space: f32,
     objects: &[InkObject],
     owner: &[u32],
     staff_rows: &[f32],
+    clef_zone: f32,
 ) -> Vec<Head> {
+    let w = masks.w;
+    let h = masks.h;
     let mut heads: Vec<Head> = Vec::new();
     let mut hollow_claimed = vec![false; objects.len()];
 
@@ -428,13 +441,13 @@ pub(crate) fn detect_heads(
     // space²: integer truncation of the radii makes small bands'
     // cores a much smaller fraction of space² than large bands'.
     let core_min = (offsets.len() / 8).max(4);
-    // The clef zone: the first four spaces of every system hold the
+    // The clef zone arrives in detection's own (window-local)
+    // coordinates: the first four spaces of every system hold the
     // clefs, key signature, and time signature — ink whose cores and
     // counters pass every shape gate (a clef ball *is* head-scale;
     // a time signature's lobes are counter-scale). No engraved score
     // places a notehead there — clef, key, and meter alone run past
     // five spaces — so heads simply may not live in it.
-    let clef_zone = space * 4.0;
     let mut cluster_seen = vec![false; w * h];
     let mut stack: Vec<usize> = Vec::new();
     for seed in 0..w * h {
@@ -516,6 +529,9 @@ pub(crate) fn detect_heads(
             continue;
         }
         let pixels = head_window(&objects[object_index as usize], cx, cy, space);
+        if window_too_tall(&pixels) {
+            continue;
+        }
         heads.push(Head {
             object_index: object_index as usize,
             pixels,
@@ -603,6 +619,9 @@ pub(crate) fn detect_heads(
             continue;
         };
         let ring = head_window(&objects[object_index as usize], cx, cy, space);
+        if window_too_tall(&ring) {
+            continue;
+        }
         hollow_claimed[object_index as usize] = true;
         heads.push(Head {
             object_index: object_index as usize,
@@ -692,6 +711,34 @@ fn head_window(object: &InkObject, cx: f32, cy: f32, space: f32) -> Vec<(i32, i3
         .filter(|&&(x, y)| x >= wx0 && x <= wx1 && y >= wy0 && y <= wy1)
         .copied()
         .collect()
+}
+
+/// Rejects heads whose ink window is markedly taller than wide — the
+/// pixel signature of glyphs that pose as noteheads in every system's
+/// header, where beat-1 notes live and a false match would highlight
+/// clef or key ink instead of the note. A real notehead is a slanted
+/// oval: even with a stem stub sharing the window it stays at most
+/// ~1.15× taller than wide. The bass clef's ball gathers its two
+/// dots into a window ~1.3× taller than wide; a flat's bowl and stem
+/// reach ~1.7. Measured across this score's 14 bands.
+fn window_too_tall(pixels: &[(i32, i32)]) -> bool {
+    let Some((min_x, min_y)) = pixels
+        .iter()
+        .copied()
+        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+    else {
+        return false;
+    };
+    let Some((max_x, max_y)) = pixels
+        .iter()
+        .copied()
+        .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+    else {
+        return false;
+    };
+    let w = (max_x - min_x + 1) as f32;
+    let h = (max_y - min_y + 1) as f32;
+    h > w * 1.2
 }
 
 /// The erosion element: offsets of a notehead-scale ellipse.
@@ -912,7 +959,7 @@ mod tests {
         fill_rect(&mut canvas, 200, 2, 200, 50); // barline
         fill_ellipse(&mut canvas, 80.0, 10.0, 1.2, 1.2); // staccato dot
 
-        let (objects, _heads) = extract_objects(&canvas, 0, 0, 240, 60, 8.0, &[]);
+        let (objects, _heads) = extract_objects(&canvas, Region { x: 0, y: 0, w: 240, h: 60 }, 8.0, &[], 32.0);
         assert_eq!(
             objects.len(),
             3,
@@ -953,7 +1000,7 @@ mod tests {
         // the whole symbol, never past it.
         let mut canvas = RgbaImage::from_pixel(60, 40, PAPER);
         fill_ellipse(&mut canvas, 30.0, 20.0, 5.0, 3.5);
-        let (objects, _heads) = extract_objects(&canvas, 0, 0, 60, 40, 8.0, &[]);
+        let (objects, _heads) = extract_objects(&canvas, Region { x: 0, y: 0, w: 60, h: 40 }, 8.0, &[], 32.0);
         assert_eq!(objects.len(), 1);
         let object = &objects[0];
         let mut dark = 0_usize;
@@ -982,7 +1029,7 @@ mod tests {
         // must come back in canvas space, not band-local.
         let mut canvas = RgbaImage::from_pixel(100, 40, PAPER);
         fill_ellipse(&mut canvas, 70.0, 20.0, 5.0, 3.5);
-        let (objects, _heads) = extract_objects(&canvas, 40, 0, 60, 40, 8.0, &[]);
+        let (objects, _heads) = extract_objects(&canvas, Region { x: 40, y: 0, w: 60, h: 40 }, 8.0, &[], 32.0);
         assert_eq!(objects.len(), 1);
         let (cx, cy) = objects[0].centroid();
         assert!((cx - 70.0).abs() < 1.5, "centroid x {cx} in canvas space");
@@ -1001,7 +1048,7 @@ mod tests {
         fill_ellipse(&mut canvas, 50.0, 18.0, 5.0, 3.5);
         fill_ellipse(&mut canvas, 120.0, 34.0, 5.0, 3.5);
         clear_ellipse(&mut canvas, 120.0, 34.0, 2.5, 1.2);
-        let (objects, heads) = extract_objects(&canvas, 0, 0, 240, 60, 8.0, &[]);
+        let (objects, heads) = extract_objects(&canvas, Region { x: 0, y: 0, w: 240, h: 60 }, 8.0, &[], 32.0);
         assert_eq!(heads.len(), 2, "both heads detected: {heads:?}");
 
         let filled = heads.iter().find(|h| h.kind == HeadKind::Filled).expect("filled");
@@ -1026,7 +1073,7 @@ mod tests {
         fill_rect(&mut canvas, 60, 4, 60, 40); // stem, 36px tall
         fill_ellipse(&mut canvas, 90.0, 10.0, 1.2, 1.2); // staccato dot
         fill_rect(&mut canvas, 100, 6, 160, 8); // beam
-        let (_objects, heads) = extract_objects(&canvas, 0, 0, 240, 60, 8.0, &[]);
+        let (_objects, heads) = extract_objects(&canvas, Region { x: 0, y: 0, w: 240, h: 60 }, 8.0, &[], 32.0);
         assert!(heads.is_empty(), "no heads in stem/dot/beam ink: {heads:?}");
     }
 
@@ -1041,7 +1088,7 @@ mod tests {
         fill_rect(&mut canvas, 80, 12, 82, 30);
         fill_ellipse(&mut canvas, 84.0, 32.0, 4.0, 3.0);
         clear_ellipse(&mut canvas, 84.0, 32.0, 2.0, 1.0);
-        let (_objects, heads) = extract_objects(&canvas, 0, 0, 240, 60, 8.0, &[]);
+        let (_objects, heads) = extract_objects(&canvas, Region { x: 0, y: 0, w: 240, h: 60 }, 8.0, &[], 32.0);
         assert!(
             !heads.iter().any(|h| h.kind == HeadKind::Hollow),
             "a flat's bowl must not claim a hollow head: {heads:?}"
@@ -1063,13 +1110,13 @@ mod tests {
         fill_ellipse(&mut canvas, 70.0, 4.0, 4.0, 3.5); // a bold glyph blob
 
         let staff_rows = [40.0, 48.0, 56.0, 64.0, 72.0];
-        let (_objects, heads) = extract_objects(&canvas, 0, 0, 240, 100, 8.0, &staff_rows);
+        let (_objects, heads) = extract_objects(&canvas, Region { x: 0, y: 0, w: 240, h: 100 }, 8.0, &staff_rows, 32.0);
         assert!(
             heads.is_empty(),
             "ink four spaces above the top line must not be a head: {heads:?}"
         );
 
-        let (_objects, ungated) = extract_objects(&canvas, 0, 0, 240, 100, 8.0, &[]);
+        let (_objects, ungated) = extract_objects(&canvas, Region { x: 0, y: 0, w: 240, h: 100 }, 8.0, &[], 32.0);
         assert_eq!(
             ungated.len(),
             1,

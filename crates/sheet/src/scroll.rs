@@ -169,6 +169,7 @@ mod tests {
             x1,
             score_start,
             score_end,
+            band: 0,
         }
     }
 

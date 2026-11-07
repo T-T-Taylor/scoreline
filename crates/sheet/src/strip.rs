@@ -18,7 +18,7 @@ use image::{imageops, Rgba, RgbaImage};
 use scoreline_core::SheetNoteMeta;
 use scoreline_pdf_input::{PageImage, TranscribedScore};
 
-use crate::detect::{detect_systems, lead_in_end, Staff, System};
+use crate::detect::{detect_systems, lead_in_end, System};
 use crate::ink::{self, Head, InkObject};
 
 /// What the strip builder can fail with.
@@ -54,6 +54,11 @@ pub struct MeasureBox {
     pub score_start: f64,
     /// Score-clock time where this box's segment ends.
     pub score_end: f64,
+    /// Band (global system index) the box's ink lives in. A long
+    /// measure's box run can straddle a system break, so a measure's
+    /// boxes need not share one; a note's staff rows come from the
+    /// band of the box its x falls in.
+    pub band: usize,
 }
 
 /// One measure's box run on the strip: where its printed span lives
@@ -74,7 +79,7 @@ pub struct MeasureRun {
 
 /// One note's highlight anchor on the strip, in strip pixels: the
 /// notehead's center and the half-size of its recolor box.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NoteSpot {
     /// Notehead center, strip x.
     pub x: f32,
@@ -84,8 +89,31 @@ pub struct NoteSpot {
     pub half_w: f32,
     /// Recolor-box half height.
     pub half_h: f32,
+    /// The notehead's exact ink, strip pixels, sorted by row —
+    /// non-empty for [`NoteSpotOrigin::HeadInk`] and snapped heads,
+    /// whose recolor paints exactly these pixels instead of an
+    /// ellipse.
+    pub pixels: Vec<(i32, i32)>,
+    /// How this spot found its notehead.
+    pub origin: NoteSpotOrigin,
     /// Source track (for the highlight color).
     pub track: u16,
+}
+
+/// How a note's spot found its notehead ink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteSpotOrigin {
+    /// Matched to a head the pixel detector found: the spot sits on
+    /// the head's centroid and recolors its exact pixels. No OMR
+    /// pitch error can displace it.
+    HeadInk,
+    /// No head matched, but the windowed snap found notehead-scale
+    /// ink near the prediction: the spot sits on that ink's
+    /// centroid and recolors an ellipse around it.
+    SnappedInk,
+    /// Neither — the spot keeps a tightened prediction box. This is
+    /// the fallback the snap fallback exists for.
+    Prediction,
 }
 
 /// The finished strip: one long row of band systems with the pixel
@@ -115,6 +143,13 @@ pub struct SheetStrip {
     /// Spots with no usable ink near the prediction (they keep a
     /// tightened prediction box).
     pub inkless_notes: usize,
+    /// Notes whose spot came from a detected head
+    /// ([`NoteSpotOrigin::HeadInk`]) — the exact-pixel highlights.
+    pub heads_matched: usize,
+    /// Detected heads no note claimed (false positives — extra clef
+    /// ink, undetected fused heads' partners). The monotone matcher
+    /// leaves them unlit; they only matter if the count grows.
+    pub unmatched_heads: usize,
     /// The global ink-object map: every surviving ink component of
     /// every band, in strip pixels. Notehead detection matches
     /// against these instead of re-reading pixels.
@@ -150,16 +185,34 @@ const MARGIN: u32 = 24;
 /// Search window around the predicted position, in staff spaces
 /// (half-width each way / half-height each way): far enough to catch
 /// OMR/beat-fraction drift, tight enough not to reach the neighbour
-/// chord.
+/// chord. The height stays inside the ledger tolerance — a head
+/// beyond it is a different note's head (the treble clef's lower
+/// ball, a detection false positive, sits 2.6 spaces off an A4
+/// prediction and must stay out).
 const SNAP_WINDOW_WIDTH_SPACES: f32 = 2.6;
-const SNAP_WINDOW_HEIGHT_SPACES: f32 = 3.0;
-/// A snapped box grows from the blob's bounds by this factor, clamped
-/// to notehead scale.
-const SNAP_BOX_GROW: f32 = 1.25;
+const SNAP_WINDOW_HEIGHT_SPACES: f32 = 2.5;
+/// The head detection behind a snap runs on a window this much wider
+/// than the snap window, in spaces each way. Without the margin the
+/// window *clips* neighbouring glyphs — a treble clef cut down to its
+/// lower ball loses the height that the tall-shape gate rejects it
+/// by, and the ball passes as a head (it did, at 160s). The margin
+/// restores the glyphs' true bounds; targets are still chosen inside
+/// the snap window itself.
+const SNAP_EXTRA_MARGIN_SPACES: f32 = 4.0;
 /// Tightened fallback box when no usable ink sits near the prediction
 /// (the old 1.1/1.6 boxes recolored staff lines and neighbours).
 const FALLBACK_HALF_WIDTH_SPACES: f32 = 1.0;
 const FALLBACK_HALF_HEIGHT_SPACES: f32 = 0.9;
+/// Head↔note matching gates, in staff spaces. X: predictions drift
+/// up to ~2.3 spaces at measure starts (the run spans barline to
+/// barline; engraving insets the first chord), so the gate spans
+/// that. Y: a note's predicted pitch row is exact place-math — within
+/// a ledger of its head on the same staff — so a full space admits
+/// half-step meta quirks and rejects anything that would light a
+/// neighbor pitch. Wider dy means a wrong staff or a wrong match,
+/// and those must fall to snap or the prediction box instead.
+const MATCH_GATE_X_SPACES: f32 = 2.5;
+const MATCH_GATE_Y_SPACES: f32 = 1.0;
 
 /// Builds the strip from a fully transcribed score.
 pub fn build_strip(
@@ -338,7 +391,7 @@ pub fn build_strip(
                 let run_width: f32 =
                     boxes[first..last].iter().map(|(x0, x1)| x1 - x0).sum();
                 let mut before = 0.0_f32;
-                for (x0, x1) in &boxes[first..last] {
+                for (index, (x0, x1)) in boxes[first..last].iter().enumerate() {
                     let width = x1 - x0;
                     let f0 = if run_width > 0.0 { before / run_width } else { 0.0 };
                     before += width;
@@ -349,6 +402,7 @@ pub fn build_strip(
                         x1: *x1,
                         score_start: span.start_time + f64::from(f0) * span.duration,
                         score_end: span.start_time + f64::from(f1) * span.duration,
+                        band: placement_base + system_of[first + index],
                     });
                 }
             }
@@ -359,69 +413,240 @@ pub fn build_strip(
     }
     measure_offsets.push(measure_offset);
 
-    // Pass 4: note spots. Each predicted spot snaps onto the notehead
-    // ink itself when ink is nearby — the raw prediction (OMR pitch
-    // row + linear beat-fraction x) drifts enough to miss the
-    // notehead or straddle a staff line.
-    let mut notes: Vec<Option<NoteSpot>> = Vec::with_capacity(score.sheet.len());
+    // Pass 4: the global ink-object map. Every band's surviving ink
+    // components and detected noteheads, in strip pixels — the exact
+    // pixel sets an ink-true recolor iterates. Bands never share ink
+    // (white margins separate them), so per-band extraction sees
+    // whole objects. This runs before the note pass so matching can
+    // consume each band's heads.
+    let mut heads_per_band: Vec<Vec<Head>> = Vec::with_capacity(placements.len());
+    let mut objects = Vec::new();
+    for (placement, staff_rows) in placements.iter().zip(&placement_staff_rows) {
+        let (band_objects, band_heads) = ink::extract_objects(
+            &canvas,
+            ink::Region {
+                x: placement.x_offset.round() as u32,
+                y: 0,
+                w: placement.band_width,
+                h: band_height,
+            },
+            placement.space,
+            staff_rows,
+            // The clef zone in canvas coordinates: the band's first
+            // four spaces.
+            placement.x_offset + placement.space * 4.0,
+        );
+        objects.extend(band_objects);
+        heads_per_band.push(band_heads);
+    }
+
+    // Pass 5: note spots. Each prediction is first matched, band by
+    // band in x order, to a detected head — the pixel detector's
+    // placement beats the prediction wherever a head exists; notes
+    // without a head fall back to the windowed snap, then to the
+    // tightened prediction box.
+    let mut notes: Vec<Option<NoteSpot>> = vec![None; score.sheet.len()];
     let mut skipped = 0_usize;
+    let mut heads_matched = 0_usize;
     let mut ink_snapped = 0_usize;
     let mut inkless = 0_usize;
+    let mut unmatched_heads = 0_usize;
+
+    // Predictions grouped by band: place_note returns the band the
+    // note's measure run lives in, and matching runs per band — a
+    // head never leaves its band, so neither may a match.
+    let mut predictions: Vec<Option<(f32, f32, f32)>> = vec![None; score.sheet.len()];
+    let mut band_notes: Vec<Vec<usize>> = vec![Vec::new(); placements.len()];
     for (index, meta) in score.sheet.iter().enumerate() {
-        let spot = place_note(
+        match place_note(
             meta,
             &measure_runs,
+            &measures,
+            &placement_staff_rows,
             &page_systems,
-            &placements,
             &measure_offsets,
-        )
-        .map(|(x, y, space)| {
-            let snap = snap_spot_to_ink(&canvas, x, y, space);
-            let (sx, sy, half_w, half_h) = snap.unwrap_or((
+        ) {
+            Some((x, y, space, band)) => {
+                predictions[index] = Some((x, y, space));
+                band_notes[band].push(index);
+            }
+            None => skipped += 1,
+        }
+    }
+
+    // Staff row spans per band, in strip coordinates — the pitch rows
+    // each staff's notes may legitimately predict at (the matcher's
+    // cross-staff test needs them).
+    let mut staff_spans: Vec<Vec<(f32, f32)>> = Vec::with_capacity(placements.len());
+    let mut span_base = 0_usize;
+    for systems in page_systems.iter() {
+        for system in systems.iter() {
+            let placement = &placements[span_base];
+            staff_spans.push(
+                system
+                    .staves
+                    .iter()
+                    .map(|staff| {
+                        let top = (staff.lines[0] - placement.band_top) * placement.sy;
+                        let bottom = (staff.lines[4] - placement.band_top) * placement.sy;
+                        (top, bottom)
+                    })
+                    .collect(),
+            );
+            span_base += 1;
+        }
+    }
+
+    for (band, note_indices) in band_notes.iter_mut().enumerate() {
+        if note_indices.is_empty() {
+            unmatched_heads += heads_per_band[band].len();
+            continue;
+        }
+        let space = placements[band].space;
+        // Both sides in scan order: heads by (x, y) — raster order is
+        // not scan order, hollows trail filleds — and notes by their
+        // predicted (x, y), which chord-mates share.
+        let mut band_heads = heads_per_band[band].clone();
+        band_heads.sort_by(|a, b| {
+            a.cx.partial_cmp(&b.cx)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cy.partial_cmp(&b.cy).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        note_indices.sort_by(|&a, &b| {
+            let (ax, ay, _) = predictions[a].expect("band holds placed notes only");
+            let (bx, by, _) = predictions[b].expect("band holds placed notes only");
+            ax.partial_cmp(&bx)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| ay.partial_cmp(&by).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        let mut cursor = 0_usize;
+        let mut consumed = 0_usize;
+        for &note_index in note_indices.iter() {
+            let (x, y, _) = predictions[note_index].expect("band holds placed notes only");
+            // Cross-staff engraving and the odd mis-assigned staff
+            // predict a pitch row outside every staff's span — often
+            // well between the staves — while the note's true head
+            // sits on one of them. Such a y cannot gate anything:
+            // the note matches on x alone (scan order + consumption
+            // pick the head), with the same window rules as below.
+            let ledger = space * 2.5;
+            let on_staff = staff_spans[band]
+                .iter()
+                .any(|&(top, bottom)| y >= top - ledger && y <= bottom + ledger);
+            // Past heads too far left to ever match; scan the gate
+            // window for the nearest head in y (chord-mates consume
+            // same-x heads in y order — both sides are sorted).
+            while cursor < band_heads.len()
+                && band_heads[cursor].cx < x - space * MATCH_GATE_X_SPACES
+            {
+                cursor += 1;
+            }
+            // A note predicting left of every remaining head is a
+            // system-start beat: its measure box opens at the brace,
+            // and engraving insets the first notehead past clef and
+            // key — up to a dozen spaces on wide headers. Such a note
+            // matches against the leading head cluster, y gate intact:
+            // the note's own head is the nearest in pitch, and
+            // consumption keeps chord-mates and later beats in order.
+            let mut end = x + space * MATCH_GATE_X_SPACES;
+            if cursor < band_heads.len()
+                && x < band_heads[cursor].cx - space * MATCH_GATE_X_SPACES
+            {
+                end = band_heads[cursor].cx + space * MATCH_GATE_X_SPACES;
+            }
+            let mut best: Option<(usize, f32)> = None;
+            let mut scan = cursor;
+            while scan < band_heads.len() && band_heads[scan].cx <= end {
+                let dy = (band_heads[scan].cy - y).abs();
+                if !on_staff {
+                    // Off-staff prediction: nearest x wins — the first
+                    // head in the window, scan order being x order.
+                    best = Some((scan, dy));
+                    break;
+                }
+                if dy <= space * MATCH_GATE_Y_SPACES
+                    && best.is_none_or(|(_, best_dy)| dy < best_dy)
+                {
+                    best = Some((scan, dy));
+                }
+                scan += 1;
+            }
+            let track = score.notes.get(note_index).map_or(0, |note| note.track);
+            if let Some((head_index, _)) = best {
+                let head = &band_heads[head_index];
+                let (min_x, min_y) = head
+                    .pixels
+                    .iter()
+                    .copied()
+                    .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+                    .expect("a matched head carries pixels");
+                let (max_x, max_y) = head
+                    .pixels
+                    .iter()
+                    .copied()
+                    .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+                    .expect("a matched head carries pixels");
+                let mut pixels = head.pixels.clone();
+                pixels.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                notes[note_index] = Some(NoteSpot {
+                    x: head.cx,
+                    y: head.cy,
+                    half_w: ((max_x - min_x + 1) as f32 * 0.5).max(space * 0.35),
+                    half_h: ((max_y - min_y + 1) as f32 * 0.5).max(space * 0.3),
+                    pixels,
+                    origin: NoteSpotOrigin::HeadInk,
+                    track,
+                });
+                heads_matched += 1;
+                consumed += 1;
+                cursor = head_index + 1;
+                continue;
+            }
+            // No head claimed this note: the snap fallback — the
+            // nearest detection-grade head in the window. Its pixels
+            // ride along, so the recolor lights the whole notehead by
+            // membership instead of stroking a box around it.
+            let snap = snap_spot_to_ink(
+                &canvas,
                 x,
                 y,
-                space * FALLBACK_HALF_WIDTH_SPACES,
-                space * FALLBACK_HALF_HEIGHT_SPACES,
-            ));
-            if snap.is_some() {
+                space,
+                &placement_staff_rows[band],
+                placements[band].x_offset + space * 4.0,
+            );
+            let snapped = snap.is_some();
+            let snapped_spot = snap.unwrap_or(SnappedSpot {
+                x,
+                y,
+                half_w: space * FALLBACK_HALF_WIDTH_SPACES,
+                half_h: space * FALLBACK_HALF_HEIGHT_SPACES,
+                pixels: Vec::new(),
+            });
+            if snapped {
                 ink_snapped += 1;
             } else {
                 inkless += 1;
             }
-            NoteSpot {
-                x: sx,
-                y: sy,
-                half_w,
-                half_h,
-                track: score.notes.get(index).map_or(0, |note| note.track),
-            }
-        });
-        if spot.is_none() {
-            skipped += 1;
+            let mut pixels = snapped_spot.pixels;
+            pixels.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            notes[note_index] = Some(NoteSpot {
+                x: snapped_spot.x,
+                y: snapped_spot.y,
+                half_w: snapped_spot.half_w,
+                half_h: snapped_spot.half_h,
+                pixels,
+                origin: if snapped {
+                    NoteSpotOrigin::SnappedInk
+                } else {
+                    NoteSpotOrigin::Prediction
+                },
+                track,
+            });
         }
-        notes.push(spot);
+        unmatched_heads += band_heads.len() - consumed;
     }
 
-    // Pass 5: the global ink-object map. Every band's surviving ink
-    // components and detected noteheads, in strip pixels — the exact
-    // pixel sets an ink-true recolor iterates. Bands never share ink
-    // (white margins separate them), so per-band extraction sees
-    // whole objects.
-    let mut objects = Vec::new();
-    let mut heads = Vec::new();
-    for (placement, staff_rows) in placements.iter().zip(&placement_staff_rows) {
-        let (band_objects, band_heads) = ink::extract_objects(
-            &canvas,
-            placement.x_offset.round() as u32,
-            0,
-            placement.band_width,
-            band_height,
-            placement.space,
-            staff_rows,
-        );
-        objects.extend(band_objects);
-        heads.extend(band_heads);
-    }
+    let heads: Vec<Head> = heads_per_band.into_iter().flatten().collect();
 
     Ok(SheetStrip {
         rgba: canvas.into_raw(),
@@ -433,6 +658,8 @@ pub fn build_strip(
         skipped_notes: skipped,
         ink_snapped,
         inkless_notes: inkless,
+        heads_matched,
+        unmatched_heads,
         objects,
         heads,
     })
@@ -440,15 +667,18 @@ pub fn build_strip(
 
 /// Resolves one note's strip pixels: its measure's run gives x (beat
 /// fraction across the run — merged measures span several boxes), the
-/// holding system gives y. Returns `(x, y, scaled staff space)` or
-/// `None` when the measure got no run (page without reconciliation).
+/// band of the box its x falls in gives y (a long measure's run can
+/// straddle a system break, so the run's own system is only a
+/// fallback). Returns `(x, y, scaled staff space, band)` or `None`
+/// when the measure got no run (page without reconciliation).
 fn place_note(
     meta: &SheetNoteMeta,
     runs: &[MeasureRun],
+    boxes: &[MeasureBox],
+    staff_rows: &[Vec<f32>],
     page_systems: &[Vec<System>],
-    placements: &[Placement],
     measure_offsets: &[u32],
-) -> Option<(f32, f32, f32)> {
+) -> Option<(f32, f32, f32, usize)> {
     let page = meta.page as usize;
     let id = measure_offsets.get(page).copied()? + meta.measure;
     let run = runs
@@ -456,28 +686,67 @@ fn place_note(
         .ok()
         .and_then(|index| runs.get(index))?;
 
-    // x: the beat fraction across the run (already strip pixels).
+    // Beat fraction across the measure.
     let frac = if meta.measure_len_q > 0.0 {
         (meta.position_q / meta.measure_len_q).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let x = run.x0 + frac * (run.x1 - run.x0);
 
-    // y: the written pitch against the staff's line rows, in band
-    // coordinates and scaled into the strip.
-    let systems = page_systems.get(page)?;
-    let system = systems.get(run.system)?;
-    let placement_base: usize = (0..page).map(|p| page_systems[p].len()).sum();
-    let placement = placements.get(placement_base + run.system)?;
-    let staff = staff_of_system(system, meta.staff);
-    let bottom_row = staff.lines[4] - placement.band_top;
-    let top_row = staff.lines[0] - placement.band_top;
-    let space = ((bottom_row - top_row) / 4.0).max(1.0) * placement.sy;
+    // x: the beat fraction across the run, mapped through the run's
+    // boxes. Boxes are the measure's real segments — a long measure's
+    // run can straddle a system break, and the inter-band margin
+    // splits its raw x span — so the note must land inside the box
+    // holding its beat, not at a linear whole-run position that can
+    // fall into the gap between bands. The walk weights boxes by
+    // width, the same split that carves the measure's score time into
+    // the boxes' score windows.
+    let measure_boxes = boxes
+        .binary_search_by(|box_| box_.measure.cmp(&id))
+        .ok()
+        .map(|index| &boxes[index..])
+        .unwrap_or(&[]);
+    let measure_boxes = match measure_boxes
+        .iter()
+        .position(|box_| box_.measure != id)
+    {
+        Some(end) => &measure_boxes[..end],
+        None => measure_boxes,
+    };
+    let total_width: f32 = measure_boxes.iter().map(|box_| box_.x1 - box_.x0).sum();
+    let mut x = run.x1;
+    let mut band = None;
+    if !measure_boxes.is_empty() {
+        let mut target = frac * total_width;
+        let last = measure_boxes.len() - 1;
+        for (index, box_) in measure_boxes.iter().enumerate() {
+            let width = box_.x1 - box_.x0;
+            if target <= width || index == last {
+                x = box_.x0 + target.min(width);
+                band = Some(box_.band);
+                break;
+            }
+            target -= width;
+        }
+    }
+    let band = band.unwrap_or_else(|| {
+        // No box holds this beat (a collapsed run): the run's system.
+        let base: usize = (0..page).map(|p| page_systems[p].len()).sum();
+        base + run.system
+    });
+
+    // y: the written pitch against the staff's line rows, in strip
+    // coordinates (band-local, pre-scaled).
+    let rows = staff_rows.get(band)?;
+    let staff_index = (meta.staff as usize).min(rows.len() / 5).max(1) - 1;
+    let rows = rows.get(staff_index * 5..staff_index * 5 + 5)?;
+    let bottom_row = rows[4];
+    let top_row = rows[0];
+    let space = ((bottom_row - top_row) / 4.0).max(1.0);
     let steps = i32::from(meta.diatonic()) - i32::from(meta.bottom_line_diatonic);
-    let y = bottom_row * placement.sy - (steps as f32) * space / 2.0;
+    let y = bottom_row - (steps as f32) * space / 2.0;
 
-    Some((x, y, space))
+    Some((x, y, space, band))
 }
 
 /// Snaps a predicted note spot onto the notehead ink itself.
@@ -498,153 +767,104 @@ fn place_note(
 /// Returns `(x, y, half_w, half_h)` in strip pixels, or `None` when no
 /// usable ink sits in the window (the caller keeps a tightened
 /// prediction box).
+/// A snapped spot: the head's centre, its notehead-scale recolor
+/// box, and the head's own pixels (strip coordinates) for exact
+/// recolor.
+struct SnappedSpot {
+    x: f32,
+    y: f32,
+    half_w: f32,
+    half_h: f32,
+    pixels: Vec<(i32, i32)>,
+}
+
+/// Finds the notehead nearest the prediction, inside the snap
+/// window. The target must pass the *detection* gates — the same
+/// pipeline that builds the strip's head map, run over the window —
+/// because a snap that accepted raw ink lit whatever head-scale blob
+/// was near: eighth rests (a rest at 40s) and clef curls (every
+/// system-start prediction, whose box lands on the brace-margin
+/// header) are narrow, head-scale, and exactly what detection exists
+/// to refuse. Returns the head's centre, a notehead-scale box, and
+/// the head's own pixels (strip coordinates) so the highlight can
+/// recolor the whole notehead by membership, or `None` when the
+/// window holds no detection-grade head — the note keeps its
+/// prediction box.
 fn snap_spot_to_ink(
     canvas: &RgbaImage,
     x: f32,
     y: f32,
     space: f32,
-) -> Option<(f32, f32, f32, f32)> {
+    staff_rows: &[f32],
+    clef_zone: f32,
+) -> Option<SnappedSpot> {
     let width = canvas.width() as i64;
     let height = canvas.height() as i64;
     let wx0 = ((x - space * SNAP_WINDOW_WIDTH_SPACES).floor() as i64).clamp(0, width);
     let wx1 = ((x + space * SNAP_WINDOW_WIDTH_SPACES).ceil() as i64).clamp(0, width);
     let wy0 = ((y - space * SNAP_WINDOW_HEIGHT_SPACES).floor() as i64).clamp(0, height);
     let wy1 = ((y + space * SNAP_WINDOW_HEIGHT_SPACES).ceil() as i64).clamp(0, height);
-    let w = (wx1 - wx0) as usize;
-    let h = (wy1 - wy0) as usize;
+    // Detection's window: wider by the margin, so the objects keep
+    // their full shape and the shape gates judge them whole.
+    let mx0 = (wx0 - (space * SNAP_EXTRA_MARGIN_SPACES) as i64).max(0);
+    let mx1 = (wx1 + (space * SNAP_EXTRA_MARGIN_SPACES) as i64).min(width);
+    let my0 = (wy0 - (space * SNAP_EXTRA_MARGIN_SPACES) as i64).max(0);
+    let my1 = (wy1 + (space * SNAP_EXTRA_MARGIN_SPACES) as i64).min(height);
+    let w = (mx1 - mx0) as u32;
+    let h = (my1 - my0) as u32;
     if w == 0 || h == 0 {
         return None;
     }
 
-    // The same pipeline the global object map runs, over the window:
-    // dark mask, line erasure, bridging, components. The window's
-    // weak antialiasing mask is not needed — snapping keeps the
-    // strict ink.
-    let (mut ink, _weak) = ink::dark_mask(canvas, wx0 as u32, wy0 as u32, w as u32, h as u32);
-    let erased = ink::erase_line_runs(&mut ink, w, h, space);
-    ink::bridge_erased(&mut ink, &erased, w, h);
-    // The windowed snap keeps the line-fragment filter the global
-    // map can't use: a window-cut beam or stem fragment must not win
-    // the nearest-object contest.
-    let objects: Vec<InkObject> = ink::components(&ink, w, h, space)
-        .0
-        .into_iter()
-        .filter(|object| !ink::line_like(object, space))
-        .collect();
-    if objects.is_empty() {
-        return None;
-    }
-
+    // The window sits `my0` rows down the band, and detection sees
+    // window-local rows — shift the band's staff rows to match.
+    let rows: Vec<f32> = staff_rows.iter().map(|row| row - my0 as f32).collect();
+    let (_, heads) = ink::extract_objects(
+        canvas,
+        ink::Region {
+            x: mx0 as u32,
+            y: my0 as u32,
+            w,
+            h,
+        },
+        space,
+        &rows,
+        clef_zone,
+    );
     let centre_x = x.round();
     let centre_y = y.round();
-    // Pick by centroid distance, penalizing objects that don't look
-    // like a notehead: wider than a notehead can be (beams — engraved
-    // beams run a full space thick, so width is what exposes them),
-    // wide-and-short (thin beam stubs, ledger-line fragments), or
-    // wide-and-tall (fused seconds, articulations). The penalty must
-    // exceed the prediction drift or a beam under the drift wins by a
-    // hair. An imperfect object still snaps when nothing better is
-    // near — closer to the note than the raw prediction would be.
-    let score = |object: &InkObject| {
-        let (cx, cy) = object.centroid();
-        let distance = ((cx - centre_x).powi(2) + (cy - centre_y).powi(2)).sqrt();
-        let width = object.width();
-        let height = object.height();
-        // A blob wider than a notehead can be is a beam (engraved
-        // beams run a full space thick, so thickness alone doesn't
-        // expose them — width does). Wide-and-short is the thin-beam
-        // / ledger-stub case. Wide-and-tall only: a stem-down
-        // notehead keeps its stem (shorter than the erasure
-        // threshold) and reads as narrow-and-tall — that is a
-        // notehead, not a fused stack.
-        let wide = width > space * 1.7;
-        let stub = height < space * 0.8 && width > space * 1.4;
-        let tall = height > space * 1.5 && width > space * 1.4;
-        distance + if wide || stub || tall { space * 3.0 } else { 0.0 }
-    };
-    objects
-        .iter()
-        .min_by(|a, b| score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|object| {
-            let (mut cx, mut cy) = densest_patch(&ink, w, h, object, space);
-            cx += wx0 as f32;
-            cy += wy0 as f32;
-            let half_w = (object.width() * 0.5 * SNAP_BOX_GROW)
-                .clamp(space * 0.35, space * 1.1);
-            let half_h = (object.height() * 0.5 * SNAP_BOX_GROW)
-                .clamp(space * 0.3, space * 0.95);
-            (cx, cy, half_w, half_h)
+    // Targets must sit in the snap window itself — the margin exists
+    // only so detection sees whole shapes.
+    heads
+        .into_iter()
+        .filter(|head| {
+            head.cx >= wx0 as f32
+                && head.cx <= wx1 as f32
+                && head.cy >= wy0 as f32
+                && head.cy <= wy1 as f32
         })
-}
-
-/// The densest notehead-scale patch of an object, as window-local
-/// coordinates. The object centroid lands on the middle of whatever
-/// it fused with — the stem of a stem-down notehead, the ledger line
-/// it sits on — while the notehead is the *densest* part: slide a
-/// space-sized window over the object's bounds and take the window
-/// with the most ink. Patch side is at least 1 so degenerate bounds
-/// still return the centroid.
-fn densest_patch(
-    ink: &[bool],
-    w: usize,
-    h: usize,
-    object: &InkObject,
-    space: f32,
-) -> (f32, f32) {
-    let (centroid_x, centroid_y) = object.centroid();
-    let side = (space.round() as i32).max(1);
-    let x0 = object.x0.max(0);
-    let y0 = object.y0.max(0);
-    let x1 = (object.x1 + 1).min(w as i32);
-    let y1 = (object.y1 + 1).min(h as i32);
-    if x1 - x0 <= side || y1 - y0 <= side {
-        return (centroid_x, centroid_y);
-    }
-    let mut best: Option<(i32, i32, usize)> = None;
-    let patch_distance = |wx: i32, wy: i32| -> f32 {
-        let px = wx as f32 + side as f32 * 0.5;
-        let py = wy as f32 + side as f32 * 0.5;
-        ((px - centroid_x).powi(2) + (py - centroid_y).powi(2)).sqrt()
-    };
-    for wy in y0..=(y1 - side) {
-        for wx in x0..=(x1 - side) {
-            let mut count = 0_usize;
-            for row in wy..wy + side {
-                for col in wx..wx + side {
-                    if ink[(row as usize) * w + col as usize] {
-                        count += 1;
-                    }
-                }
+        .min_by(|a, b| {
+            let da = (a.cx - centre_x).powi(2) + (a.cy - centre_y).powi(2);
+            let db = (b.cx - centre_x).powi(2) + (b.cy - centre_y).powi(2);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|head| {
+            let min_x = head.pixels.iter().map(|&(x, _)| x).min().unwrap_or(0);
+            let max_x = head.pixels.iter().map(|&(x, _)| x).max().unwrap_or(0);
+            let min_y = head.pixels.iter().map(|&(_, y)| y).min().unwrap_or(0);
+            let max_y = head.pixels.iter().map(|&(_, y)| y).max().unwrap_or(0);
+            let half_w = (((max_x - min_x + 1) as f32 * 0.5).max(space * 0.35))
+                .clamp(0.0, space * 1.1);
+            let half_h = (((max_y - min_y + 1) as f32 * 0.5).max(space * 0.3))
+                .clamp(0.0, space * 0.95);
+            SnappedSpot {
+                x: head.cx,
+                y: head.cy,
+                half_w,
+                half_h,
+                pixels: head.pixels,
             }
-            // Most ink wins; ties go to the patch nearest the
-            // centroid, so symmetric blobs (a bare notehead) keep
-            // their centroid.
-            let better = match best {
-                None => true,
-                Some((bx, by, best_count)) => {
-                    count > best_count
-                        || (count == best_count
-                            && patch_distance(wx, wy) < patch_distance(bx, by))
-                }
-            };
-            if better {
-                best = Some((wx, wy, count));
-            }
-        }
-    }
-    let Some((wx, wy, _)) = best else {
-        return (centroid_x, centroid_y);
-    };
-    (
-        wx as f32 + side as f32 * 0.5,
-        wy as f32 + side as f32 * 0.5,
-    )
-}
-
-/// The staff a meta's `staff` number names, clamped into the system.
-fn staff_of_system(system: &System, staff: u8) -> &Staff {
-    let index = (staff as usize).min(system.staves.len()).max(1) - 1;
-    &system.staves[index]
+        })
 }
 
 /// Crops a horizontal band of rows out of a page image.
@@ -774,6 +994,234 @@ mod tests {
         }
     }
 
+    /// `staff_page` with notehead-scale blobs (the layer fixture's
+    /// geometry: 13×9 ellipses pass detection at space 10) at page
+    /// positions.
+    fn staff_page_with_heads(blobs: &[(f32, f32)]) -> PageImage {
+        let mut image = staff_page();
+        let mut canvas =
+            RgbaImage::from_raw(image.width, image.height, image.rgba.clone())
+                .expect("fixture canvas");
+        for &(cx, cy) in blobs {
+            fill_ellipse(&mut canvas, cx, cy, 6.0, 4.0);
+        }
+        image.rgba = canvas.into_raw();
+        image
+    }
+
+    /// A one-page score: `blobs` are the printed noteheads, `metas`
+    /// the score notes (each meta's pitch follows from its diatonic
+    /// step; the audio events mirror it at the fixture's score times).
+    fn head_score(blobs: &[(f32, f32)], metas: Vec<SheetNoteMeta>) -> TranscribedScore {
+        const SEMITONES: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
+        let notes: Vec<NoteEvent> = metas
+            .iter()
+            .map(|meta| {
+                let pitch = 12 * (i32::from(meta.octave) + 1)
+                    + SEMITONES[usize::from(meta.step)]
+                    + i32::from(meta.alter);
+                let start = f64::from(meta.measure) * 4.0
+                    + f64::from(meta.position_q) * 4.0 / f64::from(meta.measure_len_q);
+                NoteEvent {
+                    pitch: pitch as u8,
+                    start_time: start,
+                    end_time: start + 1.0,
+                    velocity: 100,
+                    track: 0,
+                    instrument: None,
+                }
+            })
+            .collect();
+        TranscribedScore {
+            notes,
+            sheet: metas,
+            pages: vec![blob_page(blobs)],
+            measures: vec![
+                MeasureSpan { measure: 0, start_time: 0.0, duration: 4.0, length_q: 4.0 },
+                MeasureSpan { measure: 1, start_time: 4.0, duration: 4.0, length_q: 4.0 },
+            ],
+            staves_per_system: 1,
+        }
+    }
+
+    /// A score page carrying notehead blobs: the transcriber's page
+    /// image plus its per-page measure table (two measures, the
+    /// fixture's score timeline; only the global table merges pages).
+    fn blob_page(blobs: &[(f32, f32)]) -> PageTranscription {
+        PageTranscription {
+            image: Some(staff_page_with_heads(blobs)),
+            notes: Vec::new(),
+            sheet: Vec::new(),
+            measures: vec![
+                MeasureSpan { measure: 0, start_time: 0.0, duration: 4.0, length_q: 4.0 },
+                MeasureSpan { measure: 1, start_time: 4.0, duration: 4.0, length_q: 4.0 },
+            ],
+        }
+    }
+
+    /// A note meta on the fixture page. `steps` above the bottom line
+    /// (E4, diatonic 30) set the pitch row: 0 = E4, 3 = A4.
+    fn meta(measure: u32, position_q: f32, measure_len_q: f32, steps: i16) -> SheetNoteMeta {
+        SheetNoteMeta {
+            page: 0,
+            measure,
+            staff: 1,
+            step: ((30 + steps - 28).rem_euclid(7)) as u8,
+            alter: 0,
+            octave: ((30 + steps) / 7) as i8,
+            bottom_line_diatonic: 30,
+            position_q,
+            measure_len_q,
+        }
+    }
+
+    #[test]
+    fn chord_mates_consume_leading_heads_in_y_order() {
+        // A system-start chord: beat-0 predictions sit far left of the
+        // printed heads (the extension rule's territory), and two
+        // stacked heads wait at the same x. Notes must pair with the
+        // heads at their own pitch rows — sorted both sides, each
+        // head consumed once, both recoloring exact head ink.
+        let score = head_score(
+            &[(95.0, 50.0), (95.0, 35.0)],
+            vec![meta(0, 0.0, 4.0, 0), meta(0, 0.0, 4.0, 3)],
+        );
+        let strip = build_strip(&score, 1).expect("fixture builds");
+
+        let low = &strip.notes[0];
+        let high = &strip.notes[1];
+        assert_eq!(low.as_ref().map(|s| s.origin), Some(NoteSpotOrigin::HeadInk));
+        assert_eq!(high.as_ref().map(|s| s.origin), Some(NoteSpotOrigin::HeadInk));
+        let (low_y, high_y) = match (low.as_ref(), high.as_ref()) {
+            (Some(a), Some(b)) => (a.y, b.y),
+            _ => panic!("both notes placed"),
+        };
+        assert!((low_y - 50.0).abs() < 2.0, "E4 on the bottom line: {low_y}");
+        assert!((high_y - 35.0).abs() < 2.0, "A4 a step and a half up: {high_y}");
+        assert!(!low.as_ref().unwrap().pixels.is_empty());
+        assert!(!high.as_ref().unwrap().pixels.is_empty());
+        assert_eq!(strip.heads_matched, 2);
+    }
+
+    #[test]
+    fn a_gate_rejected_note_snaps_to_the_nearest_head() {
+        // A prediction a step and a half off its pitch row (an OMR
+        // pitch error): the 1-space matcher gate refuses the head,
+        // and the snap takes it instead — detection-grade ink only,
+        // carrying the head's pixels.
+        let score = head_score(&[(185.0, 50.0)], vec![meta(1, 0.0, 4.0, 3)]);
+        let strip = build_strip(&score, 1).expect("fixture builds");
+
+        let spot = strip.notes[0].as_ref().expect("placed");
+        assert_eq!(spot.origin, NoteSpotOrigin::SnappedInk);
+        // The head prints at page x 185; band 0's strip offset (the
+        // margin at the strip edge plus the band's own) puts it near
+        // strip 233. Assert against the head itself — the snap must
+        // land on the detected head, wherever the margins put it.
+        let head_x = strip.heads[0].cx;
+        assert!((spot.x - head_x).abs() < 2.0, "on the head at strip {head_x}: {}", spot.x);
+        assert!((spot.y - strip.heads[0].cy).abs() < 2.0);
+        assert!(!spot.pixels.is_empty(), "snap carries the head's pixels");
+        assert_eq!(strip.heads_matched, 0);
+        assert_eq!(strip.unmatched_heads, 1);
+    }
+
+    #[test]
+    fn a_straddled_run_places_late_notes_in_their_box_band() {
+        // One measure spanning two systems: its run covers both
+        // bands' boxes, and a note three quarters through it must be
+        // placed by the box its beat falls in — band 2's staff rows —
+        // and matched against band 2's heads, not band 1's.
+        // Two systems of one staff each: lines at 10..50 and
+        // 90..130, the same barline columns in both.
+        let width = 300_usize;
+        let height = 140_usize;
+        let mut rgba = vec![255_u8; width * height * 4];
+        let fill = |x: usize, y: usize, rgba: &mut [u8]| {
+            let index = (y * width + x) * 4;
+            rgba[index] = 20;
+            rgba[index + 1] = 20;
+            rgba[index + 2] = 20;
+            rgba[index + 3] = 255;
+        };
+        for system_top in [10_usize, 90] {
+            for line in 0..5 {
+                for x in 0..width {
+                    fill(x, system_top + line * 10, &mut rgba);
+                }
+            }
+            for x in [20, 160, width - 1] {
+                for y in system_top..system_top + 40 {
+                    fill(x, y, &mut rgba);
+                }
+            }
+        }
+        // The straddled measure's late head: beat 6 of 8 lands in the
+        // fourth box (band 2), whose prediction sits three quarters
+        // across it — page x 260 keeps the head within the matcher's
+        // 2.5-space gate of that prediction, on band 2's bottom line.
+        let mut canvas = RgbaImage::from_raw(width as u32, height as u32, rgba)
+            .expect("fixture canvas");
+        fill_ellipse(&mut canvas, 260.0, 130.0, 6.0, 4.0);
+        let image = PageImage {
+            width: width as u32,
+            height: height as u32,
+            rgba: canvas.into_raw(),
+        };
+
+        let score = TranscribedScore {
+            notes: vec![NoteEvent {
+                pitch: 64,
+                start_time: 6.0,
+                end_time: 7.0,
+                velocity: 100,
+                track: 0,
+                instrument: None,
+            }],
+            sheet: vec![meta(0, 6.0, 8.0, 0)],
+            pages: vec![PageTranscription {
+                image: Some(image),
+                notes: Vec::new(),
+                sheet: Vec::new(),
+                measures: vec![MeasureSpan {
+                    measure: 0,
+                    start_time: 0.0,
+                    duration: 8.0,
+                    length_q: 8.0,
+                }],
+            }],
+            measures: vec![MeasureSpan {
+                measure: 0,
+                start_time: 0.0,
+                duration: 8.0,
+                length_q: 8.0,
+            }],
+            staves_per_system: 1,
+        };
+        let strip = build_strip(&score, 1).expect("two systems build");
+        assert_eq!(strip.measures.len(), 4, "one measure takes all four boxes");
+
+        let spot = strip.notes[0].as_ref().expect("placed");
+        assert_eq!(spot.origin, NoteSpotOrigin::HeadInk, "matched in its own band");
+        assert!(
+            spot.x > 500.0,
+            "matched band 2's head (strip ≥ 372+), not band 1's: {}",
+            spot.x
+        );
+    }
+
+    #[test]
+    fn heads_no_note_claims_count_as_unmatched() {
+        let score = head_score(
+            &[(95.0, 50.0), (230.0, 50.0)],
+            vec![meta(0, 0.0, 4.0, 0)],
+        );
+        let strip = build_strip(&score, 1).expect("fixture builds");
+        assert_eq!(strip.heads_matched, 1);
+        assert_eq!(strip.unmatched_heads, 1);
+        assert_eq!(strip.inkless_notes, 0);
+    }
+
     #[test]
     fn snap_finds_the_notehead_blob() {
         // A notehead-shaped blob sitting on a staff line, plus a
@@ -789,13 +1237,19 @@ mod tests {
         }
         fill_ellipse(&mut canvas, 40.0, 24.0, 5.0, 3.5);
 
-        let (x, y, half_w, half_h) =
-            snap_spot_to_ink(&canvas, 43.0, 27.0, 8.0).expect("notehead ink found");
-        assert!((x - 40.0).abs() < 2.0, "snapped x {x} near the blob centre");
-        assert!((y - 24.0).abs() < 2.0, "snapped y {y} near the blob centre");
+        let spot = snap_spot_to_ink(&canvas, 43.0, 27.0, 8.0, &[24.0], 32.0)
+            .expect("notehead ink found");
+        assert!((spot.x - 40.0).abs() < 2.0, "snapped x {} near the blob centre", spot.x);
+        assert!((spot.y - 24.0).abs() < 2.0, "snapped y {} near the blob centre", spot.y);
         // The box stays notehead-scale, whatever the blob swallowed.
-        assert!(half_w <= 8.0 * 1.1 + 0.01, "half_w {half_w} within notehead scale");
-        assert!(half_h <= 8.0 * 0.95 + 0.01, "half_h {half_h} within notehead scale");
+        assert!(spot.half_w <= 8.0 * 1.1 + 0.01, "half_w {} within notehead scale", spot.half_w);
+        assert!(spot.half_h <= 8.0 * 0.95 + 0.01, "half_h {} within notehead scale", spot.half_h);
+        // The snap carries the head's own pixels — the recolor lights
+        // the whole notehead by membership, not a stroked box.
+        assert!(
+            !spot.pixels.is_empty(),
+            "a snapped head carries its pixels for exact recolor"
+        );
     }
 
     #[test]
@@ -811,7 +1265,7 @@ mod tests {
             canvas.put_pixel(42, y, Rgba([20, 20, 20, 255]));
         }
         assert!(
-            snap_spot_to_ink(&canvas, 40.0, 28.0, 8.0).is_none(),
+            snap_spot_to_ink(&canvas, 40.0, 28.0, 8.0, &[28.0], 32.0).is_none(),
             "line-like ink is not a notehead"
         );
     }
@@ -822,24 +1276,28 @@ mod tests {
         // tall) sits nearer the prediction than the notehead does —
         // the snap must still take the notehead: stubs are exactly
         // the ink that made highlights land on beams, not notes.
+        // The staff line the head sits on is part of that scene.
         let mut canvas = RgbaImage::from_pixel(80, 56, Rgba([255, 255, 255, 255]));
+        for x in 0..80 {
+            canvas.put_pixel(x, 38, Rgba([20, 20, 20, 255]));
+        }
         for y in 20..25 {
             for x in 20..40 {
                 canvas.put_pixel(x, y, Rgba([20, 20, 20, 255]));
             }
         }
         fill_ellipse(&mut canvas, 34.0, 38.0, 5.0, 3.5);
-        let (_x, y, _half_w, _half_h) =
-            snap_spot_to_ink(&canvas, 32.0, 30.0, 8.0).expect("ink found");
+        let spot = snap_spot_to_ink(&canvas, 32.0, 30.0, 8.0, &[38.0], 0.0).expect("ink found");
         assert!(
-            (y - 38.0).abs() < 2.5,
-            "must snap to the notehead (y≈38), not the beam stub (y≈22): got y={y}"
+            (spot.y - 38.0).abs() < 2.5,
+            "must snap to the notehead (y≈38), not the beam stub (y≈22): got y={}",
+            spot.y
         );
     }
 
     #[test]
     fn snap_without_ink_keeps_prediction() {
         let canvas = RgbaImage::from_pixel(80, 56, Rgba([255, 255, 255, 255]));
-        assert!(snap_spot_to_ink(&canvas, 40.0, 28.0, 8.0).is_none());
+        assert!(snap_spot_to_ink(&canvas, 40.0, 28.0, 8.0, &[], 0.0).is_none());
     }
 }

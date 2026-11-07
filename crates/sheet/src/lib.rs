@@ -30,4 +30,4 @@ pub mod strip;
 pub use ink::{Head, HeadKind, InkObject};
 pub use layer::{DEFAULT_BAND, SheetLayer, PLAYHEAD_FRACTION};
 pub use scroll::{ScrollKnot, ScrollMap};
-pub use strip::{MeasureBox, NoteSpot, SheetError, SheetStrip};
+pub use strip::{MeasureBox, NoteSpot, NoteSpotOrigin, SheetError, SheetStrip};

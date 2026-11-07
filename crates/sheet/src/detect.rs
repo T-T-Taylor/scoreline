@@ -276,13 +276,14 @@ fn detect_barlines(image: &PageImage, top: f32, bottom: f32) -> Vec<f32> {    le
 }
 
 /// Finds where the clef–key–time lead-in of a system's first measure
-/// ends: the first wide ink gap after the system's left edge, scanning
-/// ink that is *not* a staff line. Engravers leave the lead-in before
-/// the first notehead, so beat 1 does not sit at the barline — note
-/// spots in the first box spread from here instead.
+/// ends: the first header-scale ink gap after the system's left edge,
+/// scanning ink that is *not* a staff line. Engravers leave the
+/// lead-in before the first notehead, so beat 1 does not sit at the
+/// barline — note spots in the first box spread from here instead.
 ///
-/// Returns `from_x` unchanged when no qualifying gap appears before
-/// `to_x` (the box is all ink; no safe place to cut).
+/// Returns `from_x` unchanged when no header-scale gap appears before
+/// `to_x` (the box is all ink, or its gaps are mid-measure stretches —
+/// a bare box with no header; no safe place to cut).
 pub fn lead_in_end(image: &PageImage, system: &System, from_x: f32, to_x: f32) -> f32 {
     let width = image.width as usize;
     let x0 = (from_x.round().max(0.0) as usize).min(width);
@@ -291,12 +292,16 @@ pub fn lead_in_end(image: &PageImage, system: &System, from_x: f32, to_x: f32) -
         return from_x;
     }
 
-    // Staff-line rows to ignore (±1 for anti-aliasing), over the
-    // system's row span extended by two staff spaces past the outer
-    // lines — a treble clef's curl reaches above the top line, ledger
-    // notes reach below the bottom one.
+    // Staff-line rows to ignore (±1 for anti-aliasing), over a narrow
+    // band around the staves themselves. Everything that makes up a
+    // system's lead-in — brace, clefs, key and time signatures —
+    // crosses the staff rows proper; measure labels and titles sit a
+    // space or more above the top line and must stay out of the
+    // profile: their gap to the brace is wide and would cut the
+    // lead-in in the margin left of the brace, stranding the first
+    // beat far from any ink.
     let space = system.staves[0].space;
-    let reach = (2.0 * space).round() as usize;
+    let reach = (0.4 * space).round() as usize;
     let top = (system.staves[0].lines[0].round() as i64 - reach as i64)
         .clamp(0, i64::from(image.height) - 1) as usize;
     let bottom = (system.staves[system.staves.len() - 1].lines[4].round() as i64
@@ -326,17 +331,23 @@ pub fn lead_in_end(image: &PageImage, system: &System, from_x: f32, to_x: f32) -
     };
 
     // Walk the glyph clusters; the first gap wider than one staff
-    // space ends the lead-in. In practice this cuts after the brace
-    // (its waist is the brace's rightmost ink) — a coarse cut, since
-    // clef/key gaps are similar widths; refining needs symbol
-    // classification, so the first box's notes keep a modest leftward
-    // bias.
+    // space ends the lead-in — but only if the gap is header-scale.
+    // Real header gaps (brace→clef, clef→key) run 0.5–2.5 spaces, and
+    // even the gap to the first notehead stays under ~4. A stretch
+    // wider than that is not a header: it's a bare measure whose first
+    // note sits far in (a lone whole note after the barline), and
+    // cutting at it would strand that note right of its own box edge.
     let gap_allow = system.staves[0].space;
+    let gap_max = system.staves[0].space * 6.0;
     let mut last_ink: Option<usize> = None;
     for x in x0..x1 {
         if dark(x) {
             if let Some(previous) = last_ink {
-                if x - previous > gap_allow as usize {
+                let gap = x - previous;
+                if gap > gap_max as usize {
+                    return from_x;
+                }
+                if gap > gap_allow as usize {
                     return (previous + x) as f32 / 2.0;
                 }
             }

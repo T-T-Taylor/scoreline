@@ -44,7 +44,7 @@ const MIN_VISIBLE_SECONDS: f64 = 3.0 / 30.0;
 
 /// One highlightable note: its aligned audio window plus where it sits
 /// on the strip.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Highlight {
     audio_start: f64,
     audio_end: f64,
@@ -52,10 +52,12 @@ struct Highlight {
 }
 
 /// A screen-space recolor region for one frame: the bounding box
-/// gates per-row pixel work, the inscribed ellipse is what actually
-/// recolors — a notehead blob, not the staff lines and stems a full
-/// rectangle used to swallow.
-#[derive(Debug, Clone, Copy)]
+/// gates per-row pixel work. A spot with head pixels recolors by
+/// exact membership — the screen pixel maps to a strip pixel, and
+/// only pixels that ARE the head's ink recolor. A spot without them
+/// (snap fallback) recolors the inscribed ellipse — a notehead blob,
+/// not the staff lines and stems a full rectangle would swallow.
+#[derive(Debug, Clone)]
 struct ActiveBox {
     x0: f32,
     x1: f32,
@@ -67,6 +69,10 @@ struct ActiveBox {
     /// Ellipse radii, screen space (always ≥ half a pixel).
     rx: f32,
     ry: f32,
+    /// The head's ink, encoded `(strip_row * strip_width + strip_col)`
+    /// and sorted — binary-search membership per screen pixel. Empty
+    /// for fallback spots, which recolor the ellipse.
+    pixels: Vec<i64>,
     color: Color,
 }
 
@@ -122,7 +128,7 @@ impl SheetLayer {
                     highlights.push(Highlight {
                         audio_start: aligned.audio_start,
                         audio_end,
-                        spot: *spot,
+                        spot: spot.clone(),
                     });
                     max_window = max_window.max(audio_end - aligned.audio_start);
                 }
@@ -187,6 +193,7 @@ impl SheetLayer {
 
         // Notes sounding now, as screen-space boxes.
         let theme = &config.theme;
+        let strip_w = self.strip.width as i64;
         let mut active: Vec<ActiveBox> = Vec::with_capacity(8);
         let upper = self
             .highlights
@@ -198,11 +205,18 @@ impl SheetLayer {
             if highlight.audio_end <= now {
                 continue;
             }
-            let spot = highlight.spot;
+            let spot = &highlight.spot;
             let x0 = playhead_screen_x(spot.x - spot.half_w, bx, scroll_left, scale);
             let x1 = playhead_screen_x(spot.x + spot.half_w, bx, scroll_left, scale);
             let y0 = by as f32 + (spot.y - spot.half_h) * scale;
             let y1 = by as f32 + (spot.y + spot.half_h) * scale;
+            // The spot's head pixels arrive row-sorted; lexicographic
+            // (row, col) order maps directly onto sorted strip keys.
+            let pixels: Vec<i64> = spot
+                .pixels
+                .iter()
+                .map(|&(x, y)| i64::from(y) * strip_w + i64::from(x))
+                .collect();
             active.push(ActiveBox {
                 x0,
                 x1,
@@ -212,13 +226,16 @@ impl SheetLayer {
                 cy: (y0 + y1) * 0.5,
                 rx: ((x1 - x0) * 0.5).max(0.5),
                 ry: ((y1 - y0) * 0.5).max(0.5),
+                pixels,
                 color: theme.track_color(spot.track),
             });
         }
 
         let opacity = config.opacity.clamp(0.0, 1.0);
-        let strip_w = self.strip.width as i64;
         let strip_h = self.strip.height;
+        // Strip pixels per screen pixel per axis, rounded up: the
+        // footprint an exact-pixel membership check must cover.
+        let footprint = (inv_scale.ceil() as i64).max(1);
 
         for row in by..by + bh {
             let strip_row = ((row - by) as f32 * inv_scale) as u32;
@@ -244,18 +261,51 @@ impl SheetLayer {
                     );
                     // Highlight: ink coverage drives the recolor, so
                     // anti-aliased noteheads keep their shape in the
-                    // accent color and the paper stays paper. The
-                    // elliptical region keeps the recolor on the
-                    // notehead blob itself — a rectangle reaches the
-                    // staff lines and stems the box overlaps.
+                    // accent color and the paper stays paper. A
+                    // head-matched spot recolors its exact pixels —
+                    // the screen pixel maps to a strip pixel and only
+                    // true head ink lights up, so neighbouring heads
+                    // and stems the box overlaps stay dark. Fallback
+                    // spots keep the elliptical region: a notehead
+                    // blob, not a full rectangle.
                     for active_box in &row_boxes {
                         if (col as f32) >= active_box.x0.floor()
                             && (col as f32) < active_box.x1.ceil()
                         {
-                            let dx = (col as f32 - active_box.cx) / active_box.rx;
-                            let dy = (row as f32 - active_box.cy) / active_box.ry;
-                            if dx * dx + dy * dy > 1.0 {
-                                continue;
+                            if !active_box.pixels.is_empty() {
+                                // The screen pixel covers a small
+                                // rectangle of strip pixels (one per
+                                // axis, rounded up). It recolors when
+                                // ANY strip pixel under it is the
+                                // head's ink — at 1:1 one pixel, at
+                                // the usual 0.8× band scale a 2×2
+                                // block, in shrunken test canvases
+                                // more.
+                                let mut hit = false;
+                                for drow in 0..footprint {
+                                    for dcol in 0..footprint {
+                                        let key = i64::from(strip_row + drow as u32)
+                                            * strip_w
+                                            + strip_col
+                                            + dcol;
+                                        if active_box.pixels.binary_search(&key).is_ok() {
+                                            hit = true;
+                                            break;
+                                        }
+                                    }
+                                    if hit {
+                                        break;
+                                    }
+                                }
+                                if !hit {
+                                    continue;
+                                }
+                            } else {
+                                let dx = (col as f32 - active_box.cx) / active_box.rx;
+                                let dy = (row as f32 - active_box.cy) / active_box.ry;
+                                if dx * dx + dy * dy > 1.0 {
+                                    continue;
+                                }
                             }
                             let coverage = 1.0 - r.min(g).min(b) as f32 / 255.0;
                             let accent = &active_box.color;
@@ -344,9 +394,13 @@ mod tests {
             }
         }
         // Notehead blobs (axis-aligned ellipses) at the two notes'
-        // positions: ~x=30 (measure 1's start) and ~x=230 (halfway
-        // through measure 2), on the bottom staff line.
-        for (cx, cy) in [(30_usize, 50_usize), (230, 50)] {
+        // positions: ~x=95 (a few spaces into measure 1 — past the
+        // clef zone, where real engraving also keeps beat 1) and
+        // ~x=230 (halfway through measure 2), on the bottom staff
+        // line. Note 0's beat-0 prediction sits at its measure box's
+        // left edge, left of every head — the system-start case the
+        // matcher's extension rule exists for.
+        for (cx, cy) in [(95_usize, 50_usize), (230, 50)] {
             for y in (cy - 4)..=(cy + 4) {
                 for x in (cx - 6)..=(cx + 6) {
                     let dx = (x as f32 - cx as f32) / 6.0;
