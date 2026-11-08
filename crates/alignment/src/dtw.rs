@@ -5,6 +5,12 @@
 //! `|j − target(i)| ≤ w` with `target(i) = round(i·(m−1)/(n−1))`. A plain
 //! `|i − j| ≤ w` band would break whenever the performance is globally
 //! faster or slower than the score (any tempo ratio ≠ 1 drifts off-diagonal).
+//!
+//! Steps: slope-constrained Σ = {(1,1), (2,1), (1,2)} — local tempo stays
+//! within 2× of the score's. Unconstrained stall steps let the optimal
+//! path park one timeline against a cheap sustain plateau and cram whole
+//! measures into a fraction of a second; the slope bound makes that
+//! path impossible instead of merely expensive.
 
 use scoreline_audio_features::ChromaFeatures;
 use scoreline_core::{AlignedNoteEvent, AlignedTimeline, NoteEvent};
@@ -376,12 +382,7 @@ fn refine_note_timing(
     // balanced against the content fit at the attack, so weak peaks
     // and content the transcription invented skip rather than drag —
     // pins the surviving onsets onto audible events.
-    let attack_knots = assign_onsets_to_attacks(
-        aligned,
-        audio_frames,
-        hop,
-        smoothing_half_frames,
-    );
+    let attack_knots = assign_onsets_to_attacks(aligned, audio_frames, hop);
     if attack_knots.len() >= 2 {
         let correction_at = correction_curve(attack_knots.clone());
         for note in aligned.iter_mut() {
@@ -431,11 +432,17 @@ fn competition_knots(
     smoothing_half_frames: usize,
     misalign_margin: f64,
 ) -> Vec<(usize, f64, f64, f64)> {
-    /// Shift grid: every 4 hops (≈43 ms) out to ±30 steps (≈±1.3 s) —
-    /// past any plausible local warp error, coarse enough to ride over
-    /// frame-level noise.
+    /// Shift grid: every 4 hops (≈43 ms) out to ±12 steps (≈±0.5 s).
+    /// Sized to the errors the slope-constrained warp can still make:
+    /// its step set caps local tempo at 2×, so gross crams (the
+    /// measures-into-a-second failures this stage once repaired) are
+    /// impossible at the source, and what remains is sub-second local
+    /// jitter. A wider reach lets a neighboring chord's rolled attack —
+    /// often containing the very pitch this onset needs — attract the
+    /// onset from over a second away, which is how melody re-entries
+    /// of a held chord's note got dragged back onto the chord.
     const SHIFT_STEP: usize = 4;
-    const SHIFT_REACH: i32 = 30;
+    const SHIFT_REACH: i32 = 12;
     /// No shift meaningfully beats the aligned placement → lock. Ties
     /// within a frame-step or two are the sustained-tone plateau, not
     /// evidence against the aligned time.
@@ -550,6 +557,23 @@ fn competition_knots(
         .collect();
     let boundary = SHIFT_REACH as f64 * SHIFT_STEP as f64 * hop - 1.5 * hop;
 
+    // Pitch-presence admissibility: a placement (candidate or current)
+    // only competes if every member's pitch class actually sounds there
+    // (unit-normalized bin, max over ±2 frames — starts quantize).
+    // Content + attack fit cannot veto the pickup's C ring as the
+    // downbeat chord's home — the ring carries the chord's C member and
+    // a real flux peak — but the ring has no F, A, or F#: per-note
+    // presence is the ground truth that does.
+    const PRESENCE_MIN: f64 = 0.15;
+    let present = |members: &[usize], frame: usize| -> bool {
+        members.iter().all(|&m| {
+            let pc = (aligned[m].pitch % 12) as usize;
+            let lo = frame.saturating_sub(2);
+            let hi = (frame + 2).min(total - 1);
+            (lo..=hi).any(|f| f64::from(audio[f][pc]) >= PRESENCE_MIN)
+        })
+    };
+
     // Competition: (base fit, margin over best shift, best shift,
     // slice usable).
     let mut competition: Vec<(f64, f64, f64, bool)> = Vec::with_capacity(onsets.len());
@@ -558,7 +582,15 @@ fn competition_knots(
             competition.push((0.0, 0.0, 0.0, false));
             continue;
         }
-        let base = score_at(t0, k);
+        // An inadmissible current placement can neither lock nor set
+        // the bar: base 0 sends the margin negative (correction
+        // eligible) while `shifted` (= best admissible candidate's
+        // score) still carries a real fit for the floor check.
+        let base = if present(&onsets[k].1, frame_of(t0)) {
+            score_at(t0, k)
+        } else {
+            0.0
+        };
         // Shifts iterate ascending; within the near-maximal plateau
         // the earliest candidate wins: any earlier window loses
         // coverage (silence begins), so the plateau's left edge IS the
@@ -569,6 +601,9 @@ fn competition_knots(
         for &delta in &shifts {
             let candidate = t0 + delta;
             if candidate < 0.0 || frame_of(candidate) >= total {
+                continue;
+            }
+            if !present(&onsets[k].1, frame_of(candidate)) {
                 continue;
             }
             let score = score_at(candidate, k);
@@ -786,7 +821,6 @@ fn assign_onsets_to_attacks(
     aligned: &[AlignedNoteEvent],
     audio_frames: &[[f32; 12]],
     hop: f64,
-    smoothing_half_frames: usize,
 ) -> Vec<(f64, f64)> {
     /// Search reach around each group's current position (same scale
     /// as the stage-1 shift grid).
@@ -795,25 +829,9 @@ fn assign_onsets_to_attacks(
     /// Per second of deviation from the current position: moving onto
     /// the "wrong" nearby attack must cost more than staying.
     const DEVIATION_COST: f64 = 0.6;
-    /// A match must beat skipping by this much content fit (same
+    /// A match must beat skipping by this much presence fit (same
     /// scale as the stage-1 fit floor).
     const MATCH_FLOOR: f64 = 0.35;
-    /// Weight of the attack bonus against content fit (see stage 1).
-    const TRANSIENT_MAX_S: f64 = 0.35;
-    /// Members at least this confident are trusted transcriptions:
-    /// their pitch class must actually sound at the attack they are
-    /// assigned to. The rubato passage proved order alone misassigns —
-    /// the performance rolls bass-then-melody under the fermata, so
-    /// the order-preserving pairing put the melody's A on a C attack
-    /// (bin A = 0.07 there, 0.99 at the true attack 0.4 s later).
-    /// Pitch presence is per-note ground truth that survives
-    /// reordering.
-    const CONF_GATE: f32 = 0.5;
-    /// Normalized chroma bin strength a trusted member's pitch class
-    /// must reach at the attack (max over ±2 frames — starts
-    /// quantize). True attacks carry their notes' bins at 0.3–1.0;
-    /// foreign attacks sit below 0.2.
-    const PITCH_MIN: f32 = 0.22;
 
     let total = audio_frames.len();
     let attacks = audio_attacks(audio_frames, hop);
@@ -822,27 +840,9 @@ fn assign_onsets_to_attacks(
     }
     let reach = SHIFT_REACH as f64 * SHIFT_STEP as f64 * hop;
     let frame_of = |t: f64| -> usize { ((t / hop).round() as usize).min(total.saturating_sub(1)) };
-
-    // The same fit machinery stage 1 uses: unit-normalized audio vs
-    // the timeline's own synth, slices clamped to note duration.
+    // Unit-normalized audio: presence reads pitch-class bins, not raw
+    // magnitudes (the mix's loudness contour must not bias votes).
     let audio: Vec<[f32; 12]> = audio_frames.iter().map(unit).collect();
-    let synth_notes: Vec<NoteEvent> = aligned
-        .iter()
-        .map(|n| NoteEvent {
-            pitch: n.pitch,
-            start_time: n.audio_start,
-            end_time: n.audio_end,
-            velocity: n.velocity,
-            track: n.track,
-            instrument: None,
-        })
-        .collect();
-    let mut synth = synthesized_score_chroma(&synth_notes, hop, total);
-    box_smooth(&mut synth, smoothing_half_frames);
-    let synth: Vec<[f32; 12]> = synth.iter().map(unit).collect();
-    let cos = |a: &[f32; 12], b: &[f32; 12]| -> f64 {
-        a.iter().zip(b).map(|(x, y)| f64::from(x * y)).sum::<f64>()
-    };
 
     // Onset groups in score order (chord members share a score start).
     let mut order: Vec<usize> = (0..aligned.len()).collect();
@@ -862,24 +862,36 @@ fn assign_onsets_to_attacks(
         }
     }
 
-    // Content fit over the attack transient only, unit-normalized:
-    // the audio's first ~0.3 s at the candidate vs the group's own
-    // first ~0.3 s. No attack-bonus subsidy here — every candidate is
-    // an attack by construction, and the subsidy would reward
-    // matching over skipping regardless of content.
-    let fit_at = |group: usize, attack_frame: usize| -> f64 {
-        let note = &aligned[groups[group].1[0]];
-        let length = (note.audio_end - note.audio_start).clamp(0.15, TRANSIENT_MAX_S);
-        let len = (length / hop).round() as usize;
-        let synth_f0 = frame_of(note.audio_start);
-        let window = len
-            .min(total.saturating_sub(attack_frame))
-            .min(total.saturating_sub(synth_f0))
-            .max(1);
-        (0..window)
-            .map(|k| cos(&audio[attack_frame + k], &synth[synth_f0 + k]))
-            .sum::<f64>()
-            / window as f64
+    // Per-note presence fit: how much of the group's pitch content is
+    // actually audible at the candidate attack (each member's pitch
+    // class, max over ±2 frames — starts quantize). The mix-cosine
+    // fit cannot localize a chord whose pitch classes overlap the
+    // preceding sustain (the intro's pickup C rings into the F+C+A+F#
+    // downbeat, and C-vs-C fits everywhere); per-note presence
+    // survives that — the members the ring does NOT contain drag the
+    // foreign candidates down. Confidence weights each member's
+    // vote; confidences are position-dependent estimates, so they
+    // scale votes rather than gate them.
+    let presence_at = |group: usize, attack_frame: usize| -> f64 {
+        let members = &groups[group].1;
+        let mut sum = 0.0;
+        let mut weight = 0.0;
+        for &m in members {
+            let pc = aligned[m].pitch % 12;
+            let lo = attack_frame.saturating_sub(2);
+            let hi = (attack_frame + 2).min(total - 1);
+            let presence = (lo..=hi)
+                .map(|f| f64::from(audio[f][pc as usize]))
+                .fold(f64::MIN, f64::max);
+            let w = f64::from(aligned[m].confidence).max(0.1);
+            sum += w * presence;
+            weight += w;
+        }
+        if weight > 0.0 {
+            sum / weight
+        } else {
+            0.0
+        }
     };
 
     // DP over groups. State: for each attack index k, the best cost
@@ -929,26 +941,8 @@ fn assign_onsets_to_attacks(
             if dt.abs() > reach {
                 continue;
             }
-            // Pitch-presence gate: every trusted member's pitch class
-            // must be audible at this attack (±2 frames — starts
-            // quantize). A confident note on an attack that does not
-            // contain its pitch is provably wrong, however well the
-            // mix content correlates.
             let af = frame_of(attack_t);
-            let audible = groups[g]
-                .1
-                .iter()
-                .filter(|&&m| aligned[m].confidence >= CONF_GATE)
-                .all(|&m| {
-                    let pc = aligned[m].pitch % 12;
-                    let lo = af.saturating_sub(2);
-                    let hi = (af + 2).min(total - 1);
-                    (lo..=hi).any(|f| audio[f][pc as usize] >= PITCH_MIN)
-                });
-            if !audible {
-                continue;
-            }
-            let fit = fit_at(g, af);
+            let fit = presence_at(g, af);
             matches.push((j, -fit + DEVIATION_COST * dt.abs()));
         }
         let mut next: Vec<Cell> = Vec::with_capacity(a_count);
@@ -1118,9 +1112,17 @@ fn run_dtw(audio: &[[f32; 12]], score: &[[f32; 12]], band_half_width: usize) -> 
 
     let mut acc = vec![f32::INFINITY; n * window];
     let mut from = vec![0_u8; n * window];
-    const DIAG: u8 = 0;
-    const UP: u8 = 1;
-    const LEFT: u8 = 2;
+    // Slope-constrained step set Σ = {(1,1), (2,1), (1,2)} (Müller, FMP
+    // C3.2.2; librosa's default): local slope stays within [1/2, 2].
+    // Unlimited stall steps (0,1)/(1,0) let the path park one timeline
+    // against a cheap sustain plateau — the intro's pickup-note ring is
+    // ~0.1 per frame against everything, so unpenalized stalls crammed
+    // whole measures into a fraction of a second. Skipping frames is
+    // the price: a (2,1) step leaves an audio frame unmapped, a (1,2)
+    // step a score frame, and downstream interpolation bridges both.
+    const DIAG: u8 = 0; // (i-1, j-1): both advance
+    const AUDIO2: u8 = 1; // (i-2, j-1): audio advances two frames
+    const SCORE2: u8 = 2; // (i-1, j-2): score advances two frames
     const START: u8 = 3;
 
     for i in 0..n {
@@ -1136,26 +1138,30 @@ fn run_dtw(audio: &[[f32; 12]], score: &[[f32; 12]], band_half_width: usize) -> 
             }
 
             let (mut best, mut dir) = (f32::INFINITY, DIAG);
-            // left: same row, previous score frame
-            if j_rel > 0 {
-                let value = acc[idx - 1];
-                if value < best {
-                    best = value;
-                    dir = LEFT;
-                }
-            }
-            // up / diag: previous audio row (only cells inside its window)
-            if i > 0 {
-                let (lo_prev, hi_prev) = (lo(i - 1), hi(i - 1));
-                if j >= lo_prev && j <= hi_prev {
-                    let value = acc[(i - 1) * window + (j - lo_prev)];
+            // AUDIO2: two frames back (only from row 2 on; its window
+            // is centered ~2·(m−1)/(n−1) columns left of this row's).
+            if i >= 2 && j >= 1 {
+                let (lo_p, hi_p) = (lo(i - 2), hi(i - 2));
+                if j > lo_p && j <= hi_p + 1 {
+                    let value = acc[(i - 2) * window + (j - 1 - lo_p)];
                     if value < best {
                         best = value;
-                        dir = UP;
+                        dir = AUDIO2;
                     }
                 }
-                if j > lo_prev && j - 1 <= hi_prev {
-                    let value = acc[(i - 1) * window + (j - 1 - lo_prev)];
+            }
+            // SCORE2 / DIAG: one row back.
+            if i >= 1 {
+                let (lo_p, hi_p) = (lo(i - 1), hi(i - 1));
+                if j >= 2 && j > lo_p + 1 && j <= hi_p + 2 {
+                    let value = acc[(i - 1) * window + (j - 2 - lo_p)];
+                    if value < best {
+                        best = value;
+                        dir = SCORE2;
+                    }
+                }
+                if j >= 1 && j > lo_p && j <= hi_p + 1 {
+                    let value = acc[(i - 1) * window + (j - 1 - lo_p)];
                     if value < best {
                         best = value;
                         dir = DIAG;
@@ -1193,8 +1199,8 @@ fn run_dtw(audio: &[[f32; 12]], score: &[[f32; 12]], band_half_width: usize) -> 
         path.push((i, j));
         match direction {
             START => break,
-            UP => i -= 1,
-            LEFT => j -= 1,
+            AUDIO2 => (i, j) = (i - 2, j - 1),
+            SCORE2 => (i, j) = (i - 1, j - 2),
             _ => (i, j) = (i - 1, j - 1), // DIAG
         }
     }
@@ -1527,7 +1533,7 @@ mod tests {
         let warp = &result.timeline.warp_path;
         assert_eq!(warp.first().copied(), Some((0, 0)));
         assert_eq!(warp.last().copied(), Some((m - 1, chroma.frames.len() - 1)));
-        assert!(warp.len() >= chroma.frames.len().max(m));
+        assert!(warp.len() * 2 >= chroma.frames.len().max(m));
         for pair in warp.windows(2) {
             assert!(pair[1].0 >= pair[0].0 && pair[1].1 >= pair[0].1, "warp {pair:?}");
         }
@@ -1643,11 +1649,32 @@ mod tests {
     }
 
     #[test]
-    fn tiny_band_still_produces_finite_path() {
-        // 10× length ratio with band 1: the scaled diagonal still admits a
-        // full path, so the DP finishes with zero cost (constant chroma).
-        let warp = run_dtw(&vec![[0.0; 12]; 100], &[[0.0; 12]; 10], 1);
+    fn slope_limit_admits_two_to_one_ratio() {
+        // 19 audio frames over 10 score frames: the worst admissible local
+        // slope (2:1, via (2,1) steps) spans it exactly, so the DP reaches
+        // the corner on its own (constant chroma → zero cost).
+        let warp = run_dtw(&vec![[0.0; 12]; 19], &[[0.0; 12]; 10], 1);
         assert!(warp.mean_cost < 0.01, "cost {:.3}", warp.mean_cost);
+        assert_eq!(warp.warp.first().copied(), Some((0, 0)));
+        assert_eq!(warp.warp.last().copied(), Some((18, 9)));
+        for pair in warp.warp.windows(2) {
+            let (di, dj) = (
+                pair[1].0 as i32 - pair[0].0 as i32,
+                pair[1].1 as i32 - pair[0].1 as i32,
+            );
+            assert!(
+                matches!((di, dj), (1, 1) | (2, 1) | (1, 2)),
+                "illegal step {pair:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn slope_limit_falls_back_beyond_two_to_one() {
+        // 10× length ratio: no slope-constrained path spans it, so the
+        // corner is unreachable and the identity fallback takes over.
+        let warp = run_dtw(&vec![[0.0; 12]; 100], &[[0.0; 12]; 10], 1);
+        assert_eq!(warp.mean_cost, 1.0, "fallback marks mean cost 1.0");
         assert_eq!(warp.warp.first().copied(), Some((0, 0)));
         assert_eq!(warp.warp.last().copied(), Some((99, 9)));
     }
@@ -1655,13 +1682,15 @@ mod tests {
     #[test]
     fn refine_pulls_a_displaced_onset_back_between_its_neighbors() {
         // The audio plays four separated notes with rests between them;
-        // the aligned map slid the second onset (p62) 1.3 s late, into
-        // the rest after its true position — the warp error this pass
-        // exists to repair. Its aligned slice fits silence (base ≈ 0,
-        // the evidence of displacement); shift competition finds the
-        // content 1.3 s earlier; the other onsets lock at their aligned
-        // times; and the correction rides the curve back. Everything
-        // stays monotone in score order.
+        // the aligned map slid the second onset (p62) 0.4 s late, into
+        // the rest after its true position — the local-jitter class the
+        // slope-constrained warp still produces (its 2× step cap makes
+        // gross slides impossible at the source, so the stage only ever
+        // trims sub-second error). Its aligned slice fits silence
+        // (base ≈ 0, the evidence of displacement); shift competition
+        // finds the content earlier; the other onsets lock at their
+        // aligned times; and the correction rides the curve back.
+        // Everything stays monotone in score order.
         let score = vec![
             note(60, 0.0, 1.2),
             note(62, 1.6, 2.8),
@@ -1684,8 +1713,8 @@ mod tests {
                 confidence: 1.0,
             })
             .collect();
-        aligned[1].audio_start = truth[1] + 1.3; // the slide, into the rest
-        aligned[1].audio_end = truth[1] + 1.3 + 1.2;
+        aligned[1].audio_start = truth[1] + 0.4; // the slide, into the rest
+        aligned[1].audio_end = truth[1] + 0.4 + 1.2;
 
         // The score→audio map mirrors the RAW alignment (in production
         // both come from the same note map): score time → the raw
