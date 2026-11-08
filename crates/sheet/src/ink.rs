@@ -559,7 +559,10 @@ pub(crate) fn detect_heads(
     // lines, and beams can be part of that object without
     // disqualifying the ring they touched.
     let sealed = sealed_mask(&masks.original, &masks.weak);
-    for hole in enclosed_holes(&sealed, w, h) {
+    // Staff lines can cut a ring's interior in two; rejoin those
+    // lobes before gating, or half notes printed on a line vanish.
+    let holes = merge_line_split_holes(enclosed_holes(&sealed, w, h), &sealed, w, h, space);
+    for hole in holes {
         let Hole {
             pixels,
             cx,
@@ -914,6 +917,110 @@ fn enclosed_holes(ink: &[bool], w: usize, h: usize) -> Vec<Hole> {
     holes
 }
 
+/// Rejoins holes a staff line cut in two. Engravings often run the
+/// staff line straight through a hollow head's interior: the line —
+/// ink in the sealed mask — splits the ring's white into an upper
+/// and a lower lobe, each too short for the hole-height gate, and
+/// the half note goes undetected. Two holes rejoin when the ink
+/// between them is line-thin and is *staff-line ink*: its
+/// contiguous runs at every gap row extend past the pair's combined
+/// width on both sides (ink that stops at the ring — a tie-end, a
+/// dot, a stem passing between two stacked interiors — does not).
+/// Merged holes pool pixels, bounds, area, and centroid, so the
+/// normal gates then judge one whole interior.
+fn merge_line_split_holes(
+    holes: Vec<Hole>,
+    sealed: &[bool],
+    w: usize,
+    h: usize,
+    space: f32,
+) -> Vec<Hole> {
+    // Staff lines are ~0.15 space thick; allow the seal's fringe.
+    let max_gap_rows = (space * 0.3).ceil() as i32;
+    // The separating run must continue this far past the pair — the
+    // ring wall itself is ~0.25 space, so only a line that leaves the
+    // head qualifies.
+    let run_margin = (space * 0.5).ceil() as i32;
+    let mut holes = holes;
+    loop {
+        let mut merge: Option<(usize, usize)> = None;
+        'pair: for i in 0..holes.len() {
+            for j in (i + 1)..holes.len() {
+                let (a, b) = (&holes[i], &holes[j]);
+                // Vertical order; the gap is the ink rows strictly
+                // between the two interiors.
+                let (top, bot) = if a.y1 < b.y0 {
+                    (a, b)
+                } else if b.y1 < a.y0 {
+                    (b, a)
+                } else {
+                    continue;
+                };
+                let gap = bot.y0 - top.y1 - 1;
+                if gap < 1 || gap > max_gap_rows {
+                    continue;
+                }
+                // Lobes of one interior share most of their width.
+                let overlap = a.x1.min(b.x1) - a.x0.max(b.x0) + 1;
+                let smaller = (a.x1 - a.x0 + 1).min(b.x1 - b.x0 + 1);
+                if overlap * 2 < smaller {
+                    continue;
+                }
+                // Every gap row must carry one contiguous ink run
+                // through the pair's x-span that continues beyond it
+                // on both sides — the staff line leaving the head.
+                let (ux0, ux1) = (a.x0.min(b.x0), a.x1.max(b.x1));
+                let centre = (ux0 + ux1) / 2;
+                for y in top.y1 + 1..bot.y0 {
+                    if y < 0 || y >= h as i32 {
+                        continue;
+                    }
+                    let row = y as usize * w;
+                    let mut x = centre;
+                    while x >= 0 && sealed[row + x as usize] {
+                        x -= 1;
+                    }
+                    if x > ux0 - run_margin {
+                        continue 'pair;
+                    }
+                    let mut x = centre;
+                    while x < w as i32 && sealed[row + x as usize] {
+                        x += 1;
+                    }
+                    if x < ux1 + run_margin {
+                        continue 'pair;
+                    }
+                }
+                merge = Some((i, j));
+                break 'pair;
+            }
+        }
+        let Some((i, j)) = merge else {
+            return holes;
+        };
+        let b = holes.swap_remove(j);
+        let a = holes.swap_remove(i);
+        let mut pixels = a.pixels;
+        pixels.extend(b.pixels);
+        let n = pixels.len() as f32;
+        let (sum_x, sum_y) = pixels
+            .iter()
+            .fold((0.0_f32, 0.0_f32), |(sx, sy), &(x, y)| {
+                (sx + x as f32, sy + y as f32)
+            });
+        holes.push(Hole {
+            cx: sum_x / n,
+            cy: sum_y / n,
+            x0: a.x0.min(b.x0),
+            y0: a.y0.min(b.y0),
+            x1: a.x1.max(b.x1),
+            y1: a.y1.max(b.y1),
+            area: a.area + b.area,
+            pixels,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1053,6 +1160,36 @@ mod tests {
         let (cx, cy) = objects[0].centroid();
         assert!((cx - 70.0).abs() < 1.5, "centroid x {cx} in canvas space");
         assert!((cy - 20.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_ring_on_a_line_crossing_its_interior_is_one_head() {
+        // Engravings often run the staff line straight through a
+        // hollow head's interior, splitting its white into two lobes.
+        // The ring is still ONE notehead: detection must rejoin the
+        // lobes (the gap between them is line-thick ink that
+        // continues past the ring on both sides — staff-line
+        // evidence) and place a single hollow head at the ring's
+        // centre. Missing it is the user's "half notes with a line
+        // through them aren't picked up"; emitting both lobes as
+        // separate heads is the same defect picked up wrong.
+        let mut canvas = RgbaImage::from_pixel(240, 60, PAPER);
+        staff_lines(&mut canvas);
+        fill_ellipse(&mut canvas, 120.0, 34.0, 5.0, 3.5);
+        clear_ellipse(&mut canvas, 120.0, 34.0, 2.5, 1.6);
+        // The clear wiped the line inside the interior; redraw the
+        // crossing, as an engraving that runs lines through hollow
+        // heads leaves it.
+        fill_rect(&mut canvas, 118, 34, 122, 34);
+        let (_objects, heads) = extract_objects(&canvas, Region { x: 0, y: 0, w: 240, h: 60 }, 8.0, &[], 32.0);
+        let hollows: Vec<_> = heads.iter().filter(|h| h.kind == HeadKind::Hollow).collect();
+        assert_eq!(hollows.len(), 1, "one merged head, got {heads:?}");
+        assert!(
+            (hollows[0].cy - 34.0).abs() < 1.5,
+            "centred on the ring, not on a lobe: {}",
+            hollows[0].cy
+        );
+        assert!((hollows[0].cx - 120.0).abs() < 2.0);
     }
 
     #[test]

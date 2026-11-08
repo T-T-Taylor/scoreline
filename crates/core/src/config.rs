@@ -217,19 +217,16 @@ impl Theme {
 }
 
 impl Default for Theme {
-    /// Default dark theme: near-black background, vibrant per-track colors.
+    /// Default dark theme: near-black background, one accent color
+    /// shared by every track — both hands of a piano score highlight
+    /// in the same color (per-hand colors are a per-video choice:
+    /// list more colors in `note_colors` and tracks cycle through
+    /// them).
     fn default() -> Self {
         let hex = |s: &str| parse_hex_color(s).unwrap();
         Self {
             background: hex("#0E0E13"),
-            note_colors: vec![
-                hex("#41D1A7"), // mint green
-                hex("#43B7FF"), // sky blue
-                hex("#F857A6"), // pink
-                hex("#B085FF"), // violet
-                hex("#FFC94B"), // amber
-                hex("#FF6E4A"), // coral
-            ],
+            note_colors: vec![hex("#41D1A7")], // mint green, all tracks
             active_color: Color::WHITE,
             grid_color: hex("#26262F"),
         }
@@ -349,6 +346,21 @@ mod tests {
         let first = theme.track_color(0);
         let seventh = theme.track_color(6);
         assert_eq!(first, seventh, "6 defined colors must cycle on track 6");
+    }
+
+    #[test]
+    fn every_track_shares_the_single_default_accent() {
+        // Both hands of a piano score highlight in one color by
+        // default — the per-staff rainbow read as noise.
+        let theme = Theme::default();
+        let accent = theme.track_color(0);
+        for track in [1_u16, 2, 16, 17] {
+            assert_eq!(
+                theme.track_color(track),
+                accent,
+                "track {track} must share the accent"
+            );
+        }
     }
 
     #[test]

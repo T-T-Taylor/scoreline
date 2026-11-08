@@ -149,6 +149,22 @@ pub struct AlignedTimeline {
     /// [`AlignedTimeline::new`].
     #[serde(default)]
     max_note_duration: f64,
+
+    /// The alignment's own score-time → audio-time mapping: one audio
+    /// second per score frame, on the frame clock the chroma extractor
+    /// actually ran at. Consumers (the sheet scroll) must prefer this
+    /// over re-deriving a clock from `warp_path` + `audio_duration` —
+    /// a re-derived hop differs by the extractor's tail padding and
+    /// desyncs the scroll from the highlights it indexes. Empty when
+    /// the timeline was built without a warp (then re-deriving is all
+    /// a consumer can do).
+    #[serde(default)]
+    pub score_to_audio: Vec<f64>,
+    /// The score-frame grid's hop in seconds — the clock
+    /// [`AlignedTimeline::audio_at_score`] indexes `score_to_audio`
+    /// by. 0.0 when the map is absent.
+    #[serde(default)]
+    pub score_hop_time: f64,
 }
 
 impl AlignedTimeline {
@@ -175,7 +191,33 @@ impl AlignedTimeline {
             sample_rate,
             warp_path,
             max_note_duration,
+            score_to_audio: Vec::new(),
+            score_hop_time: 0.0,
         }
+    }
+
+    /// Attaches the alignment's score→audio map (one audio-second
+    /// value per score frame, on the extractor's own hop clock). The
+    /// warp is the authority; this is the same mapping the note
+    /// windows were built with, so scroll and highlights agree by
+    /// construction.
+    pub fn with_score_map(mut self, score_to_audio: Vec<f64>, score_hop_time: f64) -> Self {
+        self.score_to_audio = score_to_audio;
+        self.score_hop_time = score_hop_time;
+        self
+    }
+
+    /// Audio time a score instant maps to, through the alignment's
+    /// own warp mapping. `None` without one — the consumer must then
+    /// derive a mapping from `warp_path` (and accept the derived
+    /// clock's skew).
+    pub fn audio_at_score(&self, score_time: f64) -> Option<f64> {
+        if self.score_to_audio.is_empty() || self.score_hop_time <= 0.0 {
+            return None;
+        }
+        let frame = ((score_time / self.score_hop_time).round() as usize)
+            .min(self.score_to_audio.len() - 1);
+        Some(self.score_to_audio[frame])
     }
 
     /// All notes sounding at audio time `t` (`audio_start <= t < audio_end`).

@@ -2,12 +2,15 @@
 //!
 //! The chain is two piecewise-linear maps composed:
 //!
-//! * **alignment warp** — score seconds → audio seconds. The warp path
-//!   `(score_frame, audio_frame)` from DTW is the authority here: it
-//!   covers rest-only measures and held-note spans where no note
-//!   anchors exist, and it carries the artist's rubato. One lookup
-//!   table per score frame; ±1 frame of resolution (≈10 ms) is far
-//!   below what the eye can track.
+//! * **alignment warp** — score seconds → audio seconds. The
+//!   alignment exports the mapping its note windows were built with
+//!   (score frame → audio seconds, on the extractor's own frame
+//!   clock); that is the authority. It covers rest-only measures and
+//!   held-note spans where no note anchors exist, and it carries the
+//!   artist's rubato — and because it is the *same* mapping the
+//!   highlights use, the playhead cannot trail or outrun the lights.
+//!   Hand-built timelines without a map derive one from the warp path
+//!   on a duration-per-frame clock (test fidelity only).
 //! * **measure boxes** — strip x → score seconds. Each box carries its
 //!   score-time window (the strip builder derives it from the merged
 //!   measure spans), so a box's left edge is a knot at its segment's
@@ -47,9 +50,35 @@ impl ScrollMap {
     /// A timeline without a warp path falls back to a global tempo
     /// ratio, mapping score time → audio time by one linear stretch.
     pub fn build(boxes: &[MeasureBox], timeline: &AlignedTimeline) -> ScrollMap {
-        // Score frame → audio frame lookup from the warp path. The hop
-        // is derived from the path itself so the map never needs to
-        // know the chroma config: ±1 frame (~10 ms) is invisible here.
+        Self::build_with_anchors(boxes, timeline, &[])
+    }
+
+    /// Builds the map with detection-proven interior anchors: strip
+    /// positions of noteheads the pixel detector found, each paired
+    /// with the audio moment its note sounds. Between box edges the
+    /// printed notes do not sit at linear beat fractions (engraving
+    /// spaces by context, and a box's left edge starts at the barline
+    /// while its first head sits past the clef and key signature), so
+    /// a purely linear sweep reaches each printed head at the wrong
+    /// moment — lights run ahead of the playhead, then the scroll
+    /// races to catch up. Anchors put the playhead on each proven
+    /// head exactly when that note sounds; predictions are excluded
+    /// (their x is the linear fraction itself, unproven against ink).
+    pub fn build_with_anchors(
+        boxes: &[MeasureBox],
+        timeline: &AlignedTimeline,
+        anchors: &[ScrollKnot],
+    ) -> ScrollMap {
+        // Score time → audio time. The alignment exports the mapping
+        // its own note windows were built with — on the extractor's
+        // frame clock — and that is authoritative: deriving a hop from
+        // the path and audio_duration disagrees with it (tail padding
+        // alone skews the clock several percent), and a playhead on
+        // the wrong clock trails notes that have already lit.
+        //
+        // Without the exported map (hand-built timelines), derive a
+        // hop from the path itself so the map never needs to know the
+        // chroma config: ±1 frame (~10 ms) is invisible there.
         let max_audio = timeline
             .warp_path
             .iter()
@@ -68,7 +97,7 @@ impl ScrollMap {
             .max()
             .unwrap_or(0);
         let mut audio_at: Vec<f64> = Vec::new();
-        if hop > 0.0 {
+        if hop > 0.0 && timeline.audio_at_score(0.0).is_none() {
             audio_at.resize(max_score + 1, f64::NAN);
             for &(score, audio) in &timeline.warp_path {
                 let time = audio as f64 * hop;
@@ -89,8 +118,7 @@ impl ScrollMap {
             }
         }
 
-        // Score time → audio time: exact through the warp table, else
-        // one global stretch (score duration → audio duration).
+        // Else one global stretch (score duration → audio duration).
         let score_duration = boxes
             .last()
             .map_or(0.0, |box_| box_.score_end.max(box_.score_start));
@@ -100,6 +128,9 @@ impl ScrollMap {
             1.0
         };
         let audio_time_of = |score_time: f64| -> f64 {
+            if let Some(time) = timeline.audio_at_score(score_time) {
+                return time;
+            }
             if !audio_at.is_empty() && hop > 0.0 {
                 let frame = ((score_time / hop).round() as usize).min(audio_at.len() - 1);
                 audio_at[frame]
@@ -112,22 +143,54 @@ impl ScrollMap {
         // final end anchor at the last box's right edge so the strip
         // rests after playing out, not at the final barline. Audio
         // times are clipped monotone so lerp stays a function.
-        let mut knots: Vec<ScrollKnot> = Vec::with_capacity(boxes.len() + 1);
+        let mut edges: Vec<ScrollKnot> = Vec::with_capacity(boxes.len() + 1);
         let mut last_time = 0.0_f64;
         for measure_box in boxes {
             let time = audio_time_of(measure_box.score_start).max(last_time);
             last_time = time;
-            knots.push(ScrollKnot {
+            edges.push(ScrollKnot {
                 time,
                 x: measure_box.x0,
             });
         }
         if let Some(last_box) = boxes.last() {
             let time = audio_time_of(last_box.score_end).max(last_time);
-            knots.push(ScrollKnot {
+            edges.push(ScrollKnot {
                 time,
                 x: last_box.x1,
             });
+        }
+
+        // Merge box edges with the detection anchors and enforce
+        // monotonicity in both axes. Within a ~frame-wide window the
+        // furthest x wins: a first-beat anchor sits well past its
+        // box's left edge (which is at the barline, before the clef
+        // and key signature), and keeping both would scroll those
+        // pixels in zero time. Anchors that do not advance x (an
+        // onset whose printed head is shared with an earlier one) are
+        // dropped — there is no better position the print can offer.
+        let mut candidates: Vec<ScrollKnot> = Vec::with_capacity(edges.len() + anchors.len());
+        candidates.extend_from_slice(&edges);
+        candidates.extend_from_slice(anchors);
+        candidates
+            .sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
+        const MERGE_WINDOW_S: f64 = 0.025;
+        const MIN_STEP_PX: f32 = 0.5;
+        let mut knots: Vec<ScrollKnot> = Vec::with_capacity(candidates.len());
+        for knot in candidates {
+            let Some(last) = knots.last_mut() else {
+                knots.push(knot);
+                continue;
+            };
+            if knot.x <= last.x + MIN_STEP_PX {
+                continue;
+            }
+            if knot.time - last.time < MERGE_WINDOW_S {
+                // Near-simultaneous: keep the furthest position.
+                *last = knot;
+            } else {
+                knots.push(knot);
+            }
         }
         ScrollMap { knots }
     }
@@ -274,6 +337,131 @@ mod tests {
             assert!(knot.time >= last, "knots must not go backward: {knot:?}");
             last = knot.time;
         }
+    }
+
+    #[test]
+    fn knots_follow_the_alignments_own_frame_clock() {
+        // The alignment's extractor clock (here 11.61 ms per frame,
+        // 512/44100) differs from the clock a path re-derivation
+        // computes (audio_duration / max audio frame = 8.0 / 800 =
+        // 10 ms). The exported score map is authoritative: a knot at
+        // score 2.0s must land on the map's answer (frame 172 ≈
+        // 1.997s), not the re-derived clock's (frame 200 = 2.0s on a
+        // hop that also converts audio frames wrong). A playhead on
+        // the wrong clock trailed the highlights by a quarter second
+        // — measures lit before the scroll reached them, and the
+        // scroll sped through the next box to catch up.
+        let hop = 512.0 / 44_100.0;
+        let warp: Vec<(usize, usize)> = (0..800)
+            .map(|frame| (frame * 689 / 800, frame))
+            .collect();
+        let score_to_audio: Vec<f64> = (0..=689)
+            .map(|frame| frame as f64 * hop)
+            .collect();
+        let timeline =
+            AlignedTimeline::new(Vec::new(), 9.288, 44_100, warp)
+                .with_score_map(score_to_audio, hop);
+        let measures = vec![
+            box_at(0, 0.0, 100.0, 0.0, 1.0),
+            box_at(1, 100.0, 200.0, 1.0, 2.0),
+        ];
+        let map = ScrollMap::build(&measures, &timeline);
+
+        // Score 1.0s → frame round(1.0/0.011610) = 86 → 86 × hop =
+        // 0.9985s. The re-derived clock would answer 800/800-grid
+        // frames: (1.0/0.01 → frame 100) → 100 × 0.01 = 1.0s — close
+        // here by construction, but the second knot exposes it:
+        let knot1 = map.knots[1].time;
+        let expected1 = 86.0 * hop;
+        assert!(
+            (knot1 - expected1).abs() < 1e-9,
+            "knot must sit on the extractor clock: {knot1} vs {expected1}"
+        );
+        // Score 2.0s → frame 172 → 1.99696s on the extractor clock;
+        // the re-derived table put this at 2.0s (a 3ms error here, a
+        // quarter-second one on the real score's longer clock).
+        let knot2 = map.knots[2].time;
+        assert!(
+            (knot2 - 172.0 * hop).abs() < 1e-9,
+            "second knot on the extractor clock too: {knot2}"
+        );
+    }
+
+    #[test]
+    fn anchors_put_the_playhead_on_printed_heads_at_sound_time() {
+        // One 400px box spanning score 0-4s. A head the detector found
+        // sits 200px in — but it is the SECOND beat (score 2s), not
+        // the linear midpoint's time... on a linear sweep it would be
+        // reached at the same moment here; the anchor's real job is
+        // visible with a second, LATER-sounding head before it in x:
+        // the print placed an early-sounding note far right (engraving
+        // spacing), so linear time↔x disagrees with the print.
+        let measures = vec![box_at(0, 0.0, 400.0, 0.0, 4.0)];
+        let timeline = identity_timeline(4);
+        // Head at x=350 sounds at 1.0s; head at x=100 sounds at 3.0s.
+        let anchors = vec![
+            ScrollKnot { time: 1.0, x: 350.0 },
+            ScrollKnot { time: 3.0, x: 100.0 },
+        ];
+        let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
+
+        // At 1.0s the playhead is ON the first head; the linear map
+        // would put it at x=100.
+        assert_eq!(map.x_at(1.0), 350.0);
+        // The reversed head (x=100 at t=3.0) cannot rewind the scroll
+        // and is dropped; the playhead continues toward the box end.
+        assert_eq!(map.x_at(3.0), 400.0);
+        let knots = map.knots();
+        assert!(
+            knots.windows(2).all(|pair| pair[0].x < pair[1].x && pair[0].time <= pair[1].time),
+            "knots must advance in both x and time: {knots:?}"
+        );
+    }
+
+    #[test]
+    fn first_beat_anchor_replaces_its_box_edge_not_double_booked() {
+        // A first beat at score 0 sounds at 0 with its head 160px past
+        // the box's left edge (the edge sits at the barline, before
+        // clef + key signature). The anchor must replace the edge —
+        // keeping both would scroll 160px in zero time, a visible
+        // twitch at the measure start.
+        let measures = vec![
+            box_at(0, 0.0, 400.0, 0.0, 4.0),
+            box_at(1, 400.0, 800.0, 4.0, 8.0),
+        ];
+        let timeline = identity_timeline(8);
+        let anchors = vec![ScrollKnot { time: 4.0, x: 560.0 }];
+        let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
+        let knots = map.knots();
+        // No zero-duration segments anywhere.
+        assert!(
+            knots.windows(2).all(|pair| pair[1].time > pair[0].time),
+            "zero-duration knot pair: {knots:?}"
+        );
+        // The m1 anchor won the tie over the m1 left edge.
+        assert!(
+            knots.iter().any(|knot| knot.time == 4.0 && knot.x == 560.0),
+            "anchor must survive the merge: {knots:?}"
+        );
+    }
+
+    #[test]
+    fn anchors_without_x_advance_are_dropped() {
+        // Two onsets sharing one printed head (a repeated note
+        // engraved once): the second anchor cannot move the playhead
+        // and is dropped rather than stalling the scroll.
+        let measures = vec![box_at(0, 0.0, 400.0, 0.0, 4.0)];
+        let timeline = identity_timeline(4);
+        let anchors = vec![
+            ScrollKnot { time: 1.0, x: 200.0 },
+            ScrollKnot { time: 2.0, x: 200.25 },
+        ];
+        let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
+        assert!(
+            !map.knots().iter().any(|knot| knot.time == 2.0),
+            "stalled anchor must be dropped: {:?}",
+            map.knots()
+        );
     }
 
     #[test]

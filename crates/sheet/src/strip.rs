@@ -262,10 +262,12 @@ const CHORD_WINDOW_SPACES: f32 = 1.2;
 
 /// Chord-completion guards and recolor scale, in staff spaces. The
 /// completion only fires when a lit chord-mate sits within 3.5
-/// spaces of the prediction (about an octave — same-chord plausibly
-/// close); beyond that the "mate" is on another staff or wrong and
-/// forcing a recolor would paint garbage. The forced recolor gathers
-/// the canvas ink inside a head-scale ellipse at the prediction.
+/// spaces of the prediction on the same staff (about an octave —
+/// same-chord plausibly close); on the *other* staff a mate is this
+/// chord's other hand and always plausible — the shape gate on the
+/// gathered ink is what keeps the recolor honest. The forced recolor
+/// gathers the canvas ink inside a head-scale ellipse at the
+/// prediction.
 const CHORD_GUARD_Y_SPACES: f32 = 3.5;
 const CHORD_HALF_WIDTH_SPACES: f32 = 0.95;
 const CHORD_HALF_HEIGHT_SPACES: f32 = 0.8;
@@ -789,13 +791,22 @@ pub fn build_strip(
             continue;
         }
         // The chord's lit members: (spot y, spot x) — the vouching
-        // anchors a completion may attach to.
-        let anchors: Vec<(f32, f32)> = members
+        // anchors a completion may attach to. The track rides along:
+        // a piano chord's members span the two staves, and
+        // completion must cross between them — the printed chord's
+        // x aligns across staves even though its rows do not.
+        let anchors: Vec<(f32, f32, u16)> = members
             .iter()
             .filter_map(|&index| {
                 let spot = notes[index].as_ref()?;
                 matches!(spot.origin, NoteSpotOrigin::HeadInk | NoteSpotOrigin::SnappedInk)
-                    .then(|| (spot.y, spot.x))
+                    .then(|| {
+                        (
+                            spot.y,
+                            spot.x,
+                            score.notes.get(index).map_or(0, |n| n.track),
+                        )
+                    })
             })
             .collect();
         if anchors.is_empty() {
@@ -842,8 +853,16 @@ pub fn build_strip(
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .expect("anchors checked non-empty");
-            let (mate_y, mate_x) = nearest;
-            if (py - mate_y).abs() > space * CHORD_GUARD_Y_SPACES {
+            let (mate_y, mate_x, mate_track) = nearest;
+            // The guard only rules out same-staff strangers (beyond
+            // an octave the "mate" is wrong). A mate on the other
+            // staff is this chord's other hand — the group shares
+            // one onset by construction, and the shape gate below
+            // keeps whatever ink gets gathered honest.
+            let member_track = score.notes.get(index).map_or(0, |n| n.track);
+            if mate_track == member_track
+                && (py - mate_y).abs() > space * CHORD_GUARD_Y_SPACES
+            {
                 continue;
             }
             let band = note_band[index];
@@ -1133,9 +1152,13 @@ fn snap_spot_to_ink(
 /// Chord completion's force step: gathers the canvas ink inside a
 /// head-scale ellipse at the prediction and returns it as the spot's
 /// recolor pixels. No detection gates left to fail — the chord's lit
-/// mates vouch for the position — but a spot with no ink there (the
-/// prediction off every notehead) returns empty pixels and the
-/// caller keeps the prediction box.
+/// mates vouch for the position — but the gathered ink must still be
+/// head-*shaped* ([`head_ink_shape`]): completion vouches for a
+/// position, not for any ink that happens to sit there. Ink that
+/// fails the shape gate (a beam, a stem, a ledger line, an
+/// accidental) returns empty pixels and the caller keeps the
+/// prediction box — the member stays dark rather than recoloring
+/// notation that is not a notehead.
 fn chord_force_ink(canvas: &RgbaImage, x: f32, y: f32, space: f32) -> SnappedSpot {
     let half_w = space * CHORD_HALF_WIDTH_SPACES;
     let half_h = space * CHORD_HALF_HEIGHT_SPACES;
@@ -1171,6 +1194,15 @@ fn chord_force_ink(canvas: &RgbaImage, x: f32, y: f32, space: f32) -> SnappedSpo
             }
         }
     }
+    if !head_ink_shape(&pixels, space) {
+        return SnappedSpot {
+            x,
+            y,
+            half_w,
+            half_h,
+            pixels: Vec::new(),
+        };
+    }
     SnappedSpot {
         x,
         y,
@@ -1178,6 +1210,34 @@ fn chord_force_ink(canvas: &RgbaImage, x: f32, y: f32, space: f32) -> SnappedSpo
         half_h,
         pixels,
     }
+}
+
+/// Shape gate for forced recolor ink: does the gathered ink have a
+/// notehead's proportions? A head is a ~1.3 × 1.0 staff-space slanted
+/// blob; a beam is a thin diagonal, a stem a narrow column, a ledger
+/// line a long low bar, an accidental a narrow stroke — each fails at
+/// least one bound, and lighting any of them is the "coloring things
+/// that are not notes" defect. Chord completion vouches for a
+/// position, not for whatever ink happens to sit there.
+fn head_ink_shape(pixels: &[(i32, i32)], space: f32) -> bool {
+    if pixels.is_empty() {
+        return false;
+    }
+    let (mut min_x, mut min_y) = (i32::MAX, i32::MAX);
+    let (mut max_x, mut max_y) = (i32::MIN, i32::MIN);
+    for &(x, y) in pixels {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let width = (max_x - min_x + 1) as f32 / space;
+    let height = (max_y - min_y + 1) as f32 / space;
+    // Ink bulk within the bounding box: heads are solid blobs, thin
+    // strokes (beams, lines, stems) fill little of theirs.
+    let fill = pixels.len() as f32
+        / ((max_x - min_x + 1) as f32 * (max_y - min_y + 1) as f32);
+    width >= 0.7 && height >= 0.5 && fill >= 0.45
 }
 
 /// Crops a horizontal band of rows out of a page image.
@@ -1579,14 +1639,16 @@ mod tests {
     }
 
     #[test]
-    fn a_lit_chord_mate_completes_an_undetected_note() {
+    fn a_chord_member_on_coreless_bar_ink_stays_dark() {
         // A beat-0 chord: one mate's head prints and detection finds
-        // it; the other's ink is a flat bar — head-scale but coreless,
-        // invisible to every detection gate. Chord completion must
-        // light it anyway at the lit mate's x: the tight re-detection
-        // finds nothing (the bar passes no gate), so the force step
-        // gathers the bar's ink by membership and the spot recolors
-        // it as ChordInk. Half-lit chords are the defect this kills.
+        // it; the other's ink is a flat bar — head-scale in width but
+        // coreless and only a third of a space tall, invisible to
+        // every detection gate AND to the completion shape gate (a
+        // beam-like sliver, not a notehead). The lit mate no longer
+        // drags gate-refused ink along: completion vouches for a
+        // position, not for whatever ink sits there, and recoloring
+        // the bar is the "coloring things that are not notes" defect.
+        // The bar note stays dark; the chord's proven head lights.
         let mut image = staff_page();
         {
             let mut canvas = RgbaImage::from_raw(image.width, image.height, image.rgba.clone())
@@ -1633,20 +1695,24 @@ mod tests {
         let mate = strip.notes[0].as_ref().expect("mate placed");
         assert_eq!(mate.origin, NoteSpotOrigin::HeadInk, "the lit mate");
         let spot = strip.notes[1].as_ref().expect("bar note placed");
-        assert_eq!(spot.origin, NoteSpotOrigin::ChordInk);
-        assert!(!spot.pixels.is_empty(), "the bar's ink rides along");
-        assert_eq!(strip.chord_completed, 1);
+        assert_eq!(
+            spot.origin,
+            NoteSpotOrigin::Prediction,
+            "bar ink is not a head and stays dark"
+        );
+        assert!(spot.pixels.is_empty(), "no ink rides along unproven");
+        assert_eq!(strip.chord_completed, 0);
         assert_eq!(strip.heads_matched, 1);
     }
 
     #[test]
-    fn a_chord_member_riding_a_mates_spot_is_completed_too() {
+    fn a_chord_member_on_unproven_ink_stays_dark_even_with_a_lit_mate() {
         // A stacked chord: the upper member's own ink is a coreless
-        // bar detection refuses, and its prediction still sits close
-        // enough that the snap grabs the *lower* member's head — two
-        // notes, one spot. Completion must re-run for the rider too:
-        // at its own pitch row the bar's ink gathers by membership,
-        // and both printed heads light.
+        // bar detection refuses, and completion re-runs for it at its
+        // own pitch row — but the ink there fails the shape gate (a
+        // 3px-tall bar is a beam sliver, not a head), so no ChordInk
+        // is minted. The member stays dark: the chord's proven head
+        // lights, and no notation outside real head ink recolors.
         let mut image = staff_page();
         {
             let mut canvas = RgbaImage::from_raw(image.width, image.height, image.rgba.clone())
@@ -1692,18 +1758,37 @@ mod tests {
         let strip = build_strip(&score, 1).expect("fixture builds");
         let low = strip.notes[0].as_ref().expect("low member placed");
         assert_eq!(low.origin, NoteSpotOrigin::HeadInk);
-        let rider = strip.notes[1].as_ref().expect("rider placed");
+        let upper = strip.notes[1].as_ref().expect("upper member placed");
         assert_eq!(
-            rider.origin, NoteSpotOrigin::ChordInk,
-            "the rider was completed onto its own ink"
+            upper.origin, NoteSpotOrigin::Prediction,
+            "no ChordInk minted from gate-refused ink"
         );
         assert!(
-            (rider.y - 35.0).abs() < 2.0,
-            "the rider recolors at its own pitch row, not the mate's: {}",
-            rider.y
+            upper.pixels.is_empty(),
+            "an unlit member carries no ink to recolor"
         );
-        assert!(!rider.pixels.is_empty());
-        assert_eq!(strip.chord_completed, 1);
+        assert_eq!(strip.chord_completed, 0);
+    }
+
+    #[test]
+    fn completion_rejects_beam_shaped_ink() {
+        // The shape gate's direct fixture: a long, thin diagonal-ish
+        // bar (a beam) crossing the completion ellipse gathers ink
+        // that is head-scale in width but a fraction of a space tall —
+        // exactly the "colored something that is not a note" shape.
+        // head_ink_shape must refuse it while a real head passes.
+        let beam: Vec<(i32, i32)> = (0..16)
+            .flat_map(|dx| (0..2).map(move |dy| (dx, dy * 4 + (dx / 5))))
+            .collect();
+        let head: Vec<(i32, i32)> = (0..12)
+            .flat_map(|dx: i32| {
+                let h = 4 + (2 * dx).abs() / 3;
+                (0..h).map(move |dy| (dx, dy + (4 - h.min(4)) / 2))
+            })
+            .collect();
+        let space = 10.0_f32;
+        assert!(!head_ink_shape(&beam, space), "a beam is not a head");
+        assert!(head_ink_shape(&head, space), "a head passes");
     }
 
     #[test]

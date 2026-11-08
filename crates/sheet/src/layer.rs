@@ -15,7 +15,7 @@ use scoreline_core::{AlignedTimeline, Color, Rect, RenderConfig};
 use scoreline_pdf_input::TranscribedScore;
 
 use crate::scroll::{ScrollKnot, ScrollMap};
-use crate::strip::{build_strip, NoteSpot, SheetError, SheetStrip};
+use crate::strip::{build_strip, NoteSpot, NoteSpotOrigin, SheetError, SheetStrip};
 
 /// Fraction of the band's width the playhead sits at. One third from
 /// the left: two thirds of the band ahead of the music, one third
@@ -55,23 +55,17 @@ struct Highlight {
 /// gates per-row pixel work. A spot with head pixels recolors by
 /// exact membership — the screen pixel maps to a strip pixel, and
 /// only pixels that ARE the head's ink recolor. A spot without them
-/// (snap fallback) recolors the inscribed ellipse — a notehead blob,
-/// not the staff lines and stems a full rectangle would swallow.
+/// (an unproven prediction) does not light at all: there is no ink
+/// to recolor, and painting the ellipse would color whatever
+/// notation — a key signature, a beam — happens to sit there.
 #[derive(Debug, Clone)]
 struct ActiveBox {
     x0: f32,
     x1: f32,
     y0: f32,
     y1: f32,
-    /// Ellipse centre, screen space.
-    cx: f32,
-    cy: f32,
-    /// Ellipse radii, screen space (always ≥ half a pixel).
-    rx: f32,
-    ry: f32,
     /// The head's ink, encoded `(strip_row * strip_width + strip_col)`
-    /// and sorted — binary-search membership per screen pixel. Empty
-    /// for fallback spots, which recolor the ellipse.
+    /// and sorted — binary-search membership per screen pixel.
     pixels: Vec<i64>,
     color: Color,
 }
@@ -100,7 +94,6 @@ impl SheetLayer {
         staves_per_system: usize,
     ) -> Result<SheetLayer, SheetError> {
         let strip = build_strip(score, staves_per_system)?;
-        let scroll = ScrollMap::build(&strip.measures, timeline);
 
         // (score_start, pitch, track) → sheet row.
         let mut spot_of: std::collections::HashMap<(u64, u8, u16), usize> =
@@ -112,12 +105,52 @@ impl SheetLayer {
             );
         }
 
+        // Interior scroll anchors: detection-proven head positions
+        // (head ink, ink-snapped spots, or shape-gated chord
+        // completions — all riding printed ink) paired with the moment
+        // their note sounds. Predictions are excluded — their x is the
+        // linear beat fraction itself, the very assumption the anchors
+        // exist to replace.
+        let anchors: Vec<ScrollKnot> = timeline
+            .notes
+            .iter()
+            .filter_map(|aligned| {
+                let index = spot_of
+                    .get(&(
+                        aligned.score_start.to_bits(),
+                        aligned.pitch,
+                        aligned.track,
+                    ))?;
+                let spot = strip.notes.get(*index)?.as_ref()?;
+                match spot.origin {
+                    NoteSpotOrigin::HeadInk
+                    | NoteSpotOrigin::SnappedInk
+                    | NoteSpotOrigin::ChordInk => Some(ScrollKnot {
+                        time: aligned.audio_start,
+                        x: spot.x,
+                    }),
+                    NoteSpotOrigin::Prediction => None,
+                }
+            })
+            .collect();
+        let scroll = ScrollMap::build_with_anchors(&strip.measures, timeline, &anchors);
+
         let mut highlights = Vec::with_capacity(timeline.notes.len());
         let mut max_window = 0.0_f64;
         for aligned in &timeline.notes {
             let key = (aligned.score_start.to_bits(), aligned.pitch, aligned.track);
             if let Some(index) = spot_of.get(&key) {
                 if let Some(Some(spot)) = strip.notes.get(*index) {
+                    // Only proven notehead ink lights: a pixel-less
+                    // prediction has no ink of its own, and recoloring
+                    // by region would paint whatever notation sits at
+                    // the guessed position — key signatures, beams,
+                    // empty staff. Unproven notes stay dark (the chord
+                    // rule is served by completion minting shape-proven
+                    // ink upstream, not by lighting guesses here).
+                    if spot.pixels.is_empty() {
+                        continue;
+                    }
                     // A window shorter than a rendered video frame can
                     // fall between frame times and never light up.
                     // Very short notes get a floor of three 30fps
@@ -222,10 +255,6 @@ impl SheetLayer {
                 x1,
                 y0,
                 y1,
-                cx: (x0 + x1) * 0.5,
-                cy: (y0 + y1) * 0.5,
-                rx: ((x1 - x0) * 0.5).max(0.5),
-                ry: ((y1 - y0) * 0.5).max(0.5),
                 pixels,
                 color: theme.track_color(spot.track),
             });
@@ -261,51 +290,50 @@ impl SheetLayer {
                     );
                     // Highlight: ink coverage drives the recolor, so
                     // anti-aliased noteheads keep their shape in the
-                    // accent color and the paper stays paper. A
-                    // head-matched spot recolors its exact pixels —
-                    // the screen pixel maps to a strip pixel and only
-                    // true head ink lights up, so neighbouring heads
-                    // and stems the box overlaps stay dark. Fallback
-                    // spots keep the elliptical region: a notehead
-                    // blob, not a full rectangle.
+                    // accent color and the paper stays paper. Every
+                    // spot here carries its own head pixels (the
+                    // layer build drops pixel-less predictions): the
+                    // screen pixel maps to a strip pixel and only
+                    // true head ink lights up, so neighbouring heads,
+                    // stems, and accidentals the box overlaps stay
+                    // dark.
                     for active_box in &row_boxes {
                         if (col as f32) >= active_box.x0.floor()
                             && (col as f32) < active_box.x1.ceil()
                         {
-                            if !active_box.pixels.is_empty() {
-                                // The screen pixel covers a small
-                                // rectangle of strip pixels (one per
-                                // axis, rounded up). It recolors when
-                                // ANY strip pixel under it is the
-                                // head's ink — at 1:1 one pixel, at
-                                // the usual 0.8× band scale a 2×2
-                                // block, in shrunken test canvases
-                                // more.
-                                let mut hit = false;
-                                for drow in 0..footprint {
-                                    for dcol in 0..footprint {
-                                        let key = i64::from(strip_row + drow as u32)
-                                            * strip_w
-                                            + strip_col
-                                            + dcol;
-                                        if active_box.pixels.binary_search(&key).is_ok() {
-                                            hit = true;
-                                            break;
-                                        }
-                                    }
-                                    if hit {
+                            // Hard gate: no proven pixels, no
+                            // recolor. (The layer build already drops
+                            // pixel-less predictions; this keeps the
+                            // invariant local.)
+                            if active_box.pixels.is_empty() {
+                                continue;
+                            }
+                            // The screen pixel covers a small
+                            // rectangle of strip pixels (one per
+                            // axis, rounded up). It recolors when
+                            // ANY strip pixel under it is the
+                            // head's ink — at 1:1 one pixel, at
+                            // the usual 0.8× band scale a 2×2
+                            // block, in shrunken test canvases
+                            // more.
+                            let mut hit = false;
+                            for drow in 0..footprint {
+                                for dcol in 0..footprint {
+                                    let key = i64::from(strip_row + drow as u32)
+                                        * strip_w
+                                        + strip_col
+                                        + dcol;
+                                    if active_box.pixels.binary_search(&key).is_ok() {
+                                        hit = true;
                                         break;
                                     }
                                 }
-                                if !hit {
-                                    continue;
+                                if hit {
+                                    break;
                                 }
-                            } else {
-                                let dx = (col as f32 - active_box.cx) / active_box.rx;
-                                let dy = (row as f32 - active_box.cy) / active_box.ry;
-                                if dx * dx + dy * dy > 1.0 {
-                                    continue;
-                                }
+                            }
+                            if !hit {
+                                continue;
                             }
                             let coverage = 1.0 - r.min(g).min(b) as f32 / 255.0;
                             let accent = &active_box.color;

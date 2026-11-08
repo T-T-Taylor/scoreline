@@ -145,13 +145,25 @@ pub fn align(
         .map(|(audio_frame, score_frame)| (*score_frame, *audio_frame))
         .collect();
 
+    // The score→audio map the note windows were just built with, on
+    // the extractor's own hop clock. Exported so consumers (the sheet
+    // scroll) index the same mapping instead of re-deriving a clock
+    // from the path and audio_duration — a derived hop disagrees with
+    // this one and desyncs the playhead from the lights.
+    let score_to_audio: Vec<f64> = note_map
+        .audio_frames
+        .iter()
+        .map(|audio_frame| audio_frame * hop)
+        .collect();
+
     Ok(AlignmentResult {
         timeline: AlignedTimeline::new(
             aligned_notes,
             audio.audio_duration,
             audio.sample_rate,
             warp_path,
-        ),
+        )
+        .with_score_map(score_to_audio, hop),
         mean_path_cost: dtw.mean_cost,
     })
 }
