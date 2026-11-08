@@ -323,7 +323,7 @@ fn refine_note_timing(
         }
         // Curve anchors: locks always (they are proven local optima);
         // corrections only from onsets still making measurable progress.
-        let mut curve_knots: Vec<(f64, f64)> = Vec::new();
+        let mut curve_knots: Vec<(f64, f64, f64)> = Vec::new();
         let mut corrections_this_round = 0_usize;
         for (member, score_start, delta, base) in &knots {
             if delta.abs() > 1e-9 {
@@ -337,15 +337,21 @@ fn refine_note_timing(
                 last_corrected_base.insert(*member, *base);
                 corrections_this_round += 1;
             }
-            curve_knots.push((*score_start, *delta));
+            curve_knots.push((*score_start, *delta, aligned[*member].audio_start));
         }
         let any_correction = corrections_this_round > 0;
+
+        // Rhythm invariant before the curve: even proven-looking knots
+        // must not compress a beat into an instant (see
+        // `enforce_min_gaps`).
+        enforce_min_gaps(&mut curve_knots);
+        let curve: Vec<(f64, f64)> = curve_knots.iter().map(|&(s, d, _)| (s, d)).collect();
 
         // Re-time every note: correction at its own score start and
         // end (chord members share a start, so a chord moves whole;
         // ends ride the same curve so durations stretch honestly with
         // the local tempo).
-        let correction_at = correction_curve(curve_knots.clone());
+        let correction_at = correction_curve(curve.clone());
         for note in aligned.iter_mut() {
             note.audio_start += correction_at(note.score_start);
             note.audio_end = (note.audio_end + correction_at(note.score_end))
@@ -363,7 +369,7 @@ fn refine_note_timing(
         // The scroll's clock follows the same curve — one clock for
         // lights and playhead.
         if !score_to_audio.is_empty() {
-            apply_correction_curve(score_to_audio, &curve_knots, hop);
+            apply_correction_curve(score_to_audio, &curve, hop);
         }
         anchors += curve_knots.len();
         if !any_correction {
@@ -822,10 +828,14 @@ fn assign_onsets_to_attacks(
     audio_frames: &[[f32; 12]],
     hop: f64,
 ) -> Vec<(f64, f64)> {
-    /// Search reach around each group's current position (same scale
-    /// as the stage-1 shift grid).
+    /// Search reach around each group's current position — the same
+    /// ±0.5 s class as the stage-1 shift grid. The slope-constrained
+    /// warp caps local tempo at 2×, so gross crams are impossible at
+    /// the source; a wider reach lets a neighboring chord's loud
+    /// attack pull an onset across its neighbors (the measure-6
+    /// collapse: three onsets at 8.51 instead of 8.91/9.07/9.32).
     const SHIFT_STEP: usize = 4;
-    const SHIFT_REACH: i32 = 30;
+    const SHIFT_REACH: i32 = 12;
     /// Per second of deviation from the current position: moving onto
     /// the "wrong" nearby attack must cost more than staying.
     const DEVIATION_COST: f64 = 0.6;
@@ -954,11 +964,15 @@ fn assign_onsets_to_attacks(
         let mut match_by_j: std::collections::HashMap<usize, Cell> =
             std::collections::HashMap::new();
         for (j, cost) in &matches {
-            // prefix[j], not j-1: the previous group may have used the
-            // SAME attack. Piano attacks sound chords — oemer splits
-            // simultaneous notes across score beats, and players roll
-            // them — so two onsets may share one audible attack.
-            let base = prefix[*j].cost;
+            // prefix[j-1], not j: attacks are never shared. Distinct
+            // score starts are distinct musical onsets — pinning two of
+            // them to one audio instant flattens the score→audio map
+            // into a plateau (the playhead stalls, then jumps). The
+            // cases sharing once covered don't need it: chord members
+            // split across beats share an exact score_start, so they
+            // are one group already, and a rolled chord spreads wide
+            // enough to mint its own merged peak per note.
+            let base = if *j == 0 { 0.0 } else { prefix[*j - 1].cost };
             let cell = Cell {
                 cost: cost + base,
                 decision: Some(*j),
@@ -994,7 +1008,7 @@ fn assign_onsets_to_attacks(
     }
 
     // Reconstruct: start from the best final state, walk back.
-    let mut knots: Vec<(f64, f64)> = Vec::new();
+    let mut knots: Vec<(f64, f64, f64)> = Vec::new();
     let final_cell = back
         .last()
         .expect("groups non-empty")
@@ -1018,12 +1032,43 @@ fn assign_onsets_to_attacks(
             // the knot (for a small δ) leaves the group unpinned, and
             // the curve's interpolation between its neighbors then
             // drags it off the very attack it matched.
-            knots.push((groups[g].0, attack_t - start));
+            knots.push((groups[g].0, attack_t - start, attack_t));
         }
         k = cell.prev_k;
     }
+    enforce_min_gaps(&mut knots);
+    let mut knots: Vec<(f64, f64)> = knots
+        .into_iter()
+        .map(|(score, delta, _)| (score, delta))
+        .collect();
     knots.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     knots
+}
+
+/// Proven knots must respect the score's own rhythm: consecutive
+/// knots may not compress below half their score gap — the same 2×
+/// local-tempo bound the slope-constrained warp enforces. Shift
+/// competition cannot see this per onset: a same-pitch re-attack's
+/// content plateau begins at the PREVIOUS chord's attack (the chord
+/// rings its pitch), so each round walks the onset backward onto that
+/// attack while its base fit "improves" — three onsets a beat apart
+/// ended up stacked at one instant, and the map between them went
+/// flat (playhead stalls, then jumps). Between syncpoints the
+/// notated rhythm is the ground truth every sync system falls back
+/// on; this is that fallback, applied wherever proven knots meet the
+/// curve. Knots are `(score_start, delta, current_pos)`: the delta is
+/// relative to the current position, so absolute targets are
+/// `current_pos + delta`.
+fn enforce_min_gaps(knots: &mut [(f64, f64, f64)]) {
+    knots.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    for k in 1..knots.len() {
+        let (score, delta, pos) = knots[k];
+        let prev = knots[k - 1];
+        let min_pos = prev.2 + prev.1 + (score - prev.0) / 2.0;
+        if pos + delta < min_pos {
+            knots[k].1 = delta + (min_pos - pos - delta);
+        }
+    }
 }
 
 /// The piecewise-linear correction through `knots`, constant outside
@@ -1541,6 +1586,36 @@ mod tests {
             recovered_starts.windows(2).all(|w| w[0] < w[1]),
             "warped onsets must stay in performance order"
         );
+    }
+
+    #[test]
+    fn proven_knots_never_compress_below_half_the_score_gap() {
+        // The measure-6 collapse: shift competition stacked three onsets
+        // a beat apart onto one audio instant — a same-pitch re-attack's
+        // content plateau begins at the previous chord's attack (the
+        // chord rings its pitch), so every round walked the onsets
+        // backward while their base fit "improved". The curve's knots
+        // must keep half the notated gap — the same 2× local-tempo cap
+        // the warp itself obeys — so the score→audio map can never go
+        // flat.
+        let mut knots = vec![
+            (6.50, 1.97, 6.50),  // lands 8.47 (chord, locked)
+            (7.50, -0.40, 8.91), // walked onto the chord: would land 8.51
+            (7.75, -0.56, 9.07), // ditto
+            (8.00, -0.81, 9.32), // ditto
+        ];
+        enforce_min_gaps(&mut knots);
+        let at = |k: &(f64, f64, f64)| k.2 + k.1;
+        assert!((at(&knots[0]) - 8.47).abs() < 1e-9, "first knot untouched");
+        assert!(
+            at(&knots[1]) >= 8.47 + 0.5 - 1e-9,
+            "one-beat gap holds half its score distance: {}",
+            at(&knots[1])
+        );
+        assert!(at(&knots[2]) >= at(&knots[1]) + 0.125 - 1e-9);
+        assert!(at(&knots[3]) >= at(&knots[2]) + 0.125 - 1e-9);
+        // Sorted by score regardless of input order.
+        assert!(knots.windows(2).all(|w| w[0].0 <= w[1].0));
     }
 
     #[test]
