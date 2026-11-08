@@ -930,18 +930,6 @@ fn assign_onsets_to_attacks(
     let mut back: Vec<Vec<Cell>> = Vec::with_capacity(groups.len());
     for g in 0..groups.len() {
         let start = aligned[groups[g].1[0]].audio_start;
-        // Skip branch: one constant, from the best state anywhere.
-        let skip_src = prefix
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                a.cost
-                    .partial_cmp(&b.cost)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|(k, cell)| (k, *cell))
-            .expect("prefix non-empty");
-        let skip_cost = skip_src.1.cost + (-MATCH_FLOOR);
         // Matches: candidate attacks within reach, keeping order
         // (attack ceiling ≥ previous usage — the prefix lookup by
         // index handles that).
@@ -964,14 +952,9 @@ fn assign_onsets_to_attacks(
         let mut match_by_j: std::collections::HashMap<usize, Cell> =
             std::collections::HashMap::new();
         for (j, cost) in &matches {
-            // prefix[j-1], not j: attacks are never shared. Distinct
-            // score starts are distinct musical onsets — pinning two of
-            // them to one audio instant flattens the score→audio map
-            // into a plateau (the playhead stalls, then jumps). The
-            // cases sharing once covered don't need it: chord members
-            // split across beats share an exact score_start, so they
-            // are one group already, and a rolled chord spreads wide
-            // enough to mint its own merged peak per note.
+            // prefix[j-1], not j: one attack pins at most one group —
+            // simultaneities are the clamp's business (it re-spaces
+            // stacked knots to half the notated gaps), not the DP's.
             let base = if *j == 0 { 0.0 } else { prefix[*j - 1].cost };
             let cell = Cell {
                 cost: cost + base,
@@ -980,12 +963,19 @@ fn assign_onsets_to_attacks(
             };
             match_by_j.insert(*j, cell);
         }
-        for k in 0..a_count {
-            // Skip branch carries the same decision through any k.
+        for (k, inherited) in prefix.iter().enumerate() {
+            // Skip branch: leave the group on its stage-1 position. The
+            // cost inherits the best state AT THIS CEILING (`prefix[k]`)
+            // — a state using attacks beyond k is unreachable here, and
+            // pricing skips off the global argmin both faked cheap
+            // skips at low ceilings and (via prev_k) let the
+            // reconstruction jump the ceiling backward, hiding matches
+            // the DP had actually chosen (the 42 s melody A skipped
+            // although its match beat skip by 0.7).
             let skip_cell = Cell {
-                cost: skip_cost,
+                cost: inherited.cost - MATCH_FLOOR,
                 decision: None,
-                prev_k: skip_src.0,
+                prev_k: k,
             };
             if k > 0 {
                 if let Some(cell) = match_by_j.get(&k) {
@@ -1032,7 +1022,18 @@ fn assign_onsets_to_attacks(
             // the knot (for a small δ) leaves the group unpinned, and
             // the curve's interpolation between its neighbors then
             // drags it off the very attack it matched.
-            knots.push((groups[g].0, attack_t - start, attack_t));
+            //
+            // Field 3 is the group's CURRENT position, matching the
+            // knot contract everywhere else (`delta` is relative to
+            // it; the clamp's min gap reads `pos + delta`). Pushing
+            // the attack here instead double-counted the delta in
+            // `enforce_min_gaps`: the previous knot's target read as
+            // attack+δ (a phantom 0.2 s late), the min gap then sat
+            // on the phantom, and the clamp "fixed" the innocent
+            // knot into it — melody A's proven δ=0 at its true
+            // attack 42.571 was rewritten to +0.149, landing it on
+            // the sustain at 42.720.
+            knots.push((groups[g].0, attack_t - start, start));
         }
         k = cell.prev_k;
     }
