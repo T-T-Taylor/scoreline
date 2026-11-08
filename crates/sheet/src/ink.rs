@@ -135,12 +135,13 @@ const HOLE_MIN_WIDTH_SPACES: f32 = 0.25;
 /// staff line — run 1.8 spaces and wider, and still fail here.
 const HOLE_MAX_WIDTH_SPACES: f32 = 1.2;
 const HOLE_MIN_HEIGHT_SPACES: f32 = 0.15;
-/// Height runs loose (0.7, not the ~0.55 a ring's counter measures
-/// at large spaces): on small-space bands a ring's counter plus the
-/// slant of its walls reads up to ~0.68 space tall, and naturals —
-/// the shape a loose height would admit — die on the h ≤ w aspect
-/// and the rising-stroke check instead.
-const HOLE_MAX_HEIGHT_SPACES: f32 = 0.7;
+/// Height runs loose (0.85, not the ~0.55 a ring's counter measures
+/// at large spaces): on small-space bands a ring sitting in a space
+/// between staff lines keeps its full interior uncrossed — measured
+/// 0.73 space tall on this score — while naturals, the shape a loose
+/// height would admit, die on the h ≤ w aspect and the
+/// rising-stroke check instead.
+const HOLE_MAX_HEIGHT_SPACES: f32 = 0.85;
 
 /// One canvas region to scan: origin and size, canvas pixels.
 pub(crate) struct Region {
@@ -586,7 +587,7 @@ pub(crate) fn detect_heads(
                 h,
                 hole_x0,
                 hole_x1,
-                cy.round() as i32,
+                hole_y0,
                 space,
             )
             || !within_staff_band(cy, space, staff_rows)
@@ -653,40 +654,58 @@ fn within_staff_band(cy: f32, space: f32, staff_rows: &[f32]) -> bool {
     cy >= top - space * 3.0 && cy <= bottom + space * 3.0
 }
 
-/// Whether a vertical stroke rises beside the hole — a flat's
-/// ascender or a sharp/natural's stroke runs upward through the
-/// columns beside its counter for over half a staff space, while a
-/// ring's wall tops out within a third of a space of the hole. Only
-/// the upward walk: ink *below* a hole is legitimate ring company
-/// (a stacked tied pair's lower ring, a ledger line), and walking
-/// down would reject exactly the rings this detection exists to
-/// find. Rings fused with ties or ledger lines pass: those run
-/// horizontally, away from the two walked columns.
+/// Whether ink rises *out of* the hole — glyph stroke, not ring
+/// company. Two checks, both anchored on the hole's top row:
+///
+/// Columns just outside the counter: a ring's walls top out within
+/// a third of a space of the hole (a staff line may join them), and
+/// a stem reaching a full space or more above is legitimate company.
+/// Only the in-between run — an accidental's or time-signature
+/// digit's stroke outstacking its counter by a fraction of a space —
+/// rejects.
+///
+/// The counter's own columns: a ring's top wall arcs away within a
+/// third of a space, and stems never cross them (a stem runs beside
+/// the ring, outside the counter), so any long ink above the hole
+/// on its own columns is the glyph itself — a flat's ascender flows
+/// up out of the counter's left wall, a clef ball's tail out of its
+/// crown. That cannot be judged by run length alone (an ascender is
+/// as tall as a stem), hence the separate zone.
 fn flanked_by_rising_stroke(
     ink: &[bool],
     w: usize,
     h: usize,
     x0: i32,
     x1: i32,
-    cy: i32,
+    top: i32,
     space: f32,
 ) -> bool {
-    let limit = (space * 0.45) as i32;
-    for col in [x0 - 1, x1 + 1] {
-        if col < 0 || col >= w as i32 || cy < 0 || cy >= h as i32 {
-            continue;
+    let low = (space * 0.3) as i32;
+    let high = (space * 1.05) as i32;
+    let run_above = |col: i32| -> i32 {
+        if col < 0 || col >= w as i32 || top < 1 || top >= h as i32 {
+            return 0;
         }
         let c = col as usize;
-        if !ink[cy as usize * w + c] {
-            continue;
+        if !ink[(top - 1) as usize * w + c] {
+            return 0;
         }
-        let mut up = 0;
-        let mut y = cy - 1;
+        let mut run = 1;
+        let mut y = top - 2;
         while y >= 0 && ink[y as usize * w + c] {
-            up += 1;
+            run += 1;
             y -= 1;
         }
-        if up > limit {
+        run
+    };
+    for col in [x0 - 1, x1 + 1] {
+        let run = run_above(col);
+        if run > low && run <= high {
+            return true;
+        }
+    }
+    for col in x0..=x1 {
+        if run_above(col) > high {
             return true;
         }
     }

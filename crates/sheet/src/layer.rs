@@ -394,13 +394,14 @@ mod tests {
             }
         }
         // Notehead blobs (axis-aligned ellipses) at the two notes'
-        // positions: ~x=95 (a few spaces into measure 1 — past the
-        // clef zone, where real engraving also keeps beat 1) and
+        // positions: ~x=105 (8.5 spaces past the first measure box —
+        // outside the header false-positive zone, where real
+        // engraving also keeps the system's first notehead) and
         // ~x=230 (halfway through measure 2), on the bottom staff
         // line. Note 0's beat-0 prediction sits at its measure box's
         // left edge, left of every head — the system-start case the
         // matcher's extension rule exists for.
-        for (cx, cy) in [(95_usize, 50_usize), (230, 50)] {
+        for (cx, cy) in [(105_usize, 50_usize), (230, 50)] {
             for y in (cy - 4)..=(cy + 4) {
                 for x in (cx - 6)..=(cx + 6) {
                     let dx = (x as f32 - cx as f32) / 6.0;

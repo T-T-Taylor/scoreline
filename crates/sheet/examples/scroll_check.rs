@@ -205,12 +205,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         score.notes.len()
     );
     println!(
-        "  strip: {} spots placed, {} skipped by place_note, {} heads matched ({} unmatched heads), {} snapped to notehead ink, {} kept the prediction box",
+        "  strip: {} spots placed, {} skipped by place_note, {} heads matched ({} unmatched heads), {} snapped to notehead ink, {} chord-completed, {} kept the prediction box",
         strip.notes.iter().flatten().count(),
         strip.skipped_notes,
         strip.heads_matched,
         strip.unmatched_heads,
         strip.ink_snapped,
+        strip.chord_completed,
         strip.inkless_notes
     );
     println!(
