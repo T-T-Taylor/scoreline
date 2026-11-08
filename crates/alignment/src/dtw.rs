@@ -21,6 +21,12 @@ pub struct AlignmentOptions {
     /// ± frames of box smoothing applied to the synthesized score chroma
     /// (tolerates small onset jitter between notation and performance).
     pub score_smoothing_half_frames: usize,
+    /// Onset-level timing repair after the warp: shift competition finds
+    /// onsets whose aligned time is provably right or provably off, then
+    /// re-derives every unproven onset by interpolation between those
+    /// proven points. Disable to see the raw warp's note times
+    /// (diagnostics and A/B measurement).
+    pub refine_locks: bool,
 }
 
 impl Default for AlignmentOptions {
@@ -28,6 +34,7 @@ impl Default for AlignmentOptions {
         Self {
             band_half_width: 500,
             score_smoothing_half_frames: 1,
+            refine_locks: true,
         }
     }
 }
@@ -70,6 +77,16 @@ pub enum AlignmentError {
 /// as if the note itself were missing. On a matched pair (see the
 /// `harmonic_performance_scores_high_per_note_presence` test) the
 /// metric confirms the vast majority of notes.
+///
+/// After the warp, onset-level timing repair
+/// ([`AlignmentOptions::refine_locks`]) re-times notes between
+/// provable points: shift competition locks onsets that are locally
+/// optimal and confident, promotes onsets a clear shift beats, and
+/// interpolates everything between — so a sparse or repeated stretch
+/// that let the warp slide cannot leave notes lighting early or late.
+/// Duplicate score notes (one printed note transcribed twice) are
+/// merged first: they would double a pitch's weight in the synthesized
+/// reference.
 pub fn align(
     notes: &[NoteEvent],
     audio: &ChromaFeatures,
@@ -84,6 +101,27 @@ pub fn align(
     if audio.hop_time <= 0.0 {
         return Err(AlignmentError::NoFrameClock);
     }
+
+    // Duplicate identity — same pitch, track, and score start — is one
+    // printed note transcribed twice (the transcriber does this under
+    // ties and dense chords). The duplicate doubles the note's weight
+    // in the synthesized chroma, corrupting both the DTW reference and
+    // any per-onset verification built on it, and highlights the same
+    // spot either way. Keep one; the longest end wins.
+    let mut deduped: Vec<NoteEvent> = Vec::with_capacity(notes.len());
+    let mut slot_of: std::collections::HashMap<(u64, u8, u16), usize> =
+        std::collections::HashMap::new();
+    for note in notes {
+        let key = (note.start_time.to_bits(), note.pitch, note.track);
+        match slot_of.get(&key) {
+            Some(&slot) => deduped[slot].end_time = deduped[slot].end_time.max(note.end_time),
+            None => {
+                slot_of.insert(key, deduped.len());
+                deduped.push(note.clone());
+            }
+        }
+    }
+    let notes: &[NoteEvent] = &deduped;
 
     let hop = audio.hop_time;
     // Score frame grid at the audio frame rate; the warp path maps between
@@ -139,6 +177,12 @@ pub fn align(
         });
     }
 
+    // Onset-level timing repair: the warp is globally optimal in DTW's
+    // cost, but its errors are local — sparse or repeated stretches
+    // slide freely, and pinned endpoints smear an offset into the
+    // opening. Shift competition finds onsets whose time is provably
+    // right or provably off and interpolates the rest between them,
+    // iterating until the field is stable.
     let warp_path = dtw
         .warp
         .iter()
@@ -149,12 +193,24 @@ pub fn align(
     // the extractor's own hop clock. Exported so consumers (the sheet
     // scroll) index the same mapping instead of re-deriving a clock
     // from the path and audio_duration — a derived hop disagrees with
-    // this one and desyncs the playhead from the lights.
-    let score_to_audio: Vec<f64> = note_map
+    // this one and desyncs the playhead from the lights. The refine
+    // corrections ride it too, so the playhead shares the repaired
+    // clock — one clock for lights and playhead.
+    let mut score_to_audio: Vec<f64> = note_map
         .audio_frames
         .iter()
         .map(|audio_frame| audio_frame * hop)
         .collect();
+
+    if options.refine_locks {
+        refine_note_timing(
+            &mut aligned_notes,
+            &mut score_to_audio,
+            &audio.frames,
+            hop,
+            options.score_smoothing_half_frames,
+        );
+    }
 
     Ok(AlignmentResult {
         timeline: AlignedTimeline::new(
@@ -174,6 +230,857 @@ fn frame_of(time: f64, hop_time: f64, total_frames: usize) -> usize {
         return 0;
     }
     ((time / hop_time).round().max(0.0) as usize).min(total_frames - 1)
+}
+
+/// Onset-level timing repair: line up the data between guaranteed
+/// matching points.
+///
+/// Shift competition re-judges each onset in isolation — does some
+/// nearby placement of this onset fit the audio better than its
+/// aligned one? — and keeps two kinds of trustworthy findings:
+///
+/// * **Locks** — onsets locally optimal at their aligned time (no
+///   shift fits better) whose slice genuinely contains the onset's
+///   content (fit clearly above the mix's average).
+/// * **Corrections** — onsets whose aligned slice fits terribly but
+///   some nearby placement clearly better, with a confident best
+///   shift away from the search boundary; the shift δ is the onset's
+///   true lag.
+///
+/// A piecewise-linear correction curve through those points (δ = 0 at
+/// locks, δ = shift at corrections, keyed on score time) re-times
+/// every note — including onsets too dilute in the mix to compete
+/// reliably: the proven points bracket them, and between proven
+/// points the only honest placement is interpolation. Chord members
+/// share a score start, so chords move whole. The curve is applied to
+/// the exported score→audio map too, so the scroll's playhead rides
+/// the repaired clock.
+///
+/// The competition repeats on its own output: once neighbors settle
+/// onto their content, onsets that previously tied or mis-ranked can
+/// discriminate, and each round's corrections feed the next. Rounds
+/// stop when nothing moves further. Returns the number of anchor
+/// knots used (zero means "no trustworthy findings — raw alignment
+/// kept").
+fn refine_note_timing(
+    aligned: &mut [AlignedNoteEvent],
+    score_to_audio: &mut [f64],
+    audio_frames: &[[f32; 12]],
+    hop: f64,
+    smoothing_half_frames: usize,
+) -> usize {
+    /// The first round runs on the raw warp, where competition noise
+    /// is highest; later rounds run on a partly-repaired field and can
+    /// afford a tighter correction threshold. Corrections in one round
+    /// change the mix the next round hears (neighbors settle onto
+    /// content, freeing their slices to discriminate), so rounds
+    /// continue until a round corrects nothing.
+    const ROUNDS: usize = 24;
+    const FIRST_ROUND_MARGIN: f64 = 0.05;
+    const LATER_ROUND_MARGIN: f64 = 0.03;
+
+    let mut order: Vec<usize> = (0..aligned.len()).collect();
+    order.sort_by(|&a, &b| {
+        aligned[a]
+            .score_start
+            .partial_cmp(&aligned[b].score_start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut anchors = 0_usize;
+    // Re-correction requires progress. A correction that repeats with
+    // no fit improvement is the competition riding a plateau (periodic
+    // accompaniment figures fit at every period, so the "best" shift
+    // repeats or oscillates) or a clamp bounce — iterating it would
+    // drift the onset arbitrarily far from the raw warp. So an onset
+    // may be corrected again only when its base fit measurably improved
+    // since its last correction: genuine convergence keeps improving;
+    // plateau riders hold flat and are dropped to interpolation.
+    let mut last_corrected_base: std::collections::HashMap<usize, f64> =
+        std::collections::HashMap::new();
+    const PROGRESS_EPS: f64 = 0.01;
+    for round in 0..ROUNDS {
+        let margin_threshold = if round == 0 {
+            FIRST_ROUND_MARGIN
+        } else {
+            LATER_ROUND_MARGIN
+        };
+        let knots = competition_knots(
+            aligned,
+            audio_frames,
+            hop,
+            smoothing_half_frames,
+            margin_threshold,
+        );
+        if knots.len() < 2 {
+            break;
+        }
+        // Curve anchors: locks always (they are proven local optima);
+        // corrections only from onsets still making measurable progress.
+        let mut curve_knots: Vec<(f64, f64)> = Vec::new();
+        let mut corrections_this_round = 0_usize;
+        for (member, score_start, delta, base) in &knots {
+            if delta.abs() > 1e-9 {
+                let improving = match last_corrected_base.get(member) {
+                    Some(&previous) => *base > previous + PROGRESS_EPS,
+                    None => true,
+                };
+                if !improving {
+                    continue;
+                }
+                last_corrected_base.insert(*member, *base);
+                corrections_this_round += 1;
+            }
+            curve_knots.push((*score_start, *delta));
+        }
+        let any_correction = corrections_this_round > 0;
+
+        // Re-time every note: correction at its own score start and
+        // end (chord members share a start, so a chord moves whole;
+        // ends ride the same curve so durations stretch honestly with
+        // the local tempo).
+        let correction_at = correction_curve(curve_knots.clone());
+        for note in aligned.iter_mut() {
+            note.audio_start += correction_at(note.score_start);
+            note.audio_end = (note.audio_end + correction_at(note.score_end))
+                .max(note.audio_start + 0.05);
+        }
+        // Monotone in score order — the timeline is a function of
+        // score time; consumers binary-search it.
+        let mut last_start = 0.0_f64;
+        for &index in &order {
+            let note = &mut aligned[index];
+            note.audio_start = note.audio_start.max(last_start);
+            note.audio_end = note.audio_end.max(note.audio_start + 0.05);
+            last_start = note.audio_start;
+        }
+        // The scroll's clock follows the same curve — one clock for
+        // lights and playhead.
+        if !score_to_audio.is_empty() {
+            apply_correction_curve(score_to_audio, &curve_knots, hop);
+        }
+        anchors += curve_knots.len();
+        if !any_correction {
+            // All locks, no movement — the field is stable.
+            break;
+        }
+    }
+
+    // Stage 2: attack assignment. Stage 1's competition reads
+    // occupancy — a slice placed inside a sustain fits maximally
+    // anywhere in it, so onsets can "lock" inside the sustain after
+    // their attack, and the loudest attacks in the recording light
+    // nothing. The audio's own attacks (chroma-flux peaks) are
+    // guaranteed points: the recording demonstrably sounds there.
+    // An order-preserving assignment of onset groups to attacks —
+    // balanced against the content fit at the attack, so weak peaks
+    // and content the transcription invented skip rather than drag —
+    // pins the surviving onsets onto audible events.
+    let attack_knots = assign_onsets_to_attacks(
+        aligned,
+        audio_frames,
+        hop,
+        smoothing_half_frames,
+    );
+    if attack_knots.len() >= 2 {
+        let correction_at = correction_curve(attack_knots.clone());
+        for note in aligned.iter_mut() {
+            note.audio_start += correction_at(note.score_start);
+            note.audio_end = (note.audio_end + correction_at(note.score_end))
+                .max(note.audio_start + 0.05);
+        }
+        let mut last_start = 0.0_f64;
+        for &index in &order {
+            let note = &mut aligned[index];
+            note.audio_start = note.audio_start.max(last_start);
+            note.audio_end = note.audio_end.max(note.audio_start + 0.05);
+            last_start = note.audio_start;
+        }
+        if !score_to_audio.is_empty() {
+            apply_correction_curve(score_to_audio, &attack_knots, hop);
+        }
+    }
+
+    // Confidence belongs to the note's proven neighborhood: recompute
+    // at the refined position (±3 frames, as the initial pass did).
+    let total = audio_frames.len();
+    for note in aligned.iter_mut() {
+        let mid = ((note.audio_start + note.audio_end) * 0.5 / hop)
+            .round()
+            .clamp(0.0, (total - 1) as f64) as usize;
+        let pattern = note_chroma_pattern(note.pitch);
+        let confidence = (0..=6_usize)
+            .map(|offset| {
+                let frame = (mid + offset).saturating_sub(3).min(total - 1);
+                1.0 - cosine_cost(&audio_frames[frame], &pattern)
+            })
+            .fold(0.0_f64, f64::max);
+        note.confidence = confidence as f32;
+    }
+
+    anchors
+}
+
+/// One competition round: shift competition over the current aligned
+/// positions, yielding anchor knots `(score_start, correction)` —
+/// locks carry δ = 0, corrections carry their proven shift.
+fn competition_knots(
+    aligned: &[AlignedNoteEvent],
+    audio_frames: &[[f32; 12]],
+    hop: f64,
+    smoothing_half_frames: usize,
+    misalign_margin: f64,
+) -> Vec<(usize, f64, f64, f64)> {
+    /// Shift grid: every 4 hops (≈43 ms) out to ±30 steps (≈±1.3 s) —
+    /// past any plausible local warp error, coarse enough to ride over
+    /// frame-level noise.
+    const SHIFT_STEP: usize = 4;
+    const SHIFT_REACH: i32 = 30;
+    /// No shift meaningfully beats the aligned placement → lock. Ties
+    /// within a frame-step or two are the sustained-tone plateau, not
+    /// evidence against the aligned time.
+    const LOCK_EPS: f64 = 0.02;
+    /// Scores within this of the best form one plateau (same content
+    /// coverage); the plateau's earliest candidate is the true start.
+    const TIE_EPS: f64 = 0.02;
+    /// Slices shorter than this cannot compete (a 60 ms window of a
+    /// dense mix ranks noise).
+    const MIN_SLICE_FRAMES: usize = 6;
+    /// Below this many notes there is nothing to bracket.
+    const MIN_NOTES: usize = 4;
+    /// Weight of the attack bonus against content fit: a real attack
+    /// (bonus ~1) outweighs typical sustain-vs-attack content
+    /// differences (~0.15) but not gross content mismatches.
+    const ATTACK_WEIGHT: f64 = 0.45;
+    /// A lock additionally requires sitting on an audible attack —
+    /// a content-optimal placement inside a sustain is stage 2's
+    /// business (the attack DP), not a proven point.
+    const LOCK_BONUS_MIN: f64 = 0.6;
+
+    if aligned.len() < MIN_NOTES || audio_frames.len() < 2 * MIN_SLICE_FRAMES {
+        return Vec::new();
+    }
+    let total = audio_frames.len();
+
+    // Unit-normalized views; cosine comparisons only care about
+    // direction (the mix's loudness contour must not bias fit).
+    let audio: Vec<[f32; 12]> = audio_frames.iter().map(unit).collect();
+    let synth_notes: Vec<NoteEvent> = aligned
+        .iter()
+        .map(|n| NoteEvent {
+            pitch: n.pitch,
+            start_time: n.audio_start,
+            end_time: n.audio_end,
+            velocity: n.velocity,
+            track: n.track,
+            instrument: None,
+        })
+        .collect();
+    let mut synth = synthesized_score_chroma(&synth_notes, hop, total);
+    box_smooth(&mut synth, smoothing_half_frames);
+    let synth: Vec<[f32; 12]> = synth.iter().map(unit).collect();
+    let cos = |a: &[f32; 12], b: &[f32; 12]| -> f64 {
+        a.iter().zip(b).map(|(x, y)| f64::from(x * y)).sum::<f64>()
+    };
+    let frame_of = |t: f64| -> usize { ((t / hop).round() as usize).min(total.saturating_sub(1)) };
+
+    // Onsets in score order; members (chord notes) share one score
+    // start and move as one.
+    let mut order: Vec<usize> = (0..aligned.len()).collect();
+    order.sort_by(|&a, &b| {
+        aligned[a]
+            .score_start
+            .partial_cmp(&aligned[b].score_start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut onsets: Vec<(f64, Vec<usize>)> = Vec::new();
+    for &index in &order {
+        match onsets.last_mut() {
+            Some((start, members)) if aligned[index].score_start == *start => {
+                members.push(index);
+            }
+            _ => onsets.push((aligned[index].score_start, vec![index])),
+        }
+    }
+
+    // Slice bounds: the onset's own duration (clamped to a usable
+    // frame count). The onset's length is what discriminates: a
+    // candidate window as long as the note itself slides off into
+    // silence once it passes the note's true extent, pinning the
+    // placement — a gap-to-next-onset window instead ties at many
+    // offsets inside a sustained tone, and collapses entirely when the
+    // warp displaced the onset past its neighbor.
+    const MIN_SLICE: f64 = 0.15;
+    const MAX_SLICE: f64 = 1.0;
+    let slices: Vec<(f64, f64)> = onsets
+        .iter()
+        .map(|(_, members)| {
+            let note = &aligned[members[0]];
+            let length = (note.audio_end - note.audio_start).clamp(MIN_SLICE, MAX_SLICE);
+            (note.audio_start, note.audio_start + length)
+        })
+        .collect();
+
+    // Fit of one candidate placement: mean cosine between the audio
+    // window starting at `start` and the synth window at the onset's
+    // aligned position, over the onset's own slice length. The synth
+    // stays fixed, so the rest of the mix dilutes every candidate
+    // equally and only the relative ranking carries signal.
+    // Attack bonus rides the content fit: a candidate sitting on an
+    // audible attack scores higher than the same content in the
+    // sustain after it — occupancy alone prefers sustains, which is
+    // how onsets "locked" just past their attacks.
+    let flux = chroma_flux(audio_frames);
+    let score_at = |start: f64, onset: usize| -> f64 {
+        let (base_t, next_t) = slices[onset];
+        let len = frame_of(next_t).saturating_sub(frame_of(base_t)).max(1);
+        let f0 = frame_of(start);
+        let synth_f0 = frame_of(base_t);
+        let window = len.min(total.saturating_sub(f0)).max(1);
+        let content = (0..window)
+            .map(|k| cos(&audio[f0 + k], &synth[synth_f0 + k]))
+            .sum::<f64>()
+            / window as f64;
+        content + ATTACK_WEIGHT * attack_bonus(&flux, f0)
+    };
+
+    let shifts: Vec<f64> = (-SHIFT_REACH..=SHIFT_REACH)
+        .filter(|&s| s != 0)
+        .map(|s| s as f64 * SHIFT_STEP as f64 * hop)
+        .collect();
+    let boundary = SHIFT_REACH as f64 * SHIFT_STEP as f64 * hop - 1.5 * hop;
+
+    // Competition: (base fit, margin over best shift, best shift,
+    // slice usable).
+    let mut competition: Vec<(f64, f64, f64, bool)> = Vec::with_capacity(onsets.len());
+    for (k, &(t0, t1)) in slices.iter().take(onsets.len()).enumerate() {
+        if frame_of(t1).saturating_sub(frame_of(t0)) < MIN_SLICE_FRAMES {
+            competition.push((0.0, 0.0, 0.0, false));
+            continue;
+        }
+        let base = score_at(t0, k);
+        // Shifts iterate ascending; within the near-maximal plateau
+        // the earliest candidate wins: any earlier window loses
+        // coverage (silence begins), so the plateau's left edge IS the
+        // content's start — the tie-break pins sustained tones that a
+        // bare max leaves anywhere.
+        let mut best_other = f64::MIN;
+        let mut best_delta = 0.0;
+        for &delta in &shifts {
+            let candidate = t0 + delta;
+            if candidate < 0.0 || frame_of(candidate) >= total {
+                continue;
+            }
+            let score = score_at(candidate, k);
+            if best_other == f64::MIN || score > best_other + TIE_EPS {
+                best_other = score;
+                best_delta = delta;
+            }
+        }
+        competition.push((base, base - best_other, best_delta, true));
+    }
+
+    // Trustworthy-fit floor: relative to this recording's mix AND this
+    // transcription's pitch mix — per-pitch pattern-match quality
+    // varies widely (a pitch whose harmonic model matches the
+    // recording's voicing fits near 1; another sits near 0.5 even on
+    // pure content), so no single absolute floor serves both. The
+    // median base sets the scale (the mean would be dragged around by
+    // the displaced onsets this pass exists to find); a slice well
+    // below it carries too little of the onset's own content for the
+    // competition to mean anything — such onsets interpolate, they
+    // never anchor.
+    let mut measured: Vec<f64> =
+        competition.iter().filter(|c| c.3).map(|c| c.0).collect();
+    if measured.len() < 2 {
+        return Vec::new();
+    }
+    measured.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = measured.len() / 2;
+    let median = if measured.len() % 2 == 1 {
+        measured[mid]
+    } else {
+        (measured[mid - 1] + measured[mid]) * 0.5
+    };
+    let fit_min = 0.35_f64.max(median * 0.6).min(0.65);
+
+    // Collapsed clusters: consecutive onsets squeezed onto one audio
+    // spot by the warp (or by the monotone clamp after an earlier
+    // round). Their members chase the same content instance
+    // individually — each finds a "best" shift, each correction
+    // collides with a neighbor's clamp, and the cluster freezes
+    // lit-together at the wrong spot. A cluster instead carries ONE
+    // consensus verdict: the members share the audio spot, so they
+    // share the shift, moving as the chord the audio actually plays.
+    // (Members keep emitting individual knots only when no cluster
+    // forms.) Indexed by onset position k.
+    let mut knots: Vec<(usize, f64, f64, f64)> = Vec::new();
+    const CLUSTER_GAP: f64 = 3.0; // hops: same spot for a listener
+    let mut clustered: Vec<bool> = vec![false; onsets.len()];
+    let mut k = 0;
+    while k < onsets.len() {
+        let mut last = k;
+        while last + 1 < onsets.len()
+            && (aligned[onsets[last + 1].1[0]].audio_start
+                - aligned[onsets[k].1[0]].audio_start)
+                .abs()
+                < CLUSTER_GAP * hop
+        {
+            last += 1;
+        }
+        if last > k {
+            clustered[k..=last].fill(true);
+            let usable_members: Vec<usize> = (k..=last).filter(|&m| competition[m].3).collect();
+            if usable_members.len() >= 2 {
+                let mut deltas: Vec<f64> = usable_members
+                    .iter()
+                    .map(|&m| competition[m].2)
+                    .collect();
+                deltas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let median_delta = deltas[deltas.len() / 2];
+                let mut margins: Vec<f64> = usable_members
+                    .iter()
+                    .map(|&m| competition[m].1)
+                    .collect();
+                margins.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let median_margin = margins[margins.len() / 2];
+                let base = usable_members
+                    .iter()
+                    .map(|&m| competition[m].0)
+                    .fold(f64::MIN, f64::max);
+                let shifted = usable_members
+                    .iter()
+                    .map(|&m| competition[m].0 - competition[m].1)
+                    .fold(f64::MIN, f64::max);
+                if base >= fit_min && median_margin >= -LOCK_EPS {
+                    knots.push((onsets[k].1[0], onsets[k].0, 0.0, base));
+                } else if median_margin <= -misalign_margin
+                    && shifted >= fit_min
+                    && median_delta.abs() <= boundary
+                {
+                    knots.push((onsets[k].1[0], onsets[k].0, median_delta, shifted));
+                }
+            }
+            k = last + 1;
+        } else {
+            k += 1;
+        }
+    }
+
+    // Anchor knots from the trustworthy findings. The fit floor moves
+    // with the verdict: a lock trusts the *aligned* placement (it must
+    // genuinely contain the content); a correction trusts the *shifted*
+    // placement — the aligned one fits terribly, which is itself the
+    // evidence of displacement. Each knot carries its onset's first
+    // member index and base fit so the caller can enforce progress.
+    for (k, (score_start, members)) in onsets.iter().enumerate() {
+        if clustered[k] {
+            continue;
+        }
+        let (base, margin, delta, usable) = competition[k];
+        if !usable {
+            continue;
+        }
+        let (t0, _) = slices[k];
+        let on_attack = attack_bonus(&flux, frame_of(t0)) >= LOCK_BONUS_MIN;
+        if base >= fit_min && margin >= -LOCK_EPS && on_attack {
+            knots.push((members[0], *score_start, 0.0, base));
+        } else if base - margin >= fit_min
+            && margin <= -misalign_margin
+            && delta.abs() <= boundary
+        {
+            knots.push((members[0], *score_start, delta, base));
+        }
+    }
+    if knots.len() < 2 {
+        // Too few proven points to interpolate between — the raw
+        // alignment beats a guess built on one anchor.
+        return Vec::new();
+    }
+    knots.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    knots.dedup_by(|a, b| (a.1 - b.1).abs() < 1e-12);
+    knots
+}
+
+/// Chroma flux: frame-to-frame change magnitude per frame (frame 0 is
+/// 0). The audio's attack signal — occupancy chroma fits best inside
+/// sustains, so content fit alone cannot tell an attack from the
+/// sustain after it; the flux can.
+fn chroma_flux(audio_frames: &[[f32; 12]]) -> Vec<f64> {
+    let mut flux = vec![0.0; audio_frames.len()];
+    for f in 1..audio_frames.len() {
+        let (a, b) = (&audio_frames[f - 1], &audio_frames[f]);
+        flux[f] = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| ((*y - *x) as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
+    }
+    flux
+}
+
+/// Attack bonus for a frame, 0..1: the flux around there relative to
+/// the piece's median, saturated at 3×. The max over a ±5-frame
+/// window — an attack spans several frames of decay and onset starts
+/// quantize to ±2 frames, so a one-step shift (4 frames) must not
+/// change the bonus; only real displacement (≥ 0.2 s) should.
+fn attack_bonus(flux: &[f64], frame: usize) -> f64 {
+    let mut sorted = flux.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = sorted[sorted.len() / 2];
+    if median <= 0.0 {
+        return 0.0;
+    }
+    let lo = frame.saturating_sub(5);
+    let hi = (frame + 5).min(flux.len() - 1);
+    let peak = flux[lo..=hi]
+        .iter()
+        .fold(f64::MIN, |m, &v| m.max(v));
+    (peak / (3.0 * median)).min(1.0)
+}
+
+/// The audio's own attacks: chroma flux (frame-to-frame change) local
+/// maxima above the window's noise floor, merged within two frames.
+/// These are when the recording demonstrably sounds something new —
+/// the hard points the lights must land on.
+fn audio_attacks(audio_frames: &[[f32; 12]], hop: f64) -> Vec<f64> {
+    if audio_frames.len() < 8 {
+        return Vec::new();
+    }
+    let flux = chroma_flux(audio_frames);
+    let mut sorted: Vec<f64> = flux.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let floor = sorted[sorted.len() / 2] * 1.5;
+    let mut peaks: Vec<usize> = Vec::new();
+    // From f=1: the piece's first onset is the flux spike at frame 1
+    // (frame 0 is silent by construction) — starting later would drop
+    // it and leave the first group nothing true to match.
+    for f in 1..flux.len().saturating_sub(2) {
+        let v = flux[f];
+        let lo = f.saturating_sub(2);
+        let hi = (f + 2).min(flux.len() - 1);
+        if v >= floor && (lo..=hi).all(|k| flux[k] <= v) {
+            peaks.push(f);
+        }
+    }
+    // Merge peaks within two frames (one attack smears across frames).
+    let mut merged: Vec<usize> = Vec::new();
+    for &f in &peaks {
+        match merged.last() {
+            Some(&last) if f - last <= 2 => {}
+            _ => merged.push(f),
+        }
+    }
+    merged.iter().map(|&f| f as f64 * hop).collect()
+}
+
+/// Stage 2 of the timing repair: order-preserving assignment of onset
+/// groups to audio attacks. A banded DP over (group, attack) pairs:
+/// each group matches at most one attack, attacks are never shared,
+/// order is preserved, and a group skips (keeps its stage-1 position,
+/// riding the neighbors' curve) unless the fit at some attack clears
+/// the match floor. Matched groups become correction knots so notes
+/// and the exported map ride the same clock.
+fn assign_onsets_to_attacks(
+    aligned: &[AlignedNoteEvent],
+    audio_frames: &[[f32; 12]],
+    hop: f64,
+    smoothing_half_frames: usize,
+) -> Vec<(f64, f64)> {
+    /// Search reach around each group's current position (same scale
+    /// as the stage-1 shift grid).
+    const SHIFT_STEP: usize = 4;
+    const SHIFT_REACH: i32 = 30;
+    /// Per second of deviation from the current position: moving onto
+    /// the "wrong" nearby attack must cost more than staying.
+    const DEVIATION_COST: f64 = 0.6;
+    /// A match must beat skipping by this much content fit (same
+    /// scale as the stage-1 fit floor).
+    const MATCH_FLOOR: f64 = 0.35;
+    /// Weight of the attack bonus against content fit (see stage 1).
+    const TRANSIENT_MAX_S: f64 = 0.35;
+    /// Members at least this confident are trusted transcriptions:
+    /// their pitch class must actually sound at the attack they are
+    /// assigned to. The rubato passage proved order alone misassigns —
+    /// the performance rolls bass-then-melody under the fermata, so
+    /// the order-preserving pairing put the melody's A on a C attack
+    /// (bin A = 0.07 there, 0.99 at the true attack 0.4 s later).
+    /// Pitch presence is per-note ground truth that survives
+    /// reordering.
+    const CONF_GATE: f32 = 0.5;
+    /// Normalized chroma bin strength a trusted member's pitch class
+    /// must reach at the attack (max over ±2 frames — starts
+    /// quantize). True attacks carry their notes' bins at 0.3–1.0;
+    /// foreign attacks sit below 0.2.
+    const PITCH_MIN: f32 = 0.22;
+
+    let total = audio_frames.len();
+    let attacks = audio_attacks(audio_frames, hop);
+    if attacks.len() < 2 || aligned.len() < 4 {
+        return Vec::new();
+    }
+    let reach = SHIFT_REACH as f64 * SHIFT_STEP as f64 * hop;
+    let frame_of = |t: f64| -> usize { ((t / hop).round() as usize).min(total.saturating_sub(1)) };
+
+    // The same fit machinery stage 1 uses: unit-normalized audio vs
+    // the timeline's own synth, slices clamped to note duration.
+    let audio: Vec<[f32; 12]> = audio_frames.iter().map(unit).collect();
+    let synth_notes: Vec<NoteEvent> = aligned
+        .iter()
+        .map(|n| NoteEvent {
+            pitch: n.pitch,
+            start_time: n.audio_start,
+            end_time: n.audio_end,
+            velocity: n.velocity,
+            track: n.track,
+            instrument: None,
+        })
+        .collect();
+    let mut synth = synthesized_score_chroma(&synth_notes, hop, total);
+    box_smooth(&mut synth, smoothing_half_frames);
+    let synth: Vec<[f32; 12]> = synth.iter().map(unit).collect();
+    let cos = |a: &[f32; 12], b: &[f32; 12]| -> f64 {
+        a.iter().zip(b).map(|(x, y)| f64::from(x * y)).sum::<f64>()
+    };
+
+    // Onset groups in score order (chord members share a score start).
+    let mut order: Vec<usize> = (0..aligned.len()).collect();
+    order.sort_by(|&a, &b| {
+        aligned[a]
+            .score_start
+            .partial_cmp(&aligned[b].score_start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut groups: Vec<(f64, Vec<usize>)> = Vec::new();
+    for &index in &order {
+        match groups.last_mut() {
+            Some((start, members)) if aligned[index].score_start == *start => {
+                members.push(index);
+            }
+            _ => groups.push((aligned[index].score_start, vec![index])),
+        }
+    }
+
+    // Content fit over the attack transient only, unit-normalized:
+    // the audio's first ~0.3 s at the candidate vs the group's own
+    // first ~0.3 s. No attack-bonus subsidy here — every candidate is
+    // an attack by construction, and the subsidy would reward
+    // matching over skipping regardless of content.
+    let fit_at = |group: usize, attack_frame: usize| -> f64 {
+        let note = &aligned[groups[group].1[0]];
+        let length = (note.audio_end - note.audio_start).clamp(0.15, TRANSIENT_MAX_S);
+        let len = (length / hop).round() as usize;
+        let synth_f0 = frame_of(note.audio_start);
+        let window = len
+            .min(total.saturating_sub(attack_frame))
+            .min(total.saturating_sub(synth_f0))
+            .max(1);
+        (0..window)
+            .map(|k| cos(&audio[attack_frame + k], &synth[synth_f0 + k]))
+            .sum::<f64>()
+            / window as f64
+    };
+
+    // DP over groups. State: for each attack index k, the best cost
+    // covering groups 0..=g with the last USED attack ≤ k — plus the
+    // backpointer that produced it.
+    #[derive(Clone, Copy)]
+    struct Cell {
+        cost: f64,
+        /// Group g's decision when in this state: None = skipped,
+        /// Some(attack) = matched.
+        decision: Option<usize>,
+        /// Previous state's attack ceiling this cell came from.
+        prev_k: usize,
+    }
+    let a_count = attacks.len();
+    let mut prefix: Vec<Cell> = vec![
+        Cell {
+            cost: 0.0,
+            decision: None,
+            prev_k: 0,
+        };
+        a_count
+    ];
+    // Before any group: cost 0 with attack ceiling = every k.
+    // Walk groups, rebuild prefix.
+    let mut back: Vec<Vec<Cell>> = Vec::with_capacity(groups.len());
+    for g in 0..groups.len() {
+        let start = aligned[groups[g].1[0]].audio_start;
+        // Skip branch: one constant, from the best state anywhere.
+        let skip_src = prefix
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                a.cost
+                    .partial_cmp(&b.cost)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(k, cell)| (k, *cell))
+            .expect("prefix non-empty");
+        let skip_cost = skip_src.1.cost + (-MATCH_FLOOR);
+        // Matches: candidate attacks within reach, keeping order
+        // (attack ceiling ≥ previous usage — the prefix lookup by
+        // index handles that).
+        let mut matches: Vec<(usize, f64)> = Vec::new(); // (attack index, cost)
+        for (j, &attack_t) in attacks.iter().enumerate() {
+            let dt = attack_t - start;
+            if dt.abs() > reach {
+                continue;
+            }
+            // Pitch-presence gate: every trusted member's pitch class
+            // must be audible at this attack (±2 frames — starts
+            // quantize). A confident note on an attack that does not
+            // contain its pitch is provably wrong, however well the
+            // mix content correlates.
+            let af = frame_of(attack_t);
+            let audible = groups[g]
+                .1
+                .iter()
+                .filter(|&&m| aligned[m].confidence >= CONF_GATE)
+                .all(|&m| {
+                    let pc = aligned[m].pitch % 12;
+                    let lo = af.saturating_sub(2);
+                    let hi = (af + 2).min(total - 1);
+                    (lo..=hi).any(|f| audio[f][pc as usize] >= PITCH_MIN)
+                });
+            if !audible {
+                continue;
+            }
+            let fit = fit_at(g, af);
+            matches.push((j, -fit + DEVIATION_COST * dt.abs()));
+        }
+        let mut next: Vec<Cell> = Vec::with_capacity(a_count);
+        let mut running = Cell {
+            cost: f64::INFINITY,
+            decision: None,
+            prev_k: 0,
+        };
+        let mut match_by_j: std::collections::HashMap<usize, Cell> =
+            std::collections::HashMap::new();
+        for (j, cost) in &matches {
+            // prefix[j], not j-1: the previous group may have used the
+            // SAME attack. Piano attacks sound chords — oemer splits
+            // simultaneous notes across score beats, and players roll
+            // them — so two onsets may share one audible attack.
+            let base = prefix[*j].cost;
+            let cell = Cell {
+                cost: cost + base,
+                decision: Some(*j),
+                prev_k: *j,
+            };
+            match_by_j.insert(*j, cell);
+        }
+        for k in 0..a_count {
+            // Skip branch carries the same decision through any k.
+            let skip_cell = Cell {
+                cost: skip_cost,
+                decision: None,
+                prev_k: skip_src.0,
+            };
+            if k > 0 {
+                if let Some(cell) = match_by_j.get(&k) {
+                    if cell.cost < running.cost {
+                        running = *cell;
+                    }
+                }
+            } else if let Some(cell) = match_by_j.get(&0) {
+                if cell.cost < running.cost {
+                    running = *cell;
+                }
+            }
+            if skip_cell.cost < running.cost {
+                running = skip_cell;
+            }
+            next.push(running);
+        }
+        back.push(next.clone());
+        prefix = next;
+    }
+
+    // Reconstruct: start from the best final state, walk back.
+    let mut knots: Vec<(f64, f64)> = Vec::new();
+    let final_cell = back
+        .last()
+        .expect("groups non-empty")
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            a.cost
+                .partial_cmp(&b.cost)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(k, cell)| (k, *cell))
+        .expect("non-empty");
+    let mut k = final_cell.0;
+    for g in (0..groups.len()).rev() {
+        let cell = back[g][k];
+        if let Some(j) = cell.decision {
+            let attack_t = attacks[j];
+            let start = aligned[groups[g].1[0]].audio_start;
+            // Every matched group pins a knot, however small the δ:
+            // the group is proven to sound at this attack. Skipping
+            // the knot (for a small δ) leaves the group unpinned, and
+            // the curve's interpolation between its neighbors then
+            // drags it off the very attack it matched.
+            knots.push((groups[g].0, attack_t - start));
+        }
+        k = cell.prev_k;
+    }
+    knots.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    knots
+}
+
+/// The piecewise-linear correction through `knots`, constant outside
+/// them: the outermost proven corrections hold rather than inventing a
+/// slope into unproven territory.
+fn correction_curve(knots: Vec<(f64, f64)>) -> impl Fn(f64) -> f64 {
+    move |s: f64| -> f64 {
+        if knots.is_empty() {
+            return 0.0;
+        }
+        if s <= knots[0].0 {
+            return knots[0].1;
+        }
+        if s >= knots.last().expect("knots non-empty").0 {
+            return knots.last().expect("knots non-empty").1;
+        }
+        let upper = knots.partition_point(|knot| knot.0 < s);
+        let (s0, c0) = knots[upper - 1];
+        let (s1, c1) = knots[upper];
+        let weight = (s - s0) / (s1 - s0);
+        c0 + (c1 - c0) * weight
+    }
+}
+
+/// Applies the refine curve to a score-time-indexed sample list (the
+/// exported score→audio map), then re-clamps monotone: the map is a
+/// function of score time.
+fn apply_correction_curve(samples: &mut [f64], knots: &[(f64, f64)], hop: f64) {
+    if knots.is_empty() {
+        return;
+    }
+    let correction_at = correction_curve(knots.to_vec());
+    for (frame, sample) in samples.iter_mut().enumerate() {
+        *sample += correction_at(frame as f64 * hop);
+    }
+    let mut last = 0.0_f64;
+    for sample in samples.iter_mut() {
+        *sample = (*sample).max(last);
+        last = *sample;
+    }
+}
+
+/// Unit-normalizes a chroma frame: cosine comparisons only care about
+/// direction (the mix's loudness contour must not bias fit).
+fn unit(v: &[f32; 12]) -> [f32; 12] {
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if n > 0.0 {
+        v.map(|x| x / n)
+    } else {
+        *v
+    }
 }
 
 /// Cosine distance between chroma frames: 0 = identical, 1 = uncorrelated.
@@ -743,5 +1650,187 @@ mod tests {
         assert!(warp.mean_cost < 0.01, "cost {:.3}", warp.mean_cost);
         assert_eq!(warp.warp.first().copied(), Some((0, 0)));
         assert_eq!(warp.warp.last().copied(), Some((99, 9)));
+    }
+
+    #[test]
+    fn refine_pulls_a_displaced_onset_back_between_its_neighbors() {
+        // The audio plays four separated notes with rests between them;
+        // the aligned map slid the second onset (p62) 1.3 s late, into
+        // the rest after its true position — the warp error this pass
+        // exists to repair. Its aligned slice fits silence (base ≈ 0,
+        // the evidence of displacement); shift competition finds the
+        // content 1.3 s earlier; the other onsets lock at their aligned
+        // times; and the correction rides the curve back. Everything
+        // stays monotone in score order.
+        let score = vec![
+            note(60, 0.0, 1.2),
+            note(62, 1.6, 2.8),
+            note(64, 3.2, 4.4),
+            note(65, 4.8, 6.0),
+        ];
+        let chroma = chroma_of(&render_sines(&score));
+        let truth: Vec<f64> = score.iter().map(|n| n.start_time).collect();
+        let mut aligned: Vec<AlignedNoteEvent> = score
+            .iter()
+            .zip(&truth)
+            .map(|(n, &start)| AlignedNoteEvent {
+                pitch: n.pitch,
+                audio_start: start,
+                audio_end: start + 1.2,
+                score_start: n.start_time,
+                score_end: n.end_time,
+                velocity: 100,
+                track: 0,
+                confidence: 1.0,
+            })
+            .collect();
+        aligned[1].audio_start = truth[1] + 1.3; // the slide, into the rest
+        aligned[1].audio_end = truth[1] + 1.3 + 1.2;
+
+        // The score→audio map mirrors the RAW alignment (in production
+        // both come from the same note map): score time → the raw
+        // aligned audio at that score time, piecewise-linear.
+        let raw_pairs: Vec<(f64, f64)> = aligned
+            .iter()
+            .map(|n| (n.score_start, n.audio_start))
+            .collect();
+        let raw_at = |s: f64| -> f64 {
+            if s <= raw_pairs[0].0 {
+                return raw_pairs[0].1;
+            }
+            if s >= raw_pairs.last().expect("non-empty").0 {
+                return raw_pairs.last().expect("non-empty").1;
+            }
+            let upper = raw_pairs.partition_point(|pair| pair.0 < s);
+            let (s0, a0) = raw_pairs[upper - 1];
+            let (s1, a1) = raw_pairs[upper];
+            let weight = (s - s0) / (s1 - s0);
+            a0 + (a1 - a0) * weight
+        };
+        let chroma_hop = chroma.hop_time;
+        let mut score_to_audio: Vec<f64> = (0..chroma.frames.len())
+            .map(|frame| raw_at(frame as f64 * chroma_hop))
+            .collect();
+
+        let anchors = refine_note_timing(
+            &mut aligned,
+            &mut score_to_audio,
+            &chroma.frames,
+            chroma.hop_time,
+            1,
+        );
+        assert!(
+            anchors >= 4,
+            "all four onsets should anchor across rounds: {anchors}"
+        );
+        for (note, &start) in aligned.iter().zip(&truth) {
+            assert!(
+                (note.audio_start - start).abs() < 0.1,
+                "pitch {} landed at {:.3}, content at {start:.3}",
+                note.pitch,
+                note.audio_start
+            );
+        }
+        assert!(
+            aligned.windows(2).all(|pair| pair[0].audio_start <= pair[1].audio_start),
+            "refined starts must stay monotone in score order"
+        );
+        // Confidences were recomputed at the refined positions: the
+        // recovered note now sits on its own content.
+        assert!(
+            aligned[1].confidence > 0.8,
+            "recovered note confidence {:.2}",
+            aligned[1].confidence
+        );
+        // The score→audio map rode the same corrections: at the
+        // displaced note's score time it points at the recovered
+        // audio position, and it stays monotone.
+        let mapped = score_to_audio
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                (**a - aligned[1].audio_start)
+                    .abs()
+                    .partial_cmp(&(**b - aligned[1].audio_start).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(_, v)| *v)
+            .unwrap_or(0.0);
+        assert!(
+            (mapped - aligned[1].audio_start).abs() < 0.15,
+            "score map must follow the repair near score {:.2}: {mapped:.3} vs {:.3}",
+            aligned[1].score_start,
+            aligned[1].audio_start
+        );
+        assert!(
+            score_to_audio.windows(2).all(|pair| pair[0] <= pair[1]),
+            "score map must stay monotone"
+        );
+    }
+
+    #[test]
+    fn refine_keeps_a_clean_alignment_untouched() {
+        // Control for the repair: an aligned map already on its content
+        // must produce no meaningful corrections — every onset locks,
+        // the curve is zero, and nothing moves.
+        let score = melody();
+        let chroma = chroma_of(&render_sines(&score));
+        let mut aligned: Vec<AlignedNoteEvent> = score
+            .iter()
+            .map(|n| AlignedNoteEvent {
+                pitch: n.pitch,
+                audio_start: n.start_time,
+                audio_end: n.end_time,
+                score_start: n.start_time,
+                score_end: n.end_time,
+                velocity: 100,
+                track: 0,
+                confidence: 1.0,
+            })
+            .collect();
+        let before: Vec<f64> = aligned.iter().map(|n| n.audio_start).collect();
+
+        let mut score_to_audio: Vec<f64> = chroma
+            .frames
+            .iter()
+            .enumerate()
+            .map(|(frame, _)| frame as f64 * chroma.hop_time)
+            .collect();
+        refine_note_timing(
+            &mut aligned,
+            &mut score_to_audio,
+            &chroma.frames,
+            chroma.hop_time,
+            1,
+        );
+        for (note, &was) in aligned.iter().zip(&before) {
+            assert!(
+                (note.audio_start - was).abs() < 0.05,
+                "clean alignment moved: {:.3} → {:.3}",
+                was,
+                note.audio_start
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_score_notes_align_as_one() {
+        // One printed note transcribed twice (same pitch, track, and
+        // start) must not double its weight in the synthesized
+        // reference: the timeline carries a single event, with the
+        // longest end winning.
+        let mut score = melody();
+        score.push(note(60, 0.0, 1.0)); // duplicate of the first note
+        let chroma = chroma_of(&render_sines(&score));
+        let result = align(&score, &chroma, AlignmentOptions::default()).unwrap();
+        assert_eq!(result.timeline.notes.len(), score.len() - 1);
+        let merged = result
+            .timeline
+            .notes
+            .iter()
+            .find(|n| n.pitch == 60)
+            .expect("the kept note");
+        assert!((merged.audio_end - merged.audio_start - 1.0).abs() < 0.2,
+            "merged note keeps the longest duration: {:.3}", merged.duration());
     }
 }
