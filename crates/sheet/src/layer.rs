@@ -45,10 +45,14 @@ const MIN_VISIBLE_SECONDS: f64 = 3.0 / 30.0;
 /// One highlightable note: its aligned audio window plus where it sits
 /// on the strip.
 #[derive(Debug, Clone, PartialEq)]
-struct Highlight {
-    audio_start: f64,
-    audio_end: f64,
-    spot: NoteSpot,
+pub struct Highlight {
+    /// Audio (recording) time the note starts sounding.
+    pub audio_start: f64,
+    /// Audio time the note stops sounding (window floored to
+    /// [`MIN_VISIBLE_SECONDS`] so short notes still render).
+    pub audio_end: f64,
+    /// Where the note sits on the strip.
+    pub spot: NoteSpot,
 }
 
 /// A screen-space recolor region for one frame: the bounding box
@@ -202,6 +206,13 @@ impl SheetLayer {
     /// Notes that carry highlight geometry, of all aligned notes.
     pub fn highlighted_notes(&self) -> usize {
         self.highlights.len()
+    }
+
+    /// The highlight windows — each note's aligned audio span plus its
+    /// strip spot — for probes that verify the rendered video (which
+    /// notes must be mint at a given time, and where on screen).
+    pub fn highlights(&self) -> &[Highlight] {
+        &self.highlights
     }
 
     /// Draws the sheet band over `frame` (RGBA8, `canvas` pixels) for

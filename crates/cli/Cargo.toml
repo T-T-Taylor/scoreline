@@ -19,4 +19,5 @@ scoreline-pdf-input = { workspace = true }
 image = { workspace = true }
 scoreline-alignment = { workspace = true }
 scoreline-audio-features = { workspace = true }
+scoreline-sheet = { workspace = true }
 scoreline-video-io = { workspace = true }
