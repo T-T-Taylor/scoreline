@@ -118,6 +118,12 @@ pub enum NoteSpotOrigin {
     /// prediction — the lit mate vouches for the position the gates
     /// could not prove.
     ChordInk,
+    /// The spot's own position passed the head-shape gate with no
+    /// mate to vouch: the ink inside a head-scale ellipse at the
+    /// prediction has a notehead's proportions (a whole-chord stack
+    /// the detector fused and rejected, or a mateless note). Same
+    /// gate as completion — only notehead-proportioned ink recolors.
+    ProvenInk,
     /// Neither — the spot keeps a tightened prediction box. This is
     /// the fallback the snap fallback exists for.
     Prediction,
@@ -157,6 +163,10 @@ pub struct SheetStrip {
     /// ([`NoteSpotOrigin::ChordInk`]): a lit chord-mate vouched for
     /// the note's position. Chords light whole or not at all.
     pub chord_completed: usize,
+    /// Prediction spots self-proved to ink recolors
+    /// ([`NoteSpotOrigin::ProvenInk`]): nobody vouched for them, but
+    /// the ink at the prediction passed the head-shape gate.
+    pub self_proved: usize,
     /// Detected heads no note claimed (false positives — extra clef
     /// ink, undetected fused heads' partners). The monotone matcher
     /// leaves them unlit; they only matter if the count grows.
@@ -402,32 +412,131 @@ pub fn build_strip(
         }
         let count = boxes.len();
 
-        // Box boundaries per measure: proportional to measure duration,
-        // monotone, and the last measure always runs to the page's
-        // final box. Each measure claims at least one box when any
-        // remain — a short pickup measure rounds to zero boxes
-        // otherwise, and its notes collapse onto the system's brace.
-        let total: f64 = spans.iter().map(|span| span.duration).sum();
-        let mut boundary: Vec<usize> = Vec::with_capacity(spans.len() + 1);
-        let mut cum = 0.0_f64;
-        boundary.push(0);
-        for span in spans {
-            cum += span.duration;
-            let next = if total > 0.0 {
-                (cum / total * count as f64).round() as usize
-            } else {
-                ((boundary.len() as f64) / spans.len().max(1) as f64 * count as f64).round()
-                    as usize
-            };
-            let previous = *boundary.last().expect("seeded");
-            boundary.push((next.max(previous + 1)).min(count));
+        // Box boundaries per measure: a small DP over spans × segments.
+        // Each span takes a consecutive run of segments, priced by how
+        // far its take strays from the measure's own printed-bar count.
+        // A bar is the page's median walk — the notated meter's
+        // footprint, which merges and under-walks average out — so a
+        // two-bar merge expects two segments and a phantom split
+        // expects one. A walk overrunning the bar by half a beat or
+        // more is oemer's un-split merge: at least two printed bars,
+        // and the only kind of measure allowed one segment beyond its
+        // count, because when the detected barlines outnumber the
+        // spans the surplus belongs to a merged measure — a plain
+        // measure must never steal a neighbor's segment. Where the
+        // expected counts sum to the segment count (the common case)
+        // the allocation is exact and unique; the old
+        // duration-proportional split instead rounded cumulatively, so
+        // one inflated boundary pushed every following measure a bar
+        // late and predictions aimed at the wrong measure's ink.
+        // Width (the duration's share of the page's engraved width)
+        // only breaks ties between equal-count allocations.
+        let mut sorted_q: Vec<f64> = spans
+            .iter()
+            .map(|span| f64::from(span.length_q))
+            .filter(|len| *len > 0.0)
+            .collect();
+        sorted_q.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        // Lower middle: with an even count the upper middle can land on
+        // a merge's inflated walk and inflate every bar reading.
+        let bar_q = sorted_q
+            .get((sorted_q.len().saturating_sub(1)) / 2)
+            .copied()
+            .or(sorted_q.last().copied())
+            .unwrap_or(0.0);
+        let total_q: f64 = spans.iter().map(|span| f64::from(span.length_q)).sum();
+        let total_width: f32 = boxes.iter().map(|(x0, x1)| x1 - x0).sum();
+        let space = placements[placement_base].space;
+        // Cost weights: a segment of count deviation dominates; width
+        // deviations are tie-breaks only.
+        const COUNT_COST: f32 = 1.0;
+        const WIDTH_COST: f32 = 0.15;
+        // Per span: expected segment count, and whether the walk
+        // overran the bar (an un-split oemer merge).
+        let expected_bars: Vec<usize> = spans
+            .iter()
+            .map(|span| {
+                let len = f64::from(span.length_q);
+                let raw = if bar_q > 0.5 {
+                    (len / bar_q).round() as usize
+                } else {
+                    1
+                };
+                if bar_q > 0.5 && len > bar_q + 0.5 {
+                    raw.max(2)
+                } else {
+                    raw.max(1)
+                }
+            })
+            .collect();
+        let overfull: Vec<bool> = spans
+            .iter()
+            .map(|span| bar_q > 0.5 && f64::from(span.length_q) > bar_q + 0.5)
+            .collect();
+        let mut dp = vec![vec![f32::INFINITY; count + 1]; spans.len() + 1];
+        let mut take = vec![vec![0_usize; count + 1]; spans.len() + 1];
+        let mut prefix = vec![0.0_f32; count + 1];
+        for (index, (x0, x1)) in boxes.iter().enumerate() {
+            prefix[index + 1] = prefix[index] + (x1 - x0);
         }
-        if let Some(last) = boundary.last_mut() {
-            *last = count;
+        let mut takes = vec![0_usize; spans.len()];
+        // Escalating attempts: first only merged measures may take one
+        // segment beyond their count (the surplus belongs to a merge).
+        // If no allocation closes the segment ledger — detection found
+        // far more barlines than the spans can claim — let any measure
+        // take one extra, then finally lift the cap entirely (a
+        // straddled measure spanning several systems' boxes).
+        for extra in 0..=2_usize {
+            for row in &mut dp {
+                row.iter_mut().for_each(|cell| *cell = f32::INFINITY);
+            }
+            for row in &mut take {
+                row.iter_mut().for_each(|cell| *cell = 0);
+            }
+            dp[0][0] = 0.0;
+            for (i, span) in spans.iter().enumerate() {
+                let expected = if total_q > 0.0 {
+                    (f64::from(total_width) * f64::from(span.length_q) / total_q) as f32
+                } else {
+                    0.0
+                };
+                let bars = expected_bars[i];
+                let cap = bars
+                    + match extra {
+                        0 => if overfull[i] { 1 } else { 0 },
+                        1 => 1,
+                        _ => count,
+                    };
+                for t in 0..=count {
+                    let base = dp[i][t];
+                    if !base.is_finite() {
+                        continue;
+                    }
+                    for taken in 0..=(count - t).min(cap) {
+                        let actual = prefix[t + taken] - prefix[t];
+                        let cost = base
+                            + (taken as f64 - bars as f64).abs() as f32 * COUNT_COST
+                            + ((actual - expected).abs() / space) * WIDTH_COST;
+                        if cost < dp[i + 1][t + taken] {
+                            dp[i + 1][t + taken] = cost;
+                            take[i + 1][t + taken] = taken;
+                        }
+                    }
+                }
+            }
+            if dp[spans.len()][count].is_finite() {
+                let mut cursor = count;
+                for i in (0..spans.len()).rev() {
+                    takes[i] = take[i + 1][cursor];
+                    cursor -= takes[i];
+                }
+                break;
+            }
         }
 
-        for (local, span) in spans.iter().enumerate() {
-            let (first, last) = (boundary[local], boundary[local + 1]);
+        let mut first = 0_usize;
+        for (span, taken) in spans.iter().zip(&takes) {
+            let last = first + taken;
             let (run_x0, run_x1) = if first < last {
                 (boxes[first].0, boxes[last - 1].1)
             } else if first < count {
@@ -464,6 +573,7 @@ pub fn build_strip(
                     });
                 }
             }
+            first = last;
         }
 
         measure_offset += spans.len() as u32;
@@ -590,6 +700,29 @@ pub fn build_strip(
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.cy.partial_cmp(&b.cy).unwrap_or(std::cmp::Ordering::Equal))
         });
+        // Raster ties split a stacked chord's heads across a
+        // sub-pixel x difference (105 vs 106), so plain (x, y) order
+        // can run against the notes' pitch-row order and a strict
+        // order constraint would strand a mate on nothing. Cluster
+        // near-equal x — one chord's printed column — and order each
+        // cluster by y: within the column, pitch rows are the truth.
+        let cluster_tol = space * CHORD_TIE_SPACES;
+        let mut clustered: Vec<Head> = Vec::with_capacity(band_heads.len());
+        let mut column: Vec<Head> = Vec::new();
+        for head in band_heads {
+            if let Some(first) = column.first() {
+                if head.cx - first.cx > cluster_tol {
+                    column.sort_by(|a, b| {
+                        a.cy.partial_cmp(&b.cy).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    clustered.append(&mut column);
+                }
+            }
+            column.push(head);
+        }
+        column.sort_by(|a, b| a.cy.partial_cmp(&b.cy).unwrap_or(std::cmp::Ordering::Equal));
+        clustered.append(&mut column);
+        let band_heads = clustered;
         note_indices.sort_by(|&a, &b| {
             let (ax, ay, _) = predictions[a].expect("band holds placed notes only");
             let (bx, by, _) = predictions[b].expect("band holds placed notes only");
@@ -597,118 +730,143 @@ pub fn build_strip(
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| ay.partial_cmp(&by).unwrap_or(std::cmp::Ordering::Equal))
         });
-        let mut cursor = 0_usize;
-        let mut consumed = 0_usize;
-        for (position, &note_index) in note_indices.iter().enumerate() {
+
+        // Monotone assignment, one DP per band. A note's predicted x
+        // comes from the beat fraction, and an engraver's spacing is
+        // not linear: in dense measures the two orders diverge enough
+        // that a greedy first-nearest match pairs wrong — stealing a
+        // neighbour's head and stranding both sides (the medley page
+        // held 122 unclaimed heads against 84 dark notes). So solve
+        // the band whole: matched pairs keep scan order on both
+        // sides — a head never serves two notes, a note claims at
+        // most one head — and the total note-head distance is
+        // minimal. Chord mates sharing a predicted x pair with the
+        // stacked heads at the printed x in y order; a drifted
+        // prediction prefers skipping over a long bad reach.
+        let note_count = note_indices.len();
+        let head_count = band_heads.len();
+        let ledger = space * 2.5;
+        // Pair costs in staff-space²; a pair beyond the y gate is
+        // forbidden — an on-staff note must not claim a head an
+        // octave away just because x lines up. Off-staff predictions
+        // (cross-staff engraving, the odd mis-assigned staff) match
+        // on x alone.
+        let mut cost = vec![vec![f32::INFINITY; head_count]; note_count];
+        for (i, &note_index) in note_indices.iter().enumerate() {
             let (x, y, _) = predictions[note_index].expect("band holds placed notes only");
-            // Cross-staff engraving and the odd mis-assigned staff
-            // predict a pitch row outside every staff's span — often
-            // well between the staves — while the note's true head
-            // sits on one of them. Such a y cannot gate anything:
-            // the note matches on x alone (scan order + consumption
-            // pick the head), with the same window rules as below.
-            let ledger = space * 2.5;
             let on_staff = staff_spans[band]
                 .iter()
                 .any(|&(top, bottom)| y >= top - ledger && y <= bottom + ledger);
-            // Past heads too far left to ever match; scan the gate
-            // window for the nearest head in y (chord-mates consume
-            // same-x heads in y order — both sides are sorted).
-            while cursor < band_heads.len()
-                && band_heads[cursor].cx < x - space * MATCH_GATE_X_SPACES
-            {
-                cursor += 1;
-            }
-            // A note predicting left of every remaining head is a
-            // system-start beat: its measure box opens at the brace,
-            // and engraving insets the first notehead past clef and
-            // key — up to a dozen spaces on wide headers. Such a note
-            // matches against the leading head cluster, y gate intact:
-            // the note's own head is the nearest in pitch, and
-            // consumption keeps chord-mates and later beats in order.
-            let mut end = x + space * MATCH_GATE_X_SPACES;
-            if cursor < band_heads.len()
-                && x < band_heads[cursor].cx - space * MATCH_GATE_X_SPACES
-            {
-                end = band_heads[cursor].cx + space * MATCH_GATE_X_SPACES;
-            }
-            let scan_from = cursor;
-            let mut best: Option<(usize, f32)> = None;
-            let mut scan = cursor;
-            while scan < band_heads.len() && band_heads[scan].cx <= end {
-                let dy = (band_heads[scan].cy - y).abs();
-                if !on_staff {
-                    // Off-staff prediction: nearest x wins — the first
-                    // head in the window, scan order being x order.
-                    best = Some((scan, dy));
-                    break;
+            for (j, head) in band_heads.iter().enumerate() {
+                let dy = (head.cy - y).abs();
+                if on_staff && dy > space * MATCH_GATE_Y_SPACES {
+                    continue;
                 }
-                if dy <= space * MATCH_GATE_Y_SPACES
-                    && best.is_none_or(|(_, best_dy)| dy < best_dy)
-                {
-                    best = Some((scan, dy));
-                }
-                scan += 1;
+                let dx = (head.cx - x).abs();
+                // Reaches past the gate saturate: a system-start
+                // measure's heads print inset past clef and key —
+                // several spaces right of the box's beat-0 x — and a
+                // dense measure's compressed spacing drifts too.
+                // Skipping that ink would strand real heads, so
+                // beyond the gate x stops carrying distance signal
+                // and the y gate plus the order constraint decide.
+                let reach = (dx / space).min(MATCH_GATE_X_SPACES);
+                cost[i][j] = reach * reach + (dy * dy) / (space * space);
             }
-            let track = score.notes.get(note_index).map_or(0, |note| note.track);
-            if let Some((head_index, _)) = best {
-                let head = &band_heads[head_index];
-                let (min_x, min_y) = head
-                    .pixels
-                    .iter()
-                    .copied()
-                    .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
-                    .expect("a matched head carries pixels");
-                let (max_x, max_y) = head
-                    .pixels
-                    .iter()
-                    .copied()
-                    .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
-                    .expect("a matched head carries pixels");
-                let mut pixels = head.pixels.clone();
-                pixels.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-                notes[note_index] = Some(NoteSpot {
-                    x: head.cx,
-                    y: head.cy,
-                    half_w: ((max_x - min_x + 1) as f32 * 0.5).max(space * 0.35),
-                    half_h: ((max_y - min_y + 1) as f32 * 0.5).max(space * 0.3),
-                    pixels,
-                    origin: NoteSpotOrigin::HeadInk,
-                    track,
-                });
-                heads_matched += 1;
-                consumed += 1;
-                // Chord-mate pull-back: the next note predicting the
-                // same x shares this beat, and this note's head has
-                // equal-x neighbours — stacked chord heads sort by y,
-                // so the mate's head may sit just *before* the one
-                // just claimed (raster ties: 491.3 < 491.4). A cursor
-                // that only moves forward would strand it — rewind to
-                // the matched head's equal-x cluster start so the
-                // mate rescans the cluster; each mate's own head is
-                // its nearest in y, so nobody re-claims another's.
-                let mate = note_indices.get(position + 1).is_some_and(|&next| {
-                    let (next_x, _, _) = predictions[next].expect("band holds placed notes only");
-                    next_x - x <= space * CHORD_TIE_SPACES
-                });
-                if mate {
-                    let matched_cx = band_heads[head_index].cx;
-                    let mut start = head_index;
-                    while start > scan_from
-                        && band_heads[start - 1].cx >= matched_cx - space * CHORD_TIE_SPACES
-                    {
-                        start -= 1;
+        }
+        // Skipping (note or head unmatched) costs what a full-gate
+        // reach would, so a pair matches only when it beats leaving
+        // both sides alone.
+        let skip_cost = MATCH_GATE_X_SPACES * MATCH_GATE_X_SPACES;
+        let mut total = vec![vec![f32::INFINITY; head_count + 1]; note_count + 1];
+        // 0 = head j-1 stays unmatched, 1 = match, 2 = note i-1 stays
+        // unmatched.
+        let mut back = vec![vec![0_u8; head_count + 1]; note_count + 1];
+        total[0][0] = 0.0;
+        for i in 0..=note_count {
+            for j in 0..=head_count {
+                if i > 0 {
+                    let candidate = total[i - 1][j] + skip_cost;
+                    if candidate < total[i][j] {
+                        total[i][j] = candidate;
+                        back[i][j] = 2;
                     }
-                    cursor = start;
-                } else {
-                    cursor = head_index + 1;
+                    if j > 0 {
+                        let pair = cost[i - 1][j - 1];
+                        if pair.is_finite() {
+                            let candidate = total[i - 1][j - 1] + pair;
+                            if candidate < total[i][j] {
+                                total[i][j] = candidate;
+                                back[i][j] = 1;
+                            }
+                        }
+                    }
                 }
+                if j > 0 {
+                    let candidate = total[i][j - 1] + skip_cost;
+                    if candidate < total[i][j] {
+                        total[i][j] = candidate;
+                        back[i][j] = 0;
+                    }
+                }
+            }
+        }
+        let mut pairs = Vec::new();
+        let (mut i, mut j) = (note_count, head_count);
+        while i > 0 || j > 0 {
+            match back[i][j] {
+                1 => {
+                    pairs.push((i - 1, j - 1));
+                    i -= 1;
+                    j -= 1;
+                }
+                2 => i -= 1,
+                _ => j -= 1,
+            }
+        }
+        pairs.reverse();
+
+        let mut note_matched = vec![false; note_count];
+        for &(ni, hj) in &pairs {
+            note_matched[ni] = true;
+            let note_index = note_indices[ni];
+            let head = &band_heads[hj];
+            let (min_x, min_y) = head
+                .pixels
+                .iter()
+                .copied()
+                .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+                .expect("a matched head carries pixels");
+            let (max_x, max_y) = head
+                .pixels
+                .iter()
+                .copied()
+                .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+                .expect("a matched head carries pixels");
+            let mut pixels = head.pixels.clone();
+            pixels.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let track = score.notes.get(note_index).map_or(0, |note| note.track);
+            notes[note_index] = Some(NoteSpot {
+                x: head.cx,
+                y: head.cy,
+                half_w: ((max_x - min_x + 1) as f32 * 0.5).max(space * 0.35),
+                half_h: ((max_y - min_y + 1) as f32 * 0.5).max(space * 0.3),
+                pixels,
+                origin: NoteSpotOrigin::HeadInk,
+                track,
+            });
+            heads_matched += 1;
+        }
+
+        // Notes the assignment left unmatched: the snap fallback —
+        // the nearest detection-grade head in the window. Its pixels
+        // ride along, so the recolor lights the whole notehead by
+        // membership instead of stroking a box around it.
+        for (ni, &note_index) in note_indices.iter().enumerate() {
+            if note_matched[ni] {
                 continue;
             }
-            // No head claimed this note: the snap fallback — the
-            // nearest detection-grade head in the window. Its pixels
-            // ride along, so the recolor lights the whole notehead by
-            // membership instead of stroking a box around it.
+            let (x, y, _) = predictions[note_index].expect("band holds placed notes only");
             let snap = snap_spot_to_ink(
                 &canvas,
                 x,
@@ -733,6 +891,7 @@ pub fn build_strip(
             }
             let mut pixels = snapped_spot.pixels;
             pixels.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let track = score.notes.get(note_index).map_or(0, |note| note.track);
             notes[note_index] = Some(NoteSpot {
                 x: snapped_spot.x,
                 y: snapped_spot.y,
@@ -747,7 +906,7 @@ pub fn build_strip(
                 track,
             });
         }
-        unmatched_heads += band_heads.len() - consumed;
+        unmatched_heads += head_count - pairs.len();
     }
 
     // Pass 6: chord completion. A chord sounds as one and must light
@@ -895,6 +1054,46 @@ pub fn build_strip(
         }
     }
 
+    // Pass 7: self-proof. A spot still holding a bare prediction after
+    // matching, snap, and completion has ink nobody vouched for — most
+    // often a member of a whole-chord stack the detector fused into
+    // one tall component and rejected, so no mate ever lit to vouch
+    // for it. The shape gate is what actually keeps non-head notation
+    // dark; vouching only decides whose ink gets gathered. So gather
+    // the ink in a head-scale ellipse at the prediction itself and
+    // recolor it when — and only when — it has a notehead's
+    // proportions. Paper, stems, beams, ledger lines, and accidentals
+    // fail the gate and stay dark.
+    let mut self_proved = 0_usize;
+    for index in 0..score.sheet.len() {
+        if notes[index]
+            .as_ref()
+            .is_none_or(|spot| spot.origin != NoteSpotOrigin::Prediction)
+        {
+            continue;
+        }
+        let Some((x, y, space)) = predictions[index] else {
+            continue;
+        };
+        let proven = chord_force_ink(&canvas, x, y, space);
+        if proven.pixels.is_empty() {
+            continue;
+        }
+        let mut pixels = proven.pixels;
+        pixels.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let track = score.notes.get(index).map_or(0, |note| note.track);
+        notes[index] = Some(NoteSpot {
+            x: proven.x,
+            y: proven.y,
+            half_w: proven.half_w,
+            half_h: proven.half_h,
+            pixels,
+            origin: NoteSpotOrigin::ProvenInk,
+            track,
+        });
+        self_proved += 1;
+    }
+
     let heads: Vec<Head> = heads_per_band.into_iter().flatten().collect();
 
     Ok(SheetStrip {
@@ -909,6 +1108,7 @@ pub fn build_strip(
         inkless_notes: inkless,
         heads_matched,
         chord_completed,
+        self_proved,
         unmatched_heads,
         objects,
         heads,
@@ -1615,6 +1815,172 @@ mod tests {
         assert!((low.y - 50.0).abs() < 2.0, "low note on its own head");
         assert!((high.y - 35.0).abs() < 2.0, "high note on its own head");
         assert!(!low.pixels.is_empty() && !high.pixels.is_empty());
+    }
+
+    #[test]
+    fn a_merged_measure_takes_two_segments_and_the_rest_stay_on_their_barlines() {
+        // The medley page-2 defect: oemer's measures mix merged printed
+        // bars (a 6-quarter walk over two barlines) with under-walked
+        // ones, so the segment count outnumbers the measures. The old
+        // duration-proportional split rounded cumulatively — one
+        // inflated boundary pushed every following measure a bar late,
+        // and highlights aimed at the wrong measure's ink. The DP
+        // prices each measure's own take: the merged measure claims two
+        // segments, every other measure keeps one, and the runs stay on
+        // their printed barlines.
+        let image = barline_page(&[20.0, 115.0, 210.0, 305.0, 400.0, 495.0, 590.0]);
+        let span = |measure, length: f64| MeasureSpan {
+            measure,
+            start_time: 0.0,
+            duration: length,
+            length_q: length as f32,
+        };
+        let lengths = [3.0_f64, 6.0, 2.0, 2.0, 2.0, 3.0, 3.0];
+        let score = TranscribedScore {
+            notes: Vec::new(),
+            sheet: Vec::new(),
+            pages: vec![PageTranscription {
+                image: Some(image),
+                notes: Vec::new(),
+                sheet: Vec::new(),
+                measures: lengths
+                    .iter()
+                    .enumerate()
+                    .map(|(measure, len)| span(measure as u32, *len))
+                    .collect(),
+            }],
+            measures: lengths
+                .iter()
+                .enumerate()
+                .map(|(measure, len)| span(measure as u32, *len))
+                .collect(),
+            staves_per_system: 1,
+        };
+        let strip = build_strip(&score, 1).expect("fixture builds");
+
+        // Box left edges, from the barline columns: the page's single
+        // system rescales at exactly 1.0 (the uniform band height is
+        // this system's own height), and the first band's offset is two
+        // margins (the strip's left edge plus the preceding band's
+        // margin), so strip x = 2·MARGIN + page x.
+        let edges: Vec<f32> = [20.0, 115.0, 210.0, 305.0, 400.0, 495.0, 590.0]
+            .iter()
+            .map(|x| 2.0 * MARGIN as f32 + x)
+            .collect();
+        let runs = &strip.measure_runs;
+        assert_eq!(runs.len(), 7);
+        assert_eq!(runs[0].x0, edges[0], "first measure on its own barline");
+        assert_eq!(
+            runs[1].x0, edges[1],
+            "merged measure starts on the second barline"
+        );
+        assert_eq!(
+            runs[1].x1, edges[3],
+            "merged measure ends on the fourth barline (two segments)"
+        );
+        // Every later measure starts strictly right of its predecessor.
+        for pair in runs.windows(2) {
+            assert!(
+                pair[1].x0 >= pair[0].x0,
+                "runs advance left to right"
+            );
+        }
+        // The final measure closes the page's last segment.
+        assert_eq!(runs[6].x1, edges[6]);
+    }
+
+    #[test]
+    fn a_surplus_segment_lands_on_the_merged_measure_not_a_neighbor() {
+        // Page 3 of the medley: oemer under-walked a three-bar merge
+        // to 6.5 quarters, and the page's systems hold one more
+        // barline than the spans can claim. The surplus segment must
+        // extend the merged measure (three boxes) — a plain measure
+        // may never take a neighbor's segment, which would push every
+        // later highlight a bar late.
+        let image = barline_page(&[20.0, 120.0, 220.0, 320.0, 420.0]);
+        let span = |measure, length: f64| MeasureSpan {
+            measure,
+            start_time: 0.0,
+            duration: length,
+            length_q: length as f32,
+        };
+        let lengths = [3.0_f64, 6.5];
+        let score = TranscribedScore {
+            notes: Vec::new(),
+            sheet: Vec::new(),
+            pages: vec![PageTranscription {
+                image: Some(image),
+                notes: Vec::new(),
+                sheet: Vec::new(),
+                measures: lengths
+                    .iter()
+                    .enumerate()
+                    .map(|(measure, len)| span(measure as u32, *len))
+                    .collect(),
+            }],
+            measures: lengths
+                .iter()
+                .enumerate()
+                .map(|(measure, len)| span(measure as u32, *len))
+                .collect(),
+            staves_per_system: 1,
+        };
+        let strip = build_strip(&score, 1).expect("fixture builds");
+
+        // Strip x = 2·MARGIN + page x (single system, scale 1.0).
+        let edges: Vec<f32> = [20.0, 120.0, 220.0, 320.0, 420.0]
+            .iter()
+            .map(|x| 2.0 * MARGIN as f32 + x)
+            .collect();
+        let runs = &strip.measure_runs;
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].x0, edges[0]);
+        assert_eq!(runs[0].x1, edges[1], "plain measure keeps its one box");
+        assert_eq!(
+            runs[1].x0, edges[1],
+            "merged measure starts on its own barline"
+        );
+        assert_eq!(
+            runs[1].x1, edges[4],
+            "merged measure absorbs the surplus: three boxes"
+        );
+        let merged_boxes = strip
+            .measures
+            .iter()
+            .filter(|box_| box_.measure == 1)
+            .count();
+        assert_eq!(merged_boxes, 3, "three segments under the merge");
+    }
+
+    /// A one-staff page with staff lines and barline columns at the
+    /// given x positions (detection's raw material for measure boxes).
+    fn barline_page(barlines: &[f32]) -> PageImage {
+        let width = 620_usize;
+        let height = 60_usize;
+        let mut rgba = vec![255_u8; width * height * 4];
+        let fill = |x: usize, y: usize, rgba: &mut [u8]| {
+            let index = (y * width + x) * 4;
+            rgba[index] = 20;
+            rgba[index + 1] = 20;
+            rgba[index + 2] = 20;
+            rgba[index + 3] = 255;
+        };
+        for line in 0..5 {
+            for x in 0..width {
+                fill(x, 10 + line * 10, &mut rgba);
+            }
+        }
+        for x in barlines {
+            let x = (*x as usize).min(width - 1);
+            for y in 10..50 {
+                fill(x, y, &mut rgba);
+            }
+        }
+        PageImage {
+            width: width as u32,
+            height: height as u32,
+            rgba,
+        }
     }
 
     #[test]

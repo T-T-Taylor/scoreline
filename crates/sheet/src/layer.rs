@@ -125,7 +125,8 @@ impl SheetLayer {
                 match spot.origin {
                     NoteSpotOrigin::HeadInk
                     | NoteSpotOrigin::SnappedInk
-                    | NoteSpotOrigin::ChordInk => Some(ScrollKnot {
+                    | NoteSpotOrigin::ChordInk
+                    | NoteSpotOrigin::ProvenInk => Some(ScrollKnot {
                         time: aligned.audio_start,
                         x: spot.x,
                     }),

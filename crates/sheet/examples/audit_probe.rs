@@ -66,6 +66,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         layer.highlighted_notes(),
         score.notes.len() - result.timeline.notes.len(),
     );
+    println!(
+        "strip: heads matched {} | snapped {} | chord completed {} | self-proved {} | inkless {} | unmatched heads {} | skipped {}",
+        strip.heads_matched,
+        strip.ink_snapped,
+        strip.chord_completed,
+        strip.self_proved,
+        strip.inkless_notes,
+        strip.unmatched_heads,
+        strip.skipped_notes,
+    );
 
     let aligned: HashMap<(u64, u8, u16), f64> = result
         .timeline
@@ -95,6 +105,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "  pitch {:3} track {} score {:7.3} audio {}  {}",
                     note.pitch, note.track, note.start_time, audio, origin,
                 );
+                if let Some(Some(spot)) = strip.notes.get(index) {
+                    println!(
+                        "        spot x {:7.2} y {:7.2} half {:4.2}x{:4.2} pixels {:5}",
+                        spot.x, spot.y, spot.half_w, spot.half_h, spot.pixels.len()
+                    );
+                }
             }
             for span in &score.measures {
                 let lo = m.saturating_sub(2);
