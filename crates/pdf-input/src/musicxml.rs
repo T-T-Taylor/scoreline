@@ -729,8 +729,12 @@ const BAR_EPS_Q: f64 = 0.25;
 /// 3. clamps durations overhanging their bar to the next onset on the
 ///    same staff, or the barline (inflated chords),
 ///
-/// then renumbers measures, rebuilds the measure spans, and restamps
-/// every note's placement. Measures the evidence doesn't condemn — the
+/// A measure whose onsets still sit past the bar grid after those
+/// moves — a merged bar the split guards reject, or pickup notes
+/// duplicated past the barline — keeps its walked extent instead of
+/// being compressed onto the next measure's time. Then renumbers
+/// measures, rebuilds the measure spans, and restamps every note's
+/// placement. Measures the evidence doesn't condemn — the
 /// majority on a healthy page — are left exactly as walked. Skipped
 /// entirely for scores with ties: merged notes span measures, so
 /// slicing by measure would corrupt them.
@@ -752,9 +756,12 @@ fn repair_timing(
         translate: Option<(f64, f64)>,
         /// Clamp durations that overhang their bar.
         clamp: bool,
-        /// Whether any move fires — repaired measures span exactly one
-        /// `bar_q` per bar, untouched ones keep their walked extent.
-        repaired: bool,
+        /// Whether the walk compresses to `bars * bar_q` — true only
+        /// when the notes actually fit that grid. Onsets sitting past
+        /// it (a second bar the split guards reject, pickups duplicated
+        /// past the barline) keep the walked extent: compressing would
+        /// stack them on top of the next measure's notes.
+        compress: bool,
     }
     let mut plans: Vec<Plan> = Vec::with_capacity(raw_measures.len());
     for entry in raw_measures {
@@ -762,7 +769,7 @@ fn repair_timing(
             .iter()
             .find(|span| span.part == 0 && span.measure == entry.measure);
         let Some(span) = span else {
-            plans.push(Plan { bars: 1, translate: None, clamp: false, repaired: false });
+            plans.push(Plan { bars: 1, translate: None, clamp: false, compress: false });
             continue;
         };
         let onsets = measure_onsets(raw, span);
@@ -779,8 +786,16 @@ fn repair_timing(
             (1, None)
         };
         let clamp = overfull;
-        let repaired = translate.is_some() || clamp;
-        plans.push(Plan { bars, translate, clamp, repaired });
+        // The last sounding onset after any translation decides: past
+        // the grid it can't be compressed without overlapping what
+        // follows.
+        let last_onset = onsets.last().copied().unwrap_or(0.0);
+        let last_after = match translate {
+            Some((cluster, delta)) if last_onset >= cluster - 1e-6 => last_onset + delta,
+            _ => last_onset,
+        };
+        let compress = overfull && last_after <= bars as f64 * bar_q + BAR_EPS_Q;
+        plans.push(Plan { bars, translate, clamp, compress });
     }
 
     // Apply the moves to every part's slice of the measure.
@@ -794,7 +809,12 @@ fn repair_timing(
                 }
             }
             if plan.clamp {
-                clamp_overhangs(raw, span, bar_q, plan.bars);
+                let end_q = if plan.compress {
+                    plan.bars as f64 * bar_q
+                } else {
+                    span.walked_q
+                };
+                clamp_overhangs(raw, span, bar_q, plan.bars, end_q);
             }
         }
     }
@@ -817,14 +837,14 @@ fn repair_timing(
             .find(|span| span.part == 0 && span.measure == entry.measure)
             .map(|span| span.walked_q)
             .unwrap_or(entry.length_q as f64);
-        let new_len = if plan.repaired {
+        let new_len = if plan.compress {
             plan.bars as f64 * bar_q
         } else {
             walked_q
         };
         for bar in 0..plan.bars {
             let bar_start = entry.start_q - shift + bar as f64 * bar_q;
-            let bar_end = if plan.repaired {
+            let bar_end = if plan.compress {
                 bar_start + bar_q
             } else {
                 entry.end_q - shift
@@ -963,20 +983,31 @@ fn overshoot_shift(onsets: &[f64], walked_q: f64, bar_q: f64) -> Option<(f64, f6
 }
 
 /// Clamps durations that overhang their bar: a duration may run to the
-/// next onset on its own staff, or to the barline, whichever comes
-/// first — never past the bar. This is what turns a `whole`-duration
-/// beat-1 chord into the quarter it was printed as, while a dotted
-/// half under it still rings the whole bar (no later onset on its
-/// staff).
-fn clamp_overhangs(raw: &mut [RawNote], span: &WalkedMeasure, bar_q: f64, bars: usize) {
+/// next onset on its own staff, or to the measure's effective end,
+/// whichever comes first — never past either. This is what turns a
+/// `whole`-duration beat-1 chord into the quarter it was printed as,
+/// while a dotted half under it still rings the whole bar (no later
+/// onset on its staff). A split measure clamps bar by bar; a single
+/// bar clamps to `end_q` — the bar grid when the measure compresses,
+/// the walked extent when spilling onsets kept it.
+fn clamp_overhangs(
+    raw: &mut [RawNote],
+    span: &WalkedMeasure,
+    bar_q: f64,
+    bars: usize,
+    end_q: f64,
+) {
     let notes = &mut raw[span.first_raw..span.last_raw];
     let starts: Vec<f64> = notes.iter().map(|note| note.start_q).collect();
     let staves: Vec<u8> = notes.iter().map(|note| note.staff).collect();
     for note in notes.iter_mut() {
         let local = note.start_q - span.start_q;
-        let bar = ((local / bar_q).floor().max(0.0) as usize).min(bars.saturating_sub(1));
-        let bar_end = (bar + 1) as f64 * bar_q;
-        let mut limit = (bar_end - local).max(0.125);
+        let mut limit = if bars > 1 {
+            let bar = ((local / bar_q).floor().max(0.0) as usize).min(bars - 1);
+            ((bar + 1) as f64 * bar_q - local).max(0.125)
+        } else {
+            (end_q - local).max(0.125)
+        };
         for (&other, &staff) in starts.iter().zip(&staves) {
             if staff == note.staff && other > note.start_q + 1e-6 {
                 limit = limit.min(other - note.start_q);
@@ -1589,5 +1620,172 @@ mod tests {
             .map(|meta| meta.measure)
             .collect();
         assert_eq!(merged_indexes, vec![4, 4, 4, 5, 5, 5, 6, 6, 6]);
+    }
+
+    #[test]
+    fn omr_repair_keeps_walked_extent_when_onsets_spill_past_the_bar() {
+        // The page-2 shape: a healthy 3-quarter bar (chords on beats
+        // 1–2, movement on beat 3) followed by two eighth pickups that
+        // walk in at 3.0/3.5 — duplicated past the barline. Compressing
+        // the 4-quarter walk onto one bar would stack those pickups on
+        // the next measure's downbeat, so the measure keeps its walked
+        // extent and the pickups keep their eighth durations.
+        let corrupted = format!(
+            "{}<backup><duration>4</duration></backup>{}{}\
+             <backup><duration>4</duration></backup>{}\
+             <note><rest/><duration>2</duration></note>\
+             <backup><duration>2</duration></backup>{}\
+             <backup><duration>2</duration></backup>{}\
+             <note><rest/><duration>4</duration></note>\
+             <backup><duration>4</duration></backup>{}{}",
+            note_xml("A", 2, 4, "<staff>2</staff>"),
+            note_xml("F", 4, 8, "<staff>1</staff>"),
+            note_xml("C", 4, 8, "<chord/><staff>1</staff>"),
+            note_xml("F", 3, 4, "<staff>2</staff>"),
+            note_xml("F", 5, 4, "<staff>1</staff>"),
+            note_xml("C", 4, 2, "<staff>2</staff>"),
+            note_xml("E", 5, 2, "<staff>1</staff>"),
+            note_xml("C", 5, 2, "<staff>1</staff>"),
+        );
+        // One more healthy bar after the corrupted one: its notes must
+        // start after the full 4-quarter walk, not a compressed 3.
+        let bar = |octave: i32| {
+            (0..3)
+                .map(|_| note_xml("C", octave, 4, ""))
+                .collect::<String>()
+        };
+        let first = format!(
+            "<attributes><divisions>4</divisions></attributes>{}",
+            bar(4)
+        );
+        let xml = score(&[
+            ("1", first.as_str()),
+            ("2", bar(4).as_str()),
+            ("3", bar(4).as_str()),
+            ("4", bar(4).as_str()),
+            ("5", corrupted.as_str()),
+            ("6", bar(4).as_str()),
+        ]);
+        let parsed = parse_musicxml(&xml).expect("parses");
+
+        // 12 healthy notes, then the corrupted bar on its walked
+        // 4-quarter extent: A2/C4/F4 at the downbeat, F3 on beat 2,
+        // F5 on beat 3 with the C4 eighth, then the pickups at
+        // 3.0/3.5 quarters — and the following bar after all of it.
+        assert_eq!(starts(&parsed.notes), vec![
+            0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5,
+            6.0, 6.0, 6.0, 6.5, 7.0, 7.25, 7.5, 7.75,
+            8.0, 8.5, 9.0,
+        ]);
+        // The measure spans its whole walk, not one bar.
+        assert_eq!(parsed.measures.len(), 6);
+        assert_eq!(parsed.measures[4].length_q, 4.0);
+        assert_eq!(parsed.measures[4].duration, 2.0);
+        assert_eq!(parsed.measures[5].start_time, 8.0);
+        // The pickups keep their eighth durations: the clamp runs to
+        // the walked end now, not to the nominal barline.
+        let e5 = parsed
+            .notes
+            .iter()
+            .find(|note| note.pitch == 76 && note.start_time == 7.5)
+            .expect("E5 pickup");
+        assert_eq!(e5.end_time, 7.75);
+        let c5 = parsed
+            .notes
+            .iter()
+            .find(|note| note.pitch == 72 && note.start_time == 7.75)
+            .expect("C5 pickup");
+        assert_eq!(c5.end_time, 8.0);
+    }
+
+    #[test]
+    fn omr_repair_keeps_a_merged_bar_sequential_instead_of_stacking_it() {
+        // The page-2 m5 shape: 6.5 quarters in one measure — two bars
+        // of melody oemer never separated, plus half a quarter of
+        // trailing inflation. The split guards reject it (the length is
+        // off-grid) and the overshoot guard rejects it (too much music
+        // past the barline to pull back), so the walk keeps its extent:
+        // every onset stays sequential, nothing overlaps the next bar.
+        let merged = format!(
+            "{}{}{}{}{}{}{}{}{}{}{}",
+            note_xml("C", 4, 4, ""),
+            note_xml("C", 4, 4, ""),
+            note_xml("C", 4, 2, ""),
+            note_xml("D", 4, 2, ""),
+            note_xml("E", 4, 2, ""),
+            note_xml("E", 4, 2, ""),
+            note_xml("F", 4, 2, ""),
+            note_xml("G", 4, 2, ""),
+            note_xml("A", 4, 2, ""),
+            note_xml("B", 4, 2, ""),
+            note_xml("C", 5, 2, ""),
+        );
+        let bar = |octave: i32| {
+            (0..3)
+                .map(|_| note_xml("C", octave, 4, ""))
+                .collect::<String>()
+        };
+        let first = format!(
+            "<attributes><divisions>4</divisions></attributes>{}",
+            bar(4)
+        );
+        let xml = score(&[
+            ("1", first.as_str()),
+            ("2", bar(4).as_str()),
+            ("3", bar(4).as_str()),
+            ("4", bar(4).as_str()),
+            ("5", merged.as_str()),
+            ("6", bar(4).as_str()),
+        ]);
+        let parsed = parse_musicxml(&xml).expect("parses");
+
+        assert_eq!(starts(&parsed.notes), vec![
+            0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5,
+            6.0, 6.5, 7.0, 7.25, 7.5, 7.75, 8.0, 8.25, 8.5, 8.75, 9.0,
+            9.25, 9.75, 10.25,
+        ]);
+        assert_eq!(parsed.measures[4].length_q, 6.5);
+        assert_eq!(parsed.measures[4].duration, 3.25);
+        assert_eq!(parsed.measures[5].start_time, 9.25);
+    }
+
+    #[test]
+    fn omr_repair_compresses_a_clamp_only_overhang_that_fits() {
+        // The page-2 m20 shape: a full-bar dotted half plus melody, but
+        // beat-3 half-note chords mistyped long walk to 4 quarters with
+        // no onset past 2.5. Nothing spills, so the measure compresses
+        // to one bar and the halves clamp down.
+        let corrupted = format!(
+            "{}<backup><duration>12</duration></backup>{}{}{}{}\
+             <backup><duration>4</duration></backup>{}\
+             <backup><duration>8</duration></backup>{}",
+            note_xml("D", 4, 12, "<staff>1</staff>"),
+            note_xml("C", 6, 4, "<staff>1</staff>"),
+            note_xml("B", 5, 4, "<staff>1</staff>"),
+            note_xml("A", 5, 2, "<staff>1</staff>"),
+            note_xml("G", 5, 2, "<staff>1</staff>"),
+            note_xml("F", 5, 8, "<staff>1</staff>"),
+            note_xml("C", 4, 8, "<staff>2</staff>"),
+        );
+        let xml = healthy_plus(&corrupted);
+        let parsed = parse_musicxml(&xml).expect("parses");
+
+        // D4 and C6 on the downbeat, B5 on beat 2, A5 and the F5/C4
+        // halves on beat 3, G5 on the last eighth — the measure ends
+        // at one bar.
+        assert_eq!(starts(&parsed.notes), vec![
+            0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5,
+            6.0, 6.0, 6.5, 7.0, 7.0, 7.0, 7.25,
+        ]);
+        assert_eq!(parsed.measures.len(), 5);
+        assert_eq!(parsed.measures[4].length_q, 3.0);
+        // The mistyped halves were cut back: nothing sounds past the
+        // barline into the (absent) next measure.
+        let f5 = parsed
+            .notes
+            .iter()
+            .find(|note| note.pitch == 77 && note.start_time == 7.0)
+            .expect("F5 half");
+        assert_eq!(f5.end_time, 7.25, "clamped to the next treble onset");
     }
 }
