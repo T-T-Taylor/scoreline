@@ -502,6 +502,18 @@ pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
                 start_q: walk.measure_start_q,
                 walked_q: walk.measure_max_q - walk.measure_start_q,
             });
+            // Backups are measure-local in MusicXML: a voice rewinding
+            // to the barline must not drag the *next* measure's start
+            // back with it. Oemer's per-staff interleave routinely ends
+            // a measure with the cursor short of the measure's own
+            // extent (st2's final backup under-runs st1's walk), so
+            // handed to the next bar verbatim the cursor re-enters time
+            // the previous measure already occupies — every following
+            // measure shifts early and the bar grid overlaps itself
+            // (six inverted spans on one page of the medley fixture).
+            // The next bar starts where this bar's music ended.
+            walk.abs_q = walk.measure_max_q.max(walk.measure_start_q);
+            walk.last_start_q = walk.abs_q;
             walk.measure += 1;
         }
 
@@ -797,6 +809,24 @@ fn repair_timing(
         let compress = overfull && last_after <= bars as f64 * bar_q + BAR_EPS_Q;
         plans.push(Plan { bars, translate, clamp, compress });
     }
+    if std::env::var_os("SCORELINE_REPAIR_DEBUG").is_some() {
+        for (entry, plan) in raw_measures.iter().zip(&plans) {
+            let walked = walked
+                .iter()
+                .find(|span| span.part == 0 && span.measure == entry.measure);
+            eprintln!(
+                "[repair] raw m{} start_q {:8.3} end_q {:8.3} walked {:6.3} -> bars {} translate {:?} clamp {} compress {}",
+                entry.measure,
+                entry.start_q,
+                entry.end_q,
+                walked.map(|s| s.walked_q).unwrap_or(-1.0),
+                plan.bars,
+                plan.translate,
+                plan.clamp,
+                plan.compress,
+            );
+        }
+    }
 
     // Apply the moves to every part's slice of the measure.
     for (plan, entry) in plans.iter().zip(raw_measures) {
@@ -855,6 +885,12 @@ fn repair_timing(
                 end_q: bar_end.max(bar_start),
                 length_q: ((bar_end - bar_start).max(0.0)) as f32,
             });
+            if std::env::var_os("SCORELINE_REPAIR_DEBUG").is_some() {
+                eprintln!(
+                    "[grid] new m{} bar {}/{} start_q {:8.3} end_q {:8.3} (shift {:6.3})",
+                    next_measure, bar, plan.bars, bar_start, bar_end.max(bar_start), shift
+                );
+            }
             next_measure += 1;
         }
         shift += walked_q - new_len;
@@ -1547,6 +1583,69 @@ mod tests {
             ("4", bar(4).as_str()),
             ("5", tail),
         ])
+    }
+
+    #[test]
+    fn a_backup_underrun_hands_its_full_extent_to_the_next_bar() {
+        // The oemer shape behind the medley's inverted bar grid: a
+        // measure's last voice ends early (its backup under-runs), so
+        // the walk's cursor exits at 2.5 quarters while the measure's
+        // music reaches 3. Handing that short cursor to the next bar
+        // starts it *inside* this one — every following measure shifts
+        // early and the grid overlaps itself (six inverted spans on one
+        // page of the fixture). The next bar starts at the full extent.
+        let corrupted = format!(
+            "{}{}{}<backup><duration>4</duration></backup>{}\
+             <backup><duration>4</duration></backup>{}",
+            note_xml("C", 4, 4, ""),
+            note_xml("C", 4, 4, ""),
+            note_xml("C", 4, 4, ""),
+            note_xml("E", 5, 4, ""),
+            note_xml("G", 3, 2, "<staff>2</staff>"), // eighth: cursor exits at 2.5
+        );
+        let bar = |octave: i32| {
+            (0..3)
+                .map(|_| note_xml("C", octave, 4, ""))
+                .collect::<String>()
+        };
+        let first = format!(
+            "<attributes><divisions>4</divisions></attributes>{}",
+            bar(4)
+        );
+        let xml = score(&[
+            ("1", first.as_str()),
+            ("2", bar(4).as_str()),
+            ("3", bar(4).as_str()),
+            ("4", bar(4).as_str()),
+            ("5", &corrupted),
+            ("6", bar(4).as_str()),
+        ]);
+        let parsed = parse_musicxml(&xml).expect("parses");
+
+        // Measure 5 spans the full 3 quarters (6.0–7.5 s); measure 6
+        // starts at 7.5 s, not at the 2.5-quarter handoff (7.25 s).
+        let (fifth, sixth) = (&parsed.measures[4], &parsed.measures[5]);
+        assert!((fifth.start_time - 6.0).abs() < 1e-9);
+        assert!((fifth.duration - 1.5).abs() < 1e-9);
+        assert!((sixth.start_time - 7.5).abs() < 1e-9);
+        // The corrupted bar's notes: three quarters, then E5 and G3 on
+        // beat 3; the healthy bar follows on the grid.
+        assert_eq!(
+            starts(&parsed.notes),
+            vec![
+                0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.0,
+                7.0, 7.5, 8.0, 8.5,
+            ]
+        );
+        // The whole grid stays monotone.
+        for pair in parsed.measures.windows(2) {
+            assert!(
+                pair[1].start_time >= pair[0].start_time + pair[0].duration - 1e-9,
+                "measure {} starts before measure {} ends",
+                pair[1].measure,
+                pair[0].measure,
+            );
+        }
     }
 
     #[test]
