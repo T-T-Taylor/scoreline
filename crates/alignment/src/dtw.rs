@@ -746,8 +746,10 @@ fn competition_knots(
 /// Chroma flux: frame-to-frame change magnitude per frame (frame 0 is
 /// 0). The audio's attack signal — occupancy chroma fits best inside
 /// sustains, so content fit alone cannot tell an attack from the
-/// sustain after it; the flux can.
-fn chroma_flux(audio_frames: &[[f32; 12]]) -> Vec<f64> {
+/// sustain after it; the flux can. Public for diagnostics: the probe's
+/// flux dump must share the detector's flux and floor computation so
+/// its marks mean what the detector acted on.
+pub fn chroma_flux(audio_frames: &[[f32; 12]]) -> Vec<f64> {
     let mut flux = vec![0.0; audio_frames.len()];
     for f in 1..audio_frames.len() {
         let (a, b) = (&audio_frames[f - 1], &audio_frames[f]);
@@ -785,7 +787,25 @@ fn attack_bonus(flux: &[f64], frame: usize) -> f64 {
 /// maxima above the window's noise floor, merged within two frames.
 /// These are when the recording demonstrably sounds something new —
 /// the hard points the lights must land on.
-fn audio_attacks(audio_frames: &[[f32; 12]], hop: f64) -> Vec<f64> {
+///
+/// The list is deliberately dense. In sustained or rolled passages (a
+/// final chord's decay, pedal wash) the flux stays above the floor for
+/// seconds and every wiggle becomes an "attack" — the medley finale is
+/// a 16.6 s above-floor stretch yielding ~100 attacks where the score
+/// has five onsets. That density is load-bearing, not noise to clean
+/// up: stage 2 picks the nearest attack to each onset's current
+/// position, so noise spread around the true position still anchors it
+/// there. Gating candidates on a flux rise (to suppress walls) was
+/// measured on the medley and regressed verified pins: real onsets in
+/// a dense mix have no pre-attack quiescence — the previous note's
+/// tail keeps flux elevated — so every rise threshold that collapsed
+/// the finale's wall (240 → 3–23 attacks) also dropped anchors on the
+/// intro's and page 2's true onsets (7/7 → 2/7–5/7 kept). There is no
+/// flux threshold separating true onsets from wall churn. The
+/// diagnostic sweep's uncovered counts inflate in wall regions
+/// accordingly; that is the metric's artifact, not the alignment's —
+/// the rendered video arbitrates those regions correct.
+pub fn audio_attacks(audio_frames: &[[f32; 12]], hop: f64) -> Vec<f64> {
     if audio_frames.len() < 8 {
         return Vec::new();
     }
