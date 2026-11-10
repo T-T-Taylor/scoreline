@@ -18,9 +18,11 @@ use serde::Serialize;
 use scoreline_alignment::AlignmentError;
 use scoreline_audio_features::AudioError;
 use scoreline_compositing::{ComposeParams, ComposeStats, CompositingError, compose_video};
-use scoreline_core::{Rect, RenderConfig, StyleType};
+use scoreline_core::{Rect, RenderConfig, StyleType, Theme};
 use scoreline_pdf_input::{PdfInputError, TranscribeOptions, transcribe_score};
-use scoreline_sheet::{DEFAULT_BAND, SheetError, SheetLayer, notes_with_printed_durations};
+use scoreline_sheet::{
+    DEFAULT_BAND, SheetError, SheetLayer, StripOptions, notes_with_printed_durations_with,
+};
 
 /// One export: score PDF + recording → annotated video at `output`.
 #[derive(Debug, Clone)]
@@ -38,6 +40,20 @@ pub struct ExportJob {
     pub window: Option<(f64, f64)>,
     /// PDF rasterization / OMR options (DPI, cache).
     pub transcribe: TranscribeOptions,
+    /// Look overrides for the sheet band — colors, fades, smoke.
+    /// `None` keeps the default theme (white paper, black ink, mint
+    /// highlights, hard edges).
+    pub theme: Option<Theme>,
+    /// Band region override, normalized 0.0–1.0. `None` keeps the
+    /// default full-width band across the top 45% of the frame.
+    pub band: Option<Rect>,
+    /// Band opacity override. `None` keeps 1.0; below 1.0 the whole
+    /// band (paper and ink) lets the video through.
+    pub opacity: Option<f32>,
+    /// Re-layout measures to widths proportional to their printed
+    /// duration, so every measure reads the same size. On by default;
+    /// off restores the engraved spacing.
+    pub uniform_measures: bool,
 }
 
 impl Default for ExportJob {
@@ -49,6 +65,10 @@ impl Default for ExportJob {
             style: StyleType::Horizontal,
             window: None,
             transcribe: TranscribeOptions::default(),
+            theme: None,
+            band: None,
+            opacity: None,
+            uniform_measures: true,
         }
     }
 }
@@ -140,7 +160,11 @@ pub fn run_job(
     // Printed-duration truth: hollow heads (+ dots) override OMR's
     // duration splits before alignment, so windows, the DTW reference,
     // and the highlights all follow what's actually printed.
-    let (notes, strip) = notes_with_printed_durations(&score, score.staves_per_system)?;
+    let strip_options = StripOptions {
+        uniform_measures: job.uniform_measures,
+    };
+    let (notes, strip) =
+        notes_with_printed_durations_with(&score, score.staves_per_system, &strip_options)?;
     if notes.is_empty() {
         return Err(ExportError::NoNotes);
     }
@@ -185,7 +209,9 @@ pub fn run_job(
         (
             RenderConfig {
                 style: StyleType::Horizontal,
-                position: DEFAULT_BAND,
+                position: job.band.unwrap_or(DEFAULT_BAND),
+                theme: job.theme.clone().unwrap_or_default(),
+                opacity: job.opacity.unwrap_or(1.0),
                 ..RenderConfig::default()
             },
             Some(layer),
@@ -195,6 +221,7 @@ pub fn run_job(
             RenderConfig {
                 style: StyleType::Falling,
                 position: Rect::default(),
+                theme: job.theme.clone().unwrap_or_default(),
                 ..RenderConfig::default()
             },
             None,

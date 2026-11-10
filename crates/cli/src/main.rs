@@ -19,9 +19,10 @@
 
 use std::path::PathBuf;
 
-use scoreline_core::StyleType;
+use scoreline_core::{Color, Rect, StyleType, Theme};
 use scoreline_export::{CancelToken, ExportJob, Progress, run_job};
 use scoreline_pdf_input::TranscribeOptions;
+use scoreline_sheet::DEFAULT_BAND;
 
 const USAGE: &str = "\
 scoreline — sheet-scroll & falling-note overlays for real recordings
@@ -36,6 +37,29 @@ options:
                     (Synthesia-style waterfall)
   --start <sec>     compose from this time, with --end (default: whole video)
   --end <sec>       compose up to this time, with --start
+
+sheet band look (sheet style):
+  --highlight <c>[,c]   highlight color(s), #RRGGBB — one per hand/
+                        track, cycled when there are more tracks
+                        (default: mint #41D1A7 for every track)
+  --ink <c>             printed ink color (default: black; white ink
+                        over a dark paper inverts the sheet)
+  --line-color <c>      staff-line color (default: the ink color)
+  --paper <c>           paper color behind the staff (default: white)
+  --paper-opacity <f>   paper see-through, 0.0–1.0 (default: 1.0);
+                        the ink stays strong as the video shows through
+  --band-opacity <f>    whole-band opacity, 0.0–1.0 (default: 1.0)
+  --band-y <f>          band top, 0.0 (top of frame) – 1.0 (default 0)
+  --band-height <f>     band height as a frame fraction (default 0.45;
+                        also scales the printed notes)
+  --fade <f>            edge feather, 0.0–0.45 of the band height —
+                        the band melts into the video (default 0)
+  --smoke <f>           smoke behind the notes, 0.0–1.0 — the paper
+                        thins unevenly, fog-like (default 0)
+  --no-uniform-measures keep each measure's engraved width instead of
+                        re-laying measures to equal sizes
+
+input:
   --dpi <n>         PDF rasterization DPI (default: 300)
   --cache <dir>     OMR cache directory (default: per-user cache dir)
   --no-cache        don't read or write any OMR cache
@@ -47,7 +71,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{USAGE}");
             return Ok(());
         }
-        Ok(ParseOutcome::Run(cli)) => cli,
+        Ok(ParseOutcome::Run(cli)) => *cli,
         Err(message) => return Err(format!("{message}\n\n{USAGE}").into()),
     };
 
@@ -65,6 +89,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         window: cli.window,
         transcribe: cli.options,
+        theme: cli.theme,
+        band: cli.band,
+        opacity: cli.opacity,
+        uniform_measures: cli.uniform_measures,
     };
     let stats = run_job(&job, &CancelToken::default(), &mut |progress| match progress {
         // oemer's per-page inference is minutes-long on a cold cache,
@@ -121,12 +149,21 @@ struct Cli {
     /// Sheet-scroll (true, default) or falling notes.
     sheet: bool,
     options: TranscribeOptions,
+    /// Look overrides — `None` while no look flag was given (the
+    /// default theme travels untouched).
+    theme: Option<Theme>,
+    /// Band region override from --band-y/--band-height.
+    band: Option<Rect>,
+    /// Band opacity from --band-opacity.
+    opacity: Option<f32>,
+    /// Uniform-measure re-layout (on unless --no-uniform-measures).
+    uniform_measures: bool,
 }
 
 /// `--help` short-circuits; everything else parses into a [`Cli`].
 #[derive(Debug)]
 enum ParseOutcome {
-    Run(Cli),
+    Run(Box<Cli>),
     Help,
 }
 
@@ -153,9 +190,33 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<ParseOutcome, Strin
             cache_dir: default_cache_dir(),
             ..TranscribeOptions::default()
         },
+        theme: None,
+        band: None,
+        opacity: None,
+        uniform_measures: true,
     };
     let mut start: Option<f64> = None;
     let mut end: Option<f64> = None;
+    // The theme starts at the default and takes patches from look
+    // flags; it only travels on the job once one of them ran.
+    let mut theme = Theme::default();
+    let mut theme_touched = false;
+    let mut band_y: Option<f32> = None;
+    let mut band_height: Option<f32> = None;
+
+    // Parses one `#RRGGBB` color or fails with the flag's name.
+    let hex_color = |flag: &str, raw: String| -> Result<Color, String> {
+        Color::from_hex(raw.trim())
+            .ok_or_else(|| format!("{flag} wants a #RRGGBB color, got {raw}"))
+    };
+    // Parses one 0.0–1.0 fraction or fails with the flag's name.
+    let fraction = |flag: &str, raw: String| -> Result<f32, String> {
+        raw.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| (0.0..=1.0).contains(v))
+            .ok_or_else(|| format!("{flag} wants a number in 0.0–1.0, got {raw}"))
+    };
 
     let rest = args.collect::<Vec<_>>();
     let mut index = 0;
@@ -197,6 +258,63 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<ParseOutcome, Strin
                 index += 1;
             }
             "--no-cache" => cli.options.cache_dir = None,
+            "--highlight" => {
+                let raw = value("--highlight")?;
+                let mut colors = Vec::new();
+                for part in raw.split(',') {
+                    colors.push(hex_color("--highlight", part.to_string())?);
+                }
+                if colors.is_empty() {
+                    return Err("--highlight wants at least one color".into());
+                }
+                theme.note_colors = colors;
+                theme_touched = true;
+                index += 1;
+            }
+            "--ink" => {
+                theme.ink_color = hex_color("--ink", value("--ink")?)?;
+                theme.line_color = None; // lines follow the ink again
+                theme_touched = true;
+                index += 1;
+            }
+            "--line-color" => {
+                theme.line_color = Some(hex_color("--line-color", value("--line-color")?)?);
+                theme_touched = true;
+                index += 1;
+            }
+            "--paper" => {
+                theme.paper_color = hex_color("--paper", value("--paper")?)?;
+                theme_touched = true;
+                index += 1;
+            }
+            "--paper-opacity" => {
+                theme.paper_opacity = fraction("--paper-opacity", value("--paper-opacity")?)?;
+                theme_touched = true;
+                index += 1;
+            }
+            "--fade" => {
+                theme.edge_fade = fraction("--fade", value("--fade")?)?;
+                theme_touched = true;
+                index += 1;
+            }
+            "--smoke" => {
+                theme.smoke = fraction("--smoke", value("--smoke")?)?;
+                theme_touched = true;
+                index += 1;
+            }
+            "--band-opacity" => {
+                cli.opacity = Some(fraction("--band-opacity", value("--band-opacity")?)?);
+                index += 1;
+            }
+            "--band-y" => {
+                band_y = Some(fraction("--band-y", value("--band-y")?)?);
+                index += 1;
+            }
+            "--band-height" => {
+                band_height = Some(fraction("--band-height", value("--band-height")?)?);
+                index += 1;
+            }
+            "--no-uniform-measures" => cli.uniform_measures = false,
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             other => return Err(format!("unknown flag: {other}")),
         }
@@ -207,7 +325,20 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<ParseOutcome, Strin
         (Some(s), Some(e)) => Some((s, e)),
         _ => return Err("--start and --end go together".into()),
     };
-    Ok(ParseOutcome::Run(cli))
+    if band_y.is_some() || band_height.is_some() {
+        let mut band = DEFAULT_BAND;
+        if let Some(y) = band_y {
+            band.y = y;
+        }
+        if let Some(h) = band_height {
+            band.height = h;
+        }
+        cli.band = Some(band);
+    }
+    if theme_touched {
+        cli.theme = Some(theme);
+    }
+    Ok(ParseOutcome::Run(Box::new(cli)))
 }
 
 /// The per-user OMR cache location, per platform: XDG on Linux, the
@@ -224,7 +355,7 @@ mod tests {
 
     fn parse(args: &[&str]) -> Cli {
         match parse_args(args.iter().map(|arg| arg.to_string())).expect("parses") {
-            ParseOutcome::Run(cli) => cli,
+            ParseOutcome::Run(cli) => *cli,
             ParseOutcome::Help => panic!("unexpected help"),
         }
     }
@@ -282,6 +413,106 @@ mod tests {
             "--style wants sheet or falling, got pulse"
         );
         assert_eq!(message(&["s.pdf", "r.mp4", "--style"]), "--style needs a value");
+    }
+
+    #[test]
+    fn look_flags_default_to_no_theme_override() {
+        let cli = parse(&["s.pdf", "r.mp4"]);
+        assert!(cli.theme.is_none(), "no look flags, no override");
+        assert!(cli.band.is_none());
+        assert!(cli.opacity.is_none());
+        assert!(cli.uniform_measures, "uniform measures on by default");
+    }
+
+    #[test]
+    fn look_flags_patch_the_theme() {
+        let cli = parse(&[
+            "s.pdf",
+            "r.mp4",
+            "--highlight",
+            "#3B82F6,#22C55E",
+            "--ink",
+            "#FFFFFF",
+            "--paper",
+            "#111111",
+            "--paper-opacity",
+            "0.85",
+            "--fade",
+            "0.2",
+            "--smoke",
+            "0.5",
+            "--line-color",
+            "#88CCFF",
+        ]);
+        let theme = cli.theme.expect("look flags set a theme");
+        assert_eq!(theme.note_colors.len(), 2);
+        assert_eq!(theme.note_colors[0], Color::from_hex("#3B82F6").unwrap());
+        assert_eq!(theme.note_colors[1], Color::from_hex("#22C55E").unwrap());
+        assert_eq!(theme.ink_color, Color::from_hex("#FFFFFF").unwrap());
+        assert_eq!(theme.paper_color, Color::from_hex("#111111").unwrap());
+        assert!((theme.paper_opacity - 0.85).abs() < 1e-6);
+        assert!((theme.edge_fade - 0.2).abs() < 1e-6);
+        assert!((theme.smoke - 0.5).abs() < 1e-6);
+        assert_eq!(theme.line_color, Some(Color::from_hex("#88CCFF").unwrap()));
+    }
+
+    #[test]
+    fn ink_resets_the_line_color_and_line_color_repins_it() {
+        // --ink alone: lines follow the new ink. --line-color after
+        // --ink: the explicit line color wins; --ink after
+        // --line-color resets (the LAST flag decides).
+        let cli = parse(&["s.pdf", "r.mp4", "--ink", "#00FF00"]);
+        assert_eq!(
+            cli.theme.expect("theme").line_color,
+            None,
+            "lines follow the ink"
+        );
+        let cli = parse(&["s.pdf", "r.mp4", "--ink", "#000000", "--line-color", "#FFFFFF"]);
+        assert_eq!(
+            cli.theme.expect("theme").line_color,
+            Some(Color::from_hex("#FFFFFF").unwrap()),
+            "--line-color after --ink pins the lines"
+        );
+        let cli = parse(&["s.pdf", "r.mp4", "--line-color", "#FFFFFF", "--ink", "#000000"]);
+        assert_eq!(
+            cli.theme.expect("theme").line_color,
+            None,
+            "--ink after --line-color re-follows the ink"
+        );
+    }
+
+    #[test]
+    fn band_flags_build_the_rect() {
+        let cli = parse(&["s.pdf", "r.mp4", "--band-y", "0.1", "--band-height", "0.3"]);
+        assert_eq!(cli.band, Some(Rect::new(0.0, 0.1, 1.0, 0.3)));
+        let cli = parse(&["s.pdf", "r.mp4", "--band-height", "0.6", "--band-opacity", "0.7"]);
+        assert_eq!(cli.band, Some(Rect::new(0.0, 0.0, 1.0, 0.6)));
+        assert!((cli.opacity.expect("opacity") - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn no_uniform_measures_turns_the_warp_off() {
+        assert!(parse(&["s.pdf", "r.mp4"]).uniform_measures);
+        assert!(!parse(&["s.pdf", "r.mp4", "--no-uniform-measures"]).uniform_measures);
+    }
+
+    #[test]
+    fn look_value_errors_are_precise() {
+        let message = |args: &[&str]| {
+            parse_args(args.iter().map(|arg| arg.to_string())).expect_err("errors")
+        };
+        assert_eq!(
+            message(&["s.pdf", "r.mp4", "--paper", "white"]),
+            "--paper wants a #RRGGBB color, got white"
+        );
+        assert_eq!(
+            message(&["s.pdf", "r.mp4", "--smoke", "2.0"]),
+            "--smoke wants a number in 0.0–1.0, got 2.0"
+        );
+        assert_eq!(
+            message(&["s.pdf", "r.mp4", "--fade"]),
+            "--fade needs a value"
+        );
     }
 
     #[test]

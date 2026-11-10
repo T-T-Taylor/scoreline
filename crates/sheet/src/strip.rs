@@ -246,6 +246,16 @@ impl Placement {
 /// in strip pixels.
 const MARGIN: u32 = 24;
 
+/// How far outside the staves each band's crop keeps, in staff spaces.
+/// Headroom for the notation itself — beams (~4 spaces above an
+/// up-stemmed group), ledger-line notes (~5 below), slurs, dynamics,
+/// fingering — while the page's own furniture falls outside: titles,
+/// arranger credits, footers ("…Medley 3 of 3"), watermarks
+/// (TONIOLI.com), and page numbers all print further than 5.5 spaces
+/// from the staff lines, and every one of them once leaked into the
+/// band. Cropping to the staves is what removes them.
+const STAFF_CROP_MARGIN_SPACES: f32 = 5.5;
+
 /// Search window around the predicted position, in staff spaces
 /// (half-width each way / half-height each way): far enough to catch
 /// OMR/beat-fraction drift, tight enough not to reach the neighbour
@@ -335,36 +345,109 @@ const CHORD_HALF_HEIGHT_SPACES: f32 = 0.8;
 /// column ink near the member's pitch row is where its head prints.
 const CHORD_OFF_COLUMN_SPACES: f32 = 4.0;
 
+/// Options for the strip builder — structural choices the render
+/// pipeline may want to flip without touching detection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StripOptions {
+    /// Re-layout every measure to a width proportional to its printed
+    /// duration, so equal measures print equally wide and the scroll
+    /// reads as one continuous line instead of engraving luck. Notes,
+    /// barlines, staff lines, and scroll anchors all move together.
+    pub uniform_measures: bool,
+}
+
+impl Default for StripOptions {
+    fn default() -> Self {
+        Self {
+            uniform_measures: true,
+        }
+    }
+}
+
 /// Builds the strip from a fully transcribed score.
 pub fn build_strip(
     score: &TranscribedScore,
     staves_per_system: usize,
 ) -> Result<SheetStrip, SheetError> {
+    build_strip_with(score, staves_per_system, &StripOptions::default())
+}
+
+/// The system's staff span in page pixels: the first staff's top line
+/// to the last staff's bottom line — the notation itself, with every
+/// text margin (title, lyrics, footers) excluded.
+fn system_staff_span(system: &System) -> f32 {
+    let top = system.staves.first().map_or(system.band_top, |s| s.lines[0]);
+    let bottom = system.staves.last().map_or(system.band_bottom, |s| s.lines[4]);
+    (bottom - top).max(1.0)
+}
+
+/// The system's staff space in page pixels (a staff's line gap).
+fn system_space(system: &System) -> f32 {
+    system
+        .staves
+        .first()
+        .map_or(6.0, |staff| ((staff.lines[4] - staff.lines[0]) / 4.0).max(1.0))
+}
+
+/// Builds the strip with explicit [`StripOptions`].
+pub fn build_strip_with(
+    score: &TranscribedScore,
+    staves_per_system: usize,
+    options: &StripOptions,
+) -> Result<SheetStrip, SheetError> {
     // Detect systems on every page up front: the uniform band height
     // needs all of them.
     let mut page_systems: Vec<Vec<System>> = Vec::with_capacity(score.pages.len());
-    let mut band_rows: Vec<f32> = Vec::new();
+    let mut staff_spans: Vec<f32> = Vec::new();
+    let mut staff_spaces: Vec<f32> = Vec::new();
     for (page, transcription) in score.pages.iter().enumerate() {
         let image = transcription
             .image
             .as_ref()
             .ok_or(SheetError::MissingPageImage(page))?;
         let systems = detect_systems(image, staves_per_system);
-        band_rows.extend(systems.iter().map(|s| s.band_bottom - s.band_top));
+        for system in &systems {
+            staff_spans.push(system_staff_span(system));
+            staff_spaces.push(system_space(system));
+        }
         page_systems.push(systems);
     }
     if page_systems.iter().all(|systems| systems.is_empty()) {
         return Err(SheetError::NoSystems);
     }
 
-    // Pass 1: slice every system's band, rescale to the uniform height,
-    // and lay out the placements left to right. Each band is cropped
-    // to the system's ink extent, and every band after the first also
-    // drops its printed clef/key header — the strip reads as one
-    // continuous run of measures instead of restarting at every
-    // system (and page) break. A header ending in a time signature
-    // keeps that glyph: the meter changed at this system.
-    let band_height = median(&band_rows).unwrap_or(200.0).round().max(60.0) as u32;
+    // Pass 1: slice every system's band and lay out the placements
+    // left to right. The crop is anchored on the *staves*, not the
+    // detected ink: rows [top staff − margin, bottom staff + margin],
+    // scaled so every system's staff span fills the same target. This
+    // is what makes measures look alike — the old ink-extent crop let
+    // titles, footers, and page numbers above/below the staves inflate
+    // some systems' crops, and the uniform *crop height* rescale then
+    // shrank those systems' staves to a visibly smaller print. Here
+    // every band's staff space is identical strip px, and the page's
+    // text margins (which all print further than the crop margin) are
+    // simply never copied in. Each band after the first also drops its
+    // printed clef/key header — the strip reads as one continuous run
+    // of measures instead of restarting at every system (and page)
+    // break. A header ending in a time signature keeps that glyph:
+    // the meter changed at this system.
+    let target_span = median(&staff_spans).unwrap_or(300.0).max(8.0);
+    // The scale per system is `target / span`; the strip-space staff
+    // space follows. The band height carries that space's margin on
+    // both sides of the span — computed from the median *scaled*
+    // space, since the span covers a whole system (both staves and
+    // the lyric gap between them), not one staff.
+    let space_target = median(
+        &staff_spans
+            .iter()
+            .zip(&staff_spaces)
+            .map(|(&span, &space)| space * target_span / span)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or(15.0)
+    .max(1.0);
+    let margin_rows = (STAFF_CROP_MARGIN_SPACES * space_target).round() as u32;
+    let band_height = (target_span.round() as u32 + margin_rows * 2).max(60);
     let mut bands: Vec<RgbaImage> = Vec::new();
     let mut placements: Vec<Placement> = Vec::new();
     // Per placement: the system's staff line rows in strip pixels —
@@ -376,14 +459,46 @@ pub fn build_strip(
     let mut band_index = 0_usize;
     for (page, systems) in page_systems.iter().enumerate() {
         let image = score.pages[page].image.as_ref().expect("checked above");
-        for system in systems.iter() {
-            let y0 = (system.band_top.round() as i64).clamp(0, i64::from(image.height) - 1) as u32;
-            let y1 = (system.band_bottom.round() as i64)
-                .clamp(i64::from(y0) + 1, i64::from(image.height)) as u32;
-            let pad = system.staves.first().map_or(6.0, |staff| staff.space);
+        for (system_index, system) in systems.iter().enumerate() {
+            // Staff-anchored crop, in page pixels: the notation zone —
+            // the staves ± the crop margin — is the window itself. At
+            // this system's scale the zone spans exactly the band
+            // height (`crop_rows × scale = band_height`, the resize
+            // invariant), so the staff top lands `margin_rows` into
+            // the band and every band's staves print at identical
+            // strip rows — the seams read as one continuous system.
+            // A page edge that lacks the zone rows (only page tops
+            // and bottoms, and synthetic fixtures) shifts the window
+            // inward, and the erase below whites out whatever
+            // off-zone ink the shortened side then drags in.
+            // Neighboring systems never enter the window: a gap under
+            // twice the margin merges the systems at detection.
+            let space_page = system_space(system);
+            let staff_top = system.staves.first().map_or(system.band_top, |s| s.lines[0]);
+            let staff_bottom = system.staves.last().map_or(system.band_bottom, |s| s.lines[4]);
+            let zone_top = staff_top - STAFF_CROP_MARGIN_SPACES * space_page;
+            let zone_bottom = staff_bottom + STAFF_CROP_MARGIN_SPACES * space_page;
+            let sy = target_span / system_staff_span(system);
+            let crop_rows = ((band_height as f32 / sy).round() as u32).max(1);
+            let page_h = image.height as f32;
+            let y0 = if crop_rows >= image.height {
+                0_u32
+            } else {
+                zone_top.round().clamp(0.0, page_h - crop_rows as f32) as u32
+            };
+            let y1 = (y0 + crop_rows).min(image.height).max(y0 + 1);
+            let sy = band_height as f32 / (y1 - y0) as f32;
+            let sx = sy; // uniform aspect: bands keep their engraved shape
+            let pad = space_page;
             // Ink extent in page x: the strip keeps this plus a one-
-            // space breathing pad on each side.
-            let (ink_left, ink_right) = band_ink_extent(image, system.band_top, system.band_bottom);
+            // space breathing pad on each side. Scanned within the
+            // zone rows only — a title or footer wider than the staff
+            // must not stretch the band.
+            let (ink_left, ink_right) = band_ink_extent(
+                image,
+                zone_top.max(y0 as f32),
+                zone_bottom.min(y1 as f32),
+            );
             let mut crop_left = (ink_left - pad).max(0.0);
             let mut header_cut_applied = false;
             if band_index > 0 {
@@ -403,20 +518,48 @@ pub fn build_strip(
             let crop_width = ((crop_right - crop_left).round() as u32).clamp(1, image.width);
             let crop_left = crop_left.clamp(0.0, (image.width as f32 - 1.0).max(0.0));
             let band = band_slice_cols(image, y0, y1 - y0, crop_left.round() as u32, crop_width);
-            let sy = band_height as f32 / (y1 - y0) as f32;
-            let sx = sy; // uniform aspect: bands keep their engraved shape
             let scaled_width = ((band.width() as f32 * sx).round() as u32).max(1);
             // The system's staff space, scaled into strip pixels —
             // the ruler every ink-scale decision in this band uses.
-            let space = system.staves.first().map_or(sy * 6.0, |staff| {
-                ((staff.lines[4] - staff.lines[0]) / 4.0).max(1.0) * sy
-            });
+            let space = system_space(system) * sy;
             let resized =
                 imageops::resize(&band, scaled_width, band_height, imageops::FilterType::Triangle);
+            // Keep only the zone: rows above and below it go white.
+            // When the page clipped the window (staff near a page
+            // edge), the crop reaches past the zone on the far side
+            // and this is what removes the ink it drags in — titles
+            // at the page top, footers at the bottom.
+            let keep_from = ((zone_top - y0 as f32) * sy).clamp(0.0, band_height as f32);
+            let keep_to = ((zone_bottom - y0 as f32) * sy).clamp(keep_from, band_height as f32);
+            let mut band_rows = resized.into_raw();
+            {
+                let erase = |rows: &mut [u8], from: u32, to: u32| {
+                    let span = (scaled_width as usize) * 4;
+                    for row in from..to.min(band_height) {
+                        let base = row as usize * span;
+                        rows[base..base + span].fill(255);
+                    }
+                };
+                erase(&mut band_rows, 0, keep_from.round() as u32);
+                erase(&mut band_rows, keep_to.round() as u32, band_height);
+                // Page-top furniture that prints INSIDE the margin —
+                // arranger credits sit closer to the staff than the
+                // title, but higher than notation reaches. Only the
+                // page's first system has furniture above it.
+                if system_index == 0 {
+                    let staff_row = (staff_top - y0 as f32) * sy;
+                    let up_to = (staff_row - TEXT_SCAN_SPACES_BELOW_STAFF * space)
+                        .max(0.0)
+                        .round() as u32;
+                    erase_text_lines(&mut band_rows, scaled_width, band_height, up_to);
+                }
+            }
+            let resized =
+                RgbaImage::from_raw(scaled_width, band_height, band_rows).expect("band canvas");
             placements.push(Placement {
                 x_offset: total_width as f32,
                 band_width: scaled_width,
-                band_top: system.band_top,
+                band_top: y0 as f32,
                 crop_left,
                 sx,
                 sy,
@@ -430,7 +573,7 @@ pub fn build_strip(
                         staff
                             .lines
                             .iter()
-                            .map(|&line| (line - system.band_top) * sy)
+                            .map(|&line| (line - y0 as f32) * sy)
                     })
                     .collect(),
             );
@@ -1266,11 +1409,31 @@ pub fn build_strip(
         self_proved += 1;
     }
 
-    let heads: Vec<Head> = heads_per_band.into_iter().flatten().collect();
+    let mut heads: Vec<Head> = heads_per_band.into_iter().flatten().collect();
+
+    // Pass 8: uniform measures. Every measure re-layouts to a width
+    // proportional to its printed duration — equal measures print
+    // equally wide (the engraved spacing varied with note density and
+    // oemer's merges), and the scroll reads as one continuous line.
+    // The raster is resampled column-wise through the same monotone
+    // map that moves the geometry, so ink, barlines, note spots,
+    // scroll anchors, and detection pixels all stay in agreement.
+    let width = if options.uniform_measures && !measures.is_empty() {
+        warp_uniform_measures(
+            &mut canvas,
+            &mut measures,
+            &mut measure_runs,
+            &mut notes,
+            &mut heads,
+            &mut objects,
+        )
+    } else {
+        canvas.width()
+    };
 
     Ok(SheetStrip {
         rgba: canvas.into_raw(),
-        width: total_width,
+        width,
         height: band_height,
         measures,
         measure_runs,
@@ -1287,6 +1450,214 @@ pub fn build_strip(
         heads,
         staff_rows: placement_staff_rows,
     })
+}
+
+/// A monotone piecewise-linear x remap: `olds[i] ↦ news[i]`, linear in
+/// between. Before the first knot it is the identity (the leading
+/// header region keeps its width); past the last knot it extends by
+/// the same slope it arrived on (the trailing margin keeps its width).
+#[derive(Debug, Clone)]
+struct XMap {
+    olds: Vec<f32>,
+    news: Vec<f32>,
+}
+
+impl XMap {
+    fn map(&self, x: f32) -> f32 {
+        let olds = &self.olds;
+        if olds.is_empty() || x <= olds[0] {
+            return x;
+        }
+        let last = olds.len() - 1;
+        if x >= olds[last] {
+            return self.news[last] + (x - olds[last]);
+        }
+        let upper = olds.partition_point(|&old| old < x).max(1);
+        let (o0, o1) = (olds[upper - 1], olds[upper]);
+        let (n0, n1) = (self.news[upper - 1], self.news[upper]);
+        if o1 <= o0 {
+            return n1;
+        }
+        n0 + (n1 - n0) * (x - o0) / (o1 - o0)
+    }
+
+    /// The inverse map — the resampler walks new columns and asks for
+    /// each one where its ink came from.
+    fn inverse(&self, nx: f32) -> f32 {
+        let news = &self.news;
+        if news.is_empty() || nx <= news[0] {
+            return nx;
+        }
+        let last = news.len() - 1;
+        if nx >= news[last] {
+            return self.olds[last] + (nx - news[last]);
+        }
+        let upper = news.partition_point(|&new| new < nx).max(1);
+        let (o0, o1) = (self.olds[upper - 1], self.olds[upper]);
+        let (n0, n1) = (news[upper - 1], news[upper]);
+        if n1 <= n0 {
+            return o1;
+        }
+        o0 + (o1 - o0) * (nx - n0) / (n1 - n0)
+    }
+
+    /// Local horizontal scale at `x` — how much a small span there
+    /// stretched or shrank. Highlight boxes scale with it.
+    fn scale_at(&self, x: f32) -> f32 {
+        let d = 8.0_f32;
+        ((self.map(x + d) - self.map(x - d)) / (2.0 * d)).clamp(0.55, 1.8)
+    }
+}
+
+/// Re-layouts every measure to a duration-proportional width: builds
+/// the knot map from the measure boxes, resamples the canvas columns
+/// through it, and remaps every piece of strip geometry — boxes, runs,
+/// note spots (and their exact pixels), heads, and the ink-object map.
+/// Vertical geometry is untouched. Returns the new strip width.
+fn warp_uniform_measures(
+    canvas: &mut RgbaImage,
+    measures: &mut [MeasureBox],
+    measure_runs: &mut [MeasureRun],
+    notes: &mut [Option<NoteSpot>],
+    heads: &mut [Head],
+    objects: &mut [InkObject],
+) -> u32 {
+    if measures.len() < 2 {
+        return canvas.width();
+    }
+
+    // Box indices grouped by measure, in x order (pass 3 built them
+    // left-to-right).
+    let mut by_measure: std::collections::BTreeMap<u32, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (index, box_) in measures.iter().enumerate() {
+        by_measure.entry(box_.measure).or_default().push(index);
+    }
+
+    // The scale: strip px per score second, the median measure's own
+    // rate — the strip keeps its overall look, measures merely even out
+    // around it.
+    let mut rates: Vec<f32> = Vec::new();
+    for idxs in by_measure.values() {
+        let first = &measures[idxs[0]];
+        let last = &measures[*idxs.last().expect("non-empty group")];
+        let width = last.x1 - first.x0;
+        let duration = (last.score_end - first.score_start) as f32;
+        if duration > 0.05 && width > 4.0 {
+            rates.push(width / duration);
+        }
+    }
+    rates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let unit = median(&rates).unwrap_or(120.0);
+
+    // Knots: each box boundary maps to its re-laid position. Gaps
+    // between boxes (the inter-band margins, a band's lead-in) keep
+    // their old width — only measure interiors rescale.
+    let mut olds: Vec<f32> = Vec::with_capacity(measures.len() * 2 + 2);
+    let mut news: Vec<f32> = Vec::with_capacity(measures.len() * 2 + 2);
+    let push = |olds: &mut Vec<f32>, news: &mut Vec<f32>, old: f32, new: f32| {
+        if olds.is_empty() || old > olds[olds.len() - 1] + 0.01 {
+            olds.push(old);
+            news.push(new);
+        }
+    };
+    let first = &measures[0];
+    olds.push(first.x0);
+    news.push(first.x0);
+    let mut cursor = first.x0;
+    for idxs in by_measure.values() {
+        let first_box = &measures[idxs[0]];
+        let last_box = &measures[*idxs.last().expect("non-empty group")];
+        let duration = ((last_box.score_end - first_box.score_start) as f32).max(0.05);
+        let target = (unit * duration).max(4.0);
+        let window: f32 = idxs
+            .iter()
+            .map(|&i| (measures[i].score_end - measures[i].score_start) as f32)
+            .sum();
+        for &i in idxs {
+            let box_ = &measures[i];
+            let share = if window > 0.0 {
+                ((box_.score_end - box_.score_start) as f32 / window).clamp(0.0, 1.0)
+            } else {
+                1.0 / idxs.len() as f32
+            };
+            let w = target * share;
+            push(&mut olds, &mut news, box_.x0, cursor);
+            push(&mut olds, &mut news, box_.x1, cursor + w);
+            cursor += w;
+            // Preserve the old gap to the next box.
+            if let Some(next) = measures.get(i + 1) {
+                cursor += (next.x0 - box_.x1).max(0.0);
+            }
+        }
+    }
+    let map = XMap { olds, news };
+
+    // Resample the canvas columns through the inverse map: each new
+    // column lerps the two old columns it covers. Vertical untouched,
+    // ratios bounded near 1 — linear interpolation is enough.
+    let old_w = canvas.width();
+    let old_h = canvas.height();
+    let new_w = (map.map(old_w as f32).round() as u32).max(1);
+    let mut out = RgbaImage::from_pixel(new_w, old_h, Rgba([255, 255, 255, 255]));
+    {
+        let src = canvas.as_raw();
+        let dst = out.as_mut();
+        let last_col = (old_w - 1) as i64;
+        for row in 0..old_h {
+            let row_base = (row * old_w) as usize * 4;
+            let out_base = (row * new_w) as usize * 4;
+            for nx in 0..new_w {
+                let x = map.inverse(nx as f32 + 0.5);
+                let c0 = x.floor().clamp(0.0, last_col as f32) as usize;
+                let c1 = (c0 + 1).min(old_w as usize - 1);
+                let frac = (x - c0 as f32).clamp(0.0, 1.0);
+                let s0 = row_base + c0 * 4;
+                let s1 = row_base + c1 * 4;
+                let d = out_base + (nx as usize) * 4;
+                for ch in 0..4 {
+                    dst[d + ch] =
+                        (src[s0 + ch] as f32 + (src[s1 + ch] as f32 - src[s0 + ch] as f32) * frac)
+                            .round() as u8;
+                }
+            }
+        }
+    }
+    *canvas = out;
+
+    // Remap the geometry. Exact-pixel lists keep their row-major sort:
+    // y never moves and the monotone map preserves within-row order.
+    let remap_pixels = |pixels: &mut Vec<(i32, i32)>, map: &XMap, width: u32| {
+        let limit = width as i32 - 1;
+        for (x, _) in pixels.iter_mut() {
+            *x = map.map(*x as f32).round().clamp(0.0, limit as f32) as i32;
+        }
+    };
+    for box_ in measures.iter_mut() {
+        box_.x0 = map.map(box_.x0);
+        box_.x1 = map.map(box_.x1);
+    }
+    for run in measure_runs.iter_mut() {
+        run.x0 = map.map(run.x0);
+        run.x1 = map.map(run.x1);
+    }
+    for spot in notes.iter_mut().flatten() {
+        let scale = map.scale_at(spot.x);
+        spot.x = map.map(spot.x);
+        spot.half_w *= scale;
+        remap_pixels(&mut spot.pixels, &map, new_w);
+    }
+    for head in heads.iter_mut() {
+        head.cx = map.map(head.cx);
+        remap_pixels(&mut head.pixels, &map, new_w);
+    }
+    for object in objects.iter_mut() {
+        object.x0 = map.map(object.x0 as f32).round() as i32;
+        object.x1 = map.map(object.x1 as f32).round() as i32;
+        remap_pixels(&mut object.pixels, &map, new_w);
+    }
+
+    new_w
 }
 
 /// Resolves one note's strip pixels: its measure's run gives x (beat
@@ -1631,6 +2002,95 @@ fn band_slice_cols(image: &PageImage, y0: u32, height: u32, x0: u32, width: u32)
     imageops::crop_imm(&band, x0, 0, width.max(1), height).to_image()
 }
 
+/// Rows per staff space a printed text line needs to count as
+/// furniture. Real text ("Arr. JASON TONIOLI") is letters: 20+ separate
+/// dark runs per row across a quarter of the band's width. Notation
+/// this far above a staff — beams, ledger clusters, fermatas — is a
+/// handful of runs per row.
+const TEXT_RUNS_PER_ROW: u32 = 14;
+/// Fraction of the band's width a furniture line spans. Fingerings and
+/// fermatas (the notation that does sit this high) stay under a few
+/// percent; text runs wide.
+const TEXT_SPAN_FRACTION: f32 = 0.10;
+/// Text lines are scanned only above this many spaces from the staff:
+/// everything below is notation territory (beams top out ~4 spaces up,
+/// and a chopped beam is far worse than a stray credit).
+const TEXT_SCAN_SPACES_BELOW_STAFF: f32 = 3.8;
+
+/// Erases text-like row groups from the top margin of a band canvas:
+/// consecutive rows (gaps ≤ 2) with ≥ [`TEXT_RUNS_PER_ROW`] dark runs
+/// per row spanning ≥ [`TEXT_SPAN_FRACTION`] of the band's width, in
+/// rows 0..`up_to`. This is what removes arranger credits and other
+/// page-top furniture that prints inside the crop margin — closer to
+/// the staff than the title, but higher than any notation reaches.
+fn erase_text_lines(rows: &mut [u8], width: u32, height: u32, up_to: u32) {
+    let up_to = (up_to as usize).min(height as usize);
+    let span = width as usize * 4;
+    let width = width as usize;
+    let dark_runs = |rows: &[u8], row: usize| -> (u32, i32, i32) {
+        let base = row * span;
+        let mut runs = 0_u32;
+        let mut in_run = false;
+        let mut min_col = i32::MAX;
+        let mut max_col = -1_i32;
+        for col in 0..width {
+            let p = base + col * 4;
+            let mean = (u32::from(rows[p]) + u32::from(rows[p + 1]) + u32::from(rows[p + 2])) / 3;
+            if mean < 150 {
+                if !in_run {
+                    runs += 1;
+                    in_run = true;
+                }
+                min_col = min_col.min(col as i32);
+                max_col = max_col.max(col as i32);
+            } else {
+                in_run = false;
+            }
+        }
+        (runs, min_col, max_col)
+    };
+    // Group consecutive text-like rows; erase groups that also span
+    // the width. A gap of 2 white rows splits groups (text lines are
+    // solid blocks; descender gaps never reach 3 rows).
+    let mut group: Option<(usize, usize, i32, i32)> = None; // start, end, min col, max col
+    let flush = |group: &mut Option<(usize, usize, i32, i32)>, rows: &mut [u8]| {
+        if let Some((start, end, min_col, max_col)) = group.take() {
+            let wide = max_col >= 0
+                && (max_col - min_col) as f32 >= TEXT_SPAN_FRACTION * width as f32;
+            if wide {
+                // +2 rows catches the line's antialiased fringe and
+                // descenders — always blank in the margin.
+                for row in start..(end + 2).min(height as usize - 1) {
+                    let base = row * span;
+                    rows[base..base + span].fill(255);
+                }
+            }
+        }
+    };
+    for row in 0..up_to {
+        let (runs, min_col, max_col) = dark_runs(rows, row);
+        let texty = runs >= TEXT_RUNS_PER_ROW;
+        match (&mut group, texty) {
+            (Some(state), true) => {
+                state.1 = row;
+                state.2 = state.2.min(min_col);
+                state.3 = state.3.max(max_col);
+            }
+            (Some(_), false) => {
+                // A short white gap might continue the group; defer to
+                // the next texty row. Rows beyond +2 flush it.
+                let last = group.as_ref().expect("checked").1;
+                if row > last + 2 {
+                    flush(&mut group, rows);
+                }
+            }
+            (None, true) => group = Some((row, row, min_col, max_col)),
+            (None, false) => {}
+        }
+    }
+    flush(&mut group, rows);
+}
+
 fn median(values: &[f32]) -> Option<f32> {
     if values.is_empty() {
         return None;
@@ -1649,8 +2109,14 @@ mod tests {
     /// The same detection-friendly page layer.rs's fixture uses: five
     /// staff lines, three barlines, nothing else.
     fn staff_page() -> PageImage {
+        // 150 rows: tall enough that the staff-anchored crop (the
+        // 40-row staff span ± 55 rows of notation margin at this
+        // fixture's 10 px space) fits at scale 1.0 — page coordinates
+        // then equal strip coordinates, and assertions can quote them
+        // directly. Only rows 0..150 of the page are crop candidates:
+        // the extra white rows below are never copied into the band.
         let width = 300_usize;
-        let height = 60_usize;
+        let height = 150_usize;
         let mut rgba = vec![255_u8; width * height * 4];
         let fill = |x: usize, y: usize, rgba: &mut [u8]| {
             let index = (y * width + x) * 4;
@@ -1739,6 +2205,20 @@ mod tests {
     }
 
     /// Fills an axis-aligned ellipse of dark ink into a white canvas.
+    /// Builds with the uniform-measure warp off. The geometry
+    /// expectations here read pre-warp strip semantics — detection,
+    /// stitching, matching — and the warp has its own tests below.
+    fn build_fixed(score: &TranscribedScore) -> SheetStrip {
+        build_strip_with(
+            score,
+            1,
+            &StripOptions {
+                uniform_measures: false,
+            },
+        )
+        .expect("fixture builds")
+    }
+
     fn fill_ellipse(canvas: &mut RgbaImage, cx: f32, cy: f32, rx: f32, ry: f32) {
         for (x, y, pixel) in canvas.enumerate_pixels_mut() {
             let dx = (x as f32 - cx) / rx;
@@ -1841,7 +2321,7 @@ mod tests {
             &[(105.0, 50.0), (105.0, 35.0)],
             vec![meta(0, 0.0, 4.0, 0), meta(0, 0.0, 4.0, 3)],
         );
-        let strip = build_strip(&score, 1).expect("fixture builds");
+        let strip = build_fixed(&score);
 
         let low = &strip.notes[0];
         let high = &strip.notes[1];
@@ -1865,7 +2345,7 @@ mod tests {
         // and the snap takes it instead — detection-grade ink only,
         // carrying the head's pixels.
         let score = head_score(&[(185.0, 50.0)], vec![meta(1, 0.0, 4.0, 3)]);
-        let strip = build_strip(&score, 1).expect("fixture builds");
+        let strip = build_fixed(&score);
 
         let spot = strip.notes[0].as_ref().expect("placed");
         assert_eq!(spot.origin, NoteSpotOrigin::SnappedInk);
@@ -1888,9 +2368,11 @@ mod tests {
         // placed by the box its beat falls in — band 2's staff rows —
         // and matched against band 2's heads, not band 1's.
         // Two systems of one staff each: lines at 10..50 and
-        // 90..130, the same barline columns in both.
+        // 250..290, the same barline columns in both; the page is
+        // tall enough that each band's staff-anchored crop holds
+        // only its own system.
         let width = 300_usize;
-        let height = 140_usize;
+        let height = 400_usize;
         let mut rgba = vec![255_u8; width * height * 4];
         let fill = |x: usize, y: usize, rgba: &mut [u8]| {
             let index = (y * width + x) * 4;
@@ -1899,7 +2381,7 @@ mod tests {
             rgba[index + 2] = 20;
             rgba[index + 3] = 255;
         };
-        for system_top in [10_usize, 90] {
+        for system_top in [10_usize, 250] {
             for line in 0..5 {
                 for x in 0..width {
                     fill(x, system_top + line * 10, &mut rgba);
@@ -1914,10 +2396,11 @@ mod tests {
         // The straddled measure's late head: beat 6 of 8 lands in the
         // fourth box (band 2), whose prediction sits three quarters
         // across it — page x 260 keeps the head within the matcher's
-        // 2.5-space gate of that prediction, on band 2's bottom line.
+        // 2.5-space gate of that prediction, on band 2's bottom line
+        // (page row 290).
         let mut canvas = RgbaImage::from_raw(width as u32, height as u32, rgba)
             .expect("fixture canvas");
-        fill_ellipse(&mut canvas, 260.0, 130.0, 6.0, 4.0);
+        fill_ellipse(&mut canvas, 260.0, 290.0, 6.0, 4.0);
         let image = PageImage {
             width: width as u32,
             height: height as u32,
@@ -1971,7 +2454,7 @@ mod tests {
             &[(105.0, 50.0), (230.0, 50.0)],
             vec![meta(0, 0.0, 4.0, 0)],
         );
-        let strip = build_strip(&score, 1).expect("fixture builds");
+        let strip = build_fixed(&score);
         assert_eq!(strip.heads_matched, 1);
         assert_eq!(strip.unmatched_heads, 1);
         assert_eq!(strip.inkless_notes, 0);
@@ -1989,7 +2472,7 @@ mod tests {
             &[(105.0, 50.0), (106.0, 35.0)],
             vec![meta(0, 0.0, 4.0, 0), meta(0, 0.0, 4.0, 3)],
         );
-        let strip = build_strip(&score, 1).expect("fixture builds");
+        let strip = build_fixed(&score);
         assert_eq!(strip.heads_matched, 2, "both chord-mates matched");
         assert_eq!(strip.unmatched_heads, 0);
         let low = strip.notes[0].as_ref().expect("low note placed");
@@ -2038,7 +2521,7 @@ mod tests {
                 .collect(),
             staves_per_system: 1,
         };
-        let strip = build_strip(&score, 1).expect("fixture builds");
+        let strip = build_fixed(&score);
 
         // Box left edges, from the barline columns: the page's single
         // system rescales at exactly 1.0 (the uniform band height is
@@ -2107,7 +2590,7 @@ mod tests {
                 .collect(),
             staves_per_system: 1,
         };
-        let strip = build_strip(&score, 1).expect("fixture builds");
+        let strip = build_fixed(&score);
 
         // Strip x = 2·MARGIN + page x (single system, scale 1.0).
         let edges: Vec<f32> = [20.0, 120.0, 220.0, 320.0, 420.0]
@@ -2136,9 +2619,10 @@ mod tests {
 
     /// A one-staff page with staff lines and barline columns at the
     /// given x positions (detection's raw material for measure boxes).
+    /// 150 rows tall so the staff-anchored crop fits at scale 1.0.
     fn barline_page(barlines: &[f32]) -> PageImage {
         let width = 620_usize;
-        let height = 60_usize;
+        let height = 150_usize;
         let mut rgba = vec![255_u8; width * height * 4];
         let fill = |x: usize, y: usize, rgba: &mut [u8]| {
             let index = (y * width + x) * 4;
@@ -2177,7 +2661,7 @@ mod tests {
             &[(40.0, 50.0), (105.0, 50.0)],
             vec![meta(0, 0.0, 4.0, 0)],
         );
-        let strip = build_strip(&score, 1).expect("fixture builds");
+        let strip = build_fixed(&score);
         assert_eq!(strip.heads.len(), 1, "only the past-zone head survives: {}", strip.heads.len());
         assert!(strip.heads[0].cx > 140.0, "the survivor is the far head");
         assert_eq!(strip.heads_matched, 1);
@@ -2239,7 +2723,7 @@ mod tests {
             }],
             staves_per_system: 1,
         };
-        let strip = build_strip(&score, 1).expect("fixture builds");
+        let strip = build_fixed(&score);
         let mate = strip.notes[0].as_ref().expect("mate placed");
         assert_eq!(mate.origin, NoteSpotOrigin::HeadInk, "the lit mate");
         let spot = strip.notes[1].as_ref().expect("bar note placed");
@@ -2303,7 +2787,7 @@ mod tests {
             }],
             staves_per_system: 1,
         };
-        let strip = build_strip(&score, 1).expect("fixture builds");
+        let strip = build_fixed(&score);
         let low = strip.notes[0].as_ref().expect("low member placed");
         assert_eq!(low.origin, NoteSpotOrigin::HeadInk);
         let upper = strip.notes[1].as_ref().expect("upper member placed");
@@ -2418,13 +2902,15 @@ mod tests {
         assert!(snap_spot_to_ink(&canvas, 40.0, 28.0, 8.0, &[], 0.0, SNAP_WINDOW).is_none());
     }
 
-    /// A two-system page: staff rows 10..50 and 90..130, the same
-    /// barlines in both systems. The fair band cut puts the systems at
-    /// rows 0..70 and 70..140, so the uniform band height is 70 and
-    /// bands rescale at exactly 1.0 — strip x = band offset + page x.
+    /// A two-system page: staff rows 10..50 and 250..290, the same
+    /// barlines in both systems. Band 0's crop is rows 0..150 (its
+    /// neighbor midpoint caps it at 150), band 1's is rows 195..345 —
+    /// both stretch at exactly 1.0, so band 0's staff prints at strip
+    /// rows 10..50 and band 1's at rows 55..95, and
+    /// strip x = band offset + page x throughout.
     fn two_system_canvas() -> RgbaImage {
         let width = 300_usize;
-        let height = 140_usize;
+        let height = 400_usize;
         let mut rgba = vec![255_u8; width * height * 4];
         let fill = |x: usize, y: usize, rgba: &mut [u8]| {
             let index = (y * width + x) * 4;
@@ -2433,7 +2919,7 @@ mod tests {
             rgba[index + 2] = 20;
             rgba[index + 3] = 255;
         };
-        for system_top in [10_usize, 90] {
+        for system_top in [10_usize, 250] {
             for line in 0..5 {
                 for x in 0..width {
                     fill(x, system_top + line * 10, &mut rgba);
@@ -2533,11 +3019,11 @@ mod tests {
         let build = |header: bool| {
             let mut canvas = two_system_canvas();
             if header {
-                fill_ellipse(&mut canvas, 30.0, 110.0, 7.0, 16.0); // clef
-                fill_ellipse(&mut canvas, 50.0, 110.0, 6.0, 4.0); // key accidental
+                fill_ellipse(&mut canvas, 30.0, 270.0, 7.0, 16.0); // clef
+                fill_ellipse(&mut canvas, 50.0, 270.0, 6.0, 4.0); // key accidental
             }
             fill_ellipse(&mut canvas, 106.0, 50.0, 6.0, 4.0);
-            fill_ellipse(&mut canvas, 106.0, 130.0, 6.0, 4.0);
+            fill_ellipse(&mut canvas, 106.0, 290.0, 6.0, 4.0);
             // The first box's left edge is the lead-in gap, so the
             // beat-fraction run differs with the header: uncut it
             // spans (20..160), cut it spans (78..160) — the head at
@@ -2549,8 +3035,8 @@ mod tests {
                 4,
             )
         };
-        let ctrl = build_strip(&build(false), 1).expect("clean page builds");
-        let cut = build_strip(&build(true), 1).expect("headered page builds");
+        let ctrl = build_fixed(&build(false));
+        let cut = build_fixed(&build(true));
 
         let ctrl1 = ctrl.notes[1].as_ref().expect("band 1 note placed");
         let cut0 = cut.notes[0].as_ref().expect("band 0 note placed");
@@ -2601,22 +3087,22 @@ mod tests {
         // glyph's left edge (page 44), not the mid-gap lead end (77) —
         // the meter prints, the clef before it still drops.
         let mut canvas = two_system_canvas();
-        fill_ellipse(&mut canvas, 30.0, 110.0, 6.0, 16.0); // clef, cols 24..36
+        fill_ellipse(&mut canvas, 30.0, 270.0, 6.0, 16.0); // clef, cols 24..36
         // Time signature: two stacked digits (cols 44..54), one in
         // each space flanking the middle line — tall (38 px) and
         // narrow (11 px) together, but each digit covers well under
         // the barline-coverage threshold so detection never mistakes
         // the glyph for a barline.
         for x in 44..=54 {
-            for y in 91..=103 {
+            for y in 251..=263 {
                 canvas.put_pixel(x, y, Rgba([20, 20, 20, 255]));
             }
-            for y in 117..=129 {
+            for y in 277..=289 {
                 canvas.put_pixel(x, y, Rgba([20, 20, 20, 255]));
             }
         }
         fill_ellipse(&mut canvas, 106.0, 50.0, 6.0, 4.0);
-        fill_ellipse(&mut canvas, 106.0, 130.0, 6.0, 4.0);
+        fill_ellipse(&mut canvas, 106.0, 290.0, 6.0, 4.0);
         let score = score_with_page(
             canvas_page(canvas),
             // The run is the lead-trimmed box (77.5..160): the head at
@@ -2624,7 +3110,7 @@ mod tests {
             vec![meta(0, 0.0, 4.0, 0), meta(2, 1.381_82, 4.0, 0)],
             4,
         );
-        let strip = build_strip(&score, 1).expect("fixture builds");
+        let strip = build_fixed(&score);
 
         let cut1 = strip.notes[1].as_ref().expect("band 1 note placed");
         assert_eq!(cut1.origin, NoteSpotOrigin::HeadInk);
@@ -2706,5 +3192,180 @@ mod tests {
             dark_at(&kept, 2.0 * MARGIN as f32 + 50.0 * sx, spot.y - 22.0 * sx),
             "the opening signature stays visible"
         );
+    }
+
+    /// `barline_page` with barlines at 20 / 320 / 420 / 520: measure
+    /// 0 prints 300 px wide (4q), measure 1 only 100 px (2q), measure
+    /// 2 only 100 px (4q) — and one notehead blob at page (170, 50),
+    /// half a measure into measure 0. The median rate is measure 0's.
+    fn uneven_measures() -> TranscribedScore {
+        let start = |measure: u32, length: f64| MeasureSpan {
+            measure,
+            start_time: match measure {
+                0 => 0.0,
+                1 => 4.0,
+                _ => 6.0,
+            },
+            duration: length,
+            length_q: length as f32,
+        };
+        let mut image = barline_page(&[20.0, 320.0, 420.0, 520.0]);
+        {
+            let mut canvas =
+                RgbaImage::from_raw(image.width, image.height, image.rgba.clone())
+                    .expect("fixture canvas");
+            fill_ellipse(&mut canvas, 170.0, 50.0, 6.0, 4.0);
+            image.rgba = canvas.into_raw();
+        }
+        TranscribedScore {
+            notes: vec![NoteEvent {
+                pitch: 64,
+                start_time: 2.0,
+                end_time: 3.0,
+                velocity: 100,
+                track: 0,
+                instrument: None,
+            }],
+            sheet: vec![meta(0, 2.0, 4.0, 0)],
+            pages: vec![PageTranscription {
+                image: Some(image),
+                notes: Vec::new(),
+                sheet: Vec::new(),
+                measures: vec![start(0, 4.0), start(1, 2.0), start(2, 4.0)],
+            }],
+            measures: vec![start(0, 4.0), start(1, 2.0), start(2, 4.0)],
+            staves_per_system: 1,
+        }
+    }
+
+    #[test]
+    fn uniform_measures_relayout_widths_to_printed_durations() {
+        // Measures printed 300 / 100 / 100 px but lasting 4q / 2q /
+        // 4q. The warp re-lays each to its duration at the median
+        // rate (measure 0's own 50 px/q sits between 25 and 75): the
+        // long print gives up width, the squeezed 4q measure takes
+        // it, boxes stay contiguous at their barlines, and the
+        // strip's leading margin keeps its width. This is the
+        // "measures look like a continuous line, not pieces of
+        // different sizes" contract.
+        let score = uneven_measures();
+        let flat = build_fixed(&score);
+        let warped = build_strip(&score, 1).expect("warped builds");
+
+        // Off: the engraved widths (the printed barline gaps, at this
+        // fixture's scale 1.0).
+        for (box_, printed) in flat.measures.iter().zip([300, 100, 100]) {
+            assert_eq!(
+                (box_.x1 - box_.x0).round() as i32,
+                printed,
+                "flat measure width"
+            );
+        }
+
+        // On: 200 / 100 / 200 — each duration × the median rate.
+        for (index, expected) in [200.0, 100.0, 200.0].into_iter().enumerate() {
+            let w = warped.measures[index].x1 - warped.measures[index].x0;
+            assert!((w - expected).abs() <= 1.0, "measure {index}: {w}");
+        }
+        assert_eq!(
+            warped.measures[0].x0,
+            2.0 * MARGIN as f32 + 20.0,
+            "the lead-in keeps its width"
+        );
+        for pair in warped.measures.windows(2) {
+            assert_eq!(pair[1].x0, pair[0].x1, "boxes meet at their barline");
+        }
+        // Runs and canvas agree with the boxes.
+        assert_eq!(warped.measure_runs[0].x0, warped.measures[0].x0);
+        assert_eq!(warped.measure_runs[2].x1, warped.measures[2].x1);
+        assert!(
+            dark_at(&warped, warped.measures[1].x0, 30.0),
+            "the barline ink moved with the map"
+        );
+    }
+
+    #[test]
+    fn the_warp_moves_spots_heads_and_pixels_with_the_ink() {
+        let score = uneven_measures();
+        let flat = build_fixed(&score);
+        let warped = build_strip(&score, 1).expect("warped builds");
+
+        let spot = warped.notes[0].as_ref().expect("placed");
+        assert_eq!(spot.origin, NoteSpotOrigin::HeadInk);
+        // Half a measure in stays half a measure in: the head prints
+        // at page 170, the middle of measure 0's 300 px — the warp
+        // keeps that fraction of the re-laid box (68 + 0.5·200).
+        assert!((spot.x - 168.0).abs() < 1.5, "spot rides its box: {}", spot.x);
+        // Exact head pixels survive the resample 1:1, still inside
+        // their measure, still in row-major order (y never moves, the
+        // monotone map preserves within-row order).
+        let flat_spot = flat.notes[0].as_ref().expect("flat placed");
+        assert_eq!(
+            spot.pixels.len(),
+            flat_spot.pixels.len(),
+            "no head pixel lost or invented"
+        );
+        let min_x = spot.pixels.iter().map(|(x, _)| *x).min().unwrap();
+        let max_x = spot.pixels.iter().map(|(x, _)| *x).max().unwrap();
+        assert!(
+            min_x as f32 >= warped.measures[0].x0 && max_x as f32 <= warped.measures[0].x1,
+            "pixels stay inside their re-laid measure"
+        );
+        assert!(
+            spot
+                .pixels
+                .windows(2)
+                .all(|w| (w[0].1, w[0].0) <= (w[1].1, w[1].0)),
+            "pixels stay row-major sorted"
+        );
+        // The detected head lives in the same warped coordinates.
+        assert!((warped.heads[0].cx - spot.x).abs() < 1.5);
+        assert_eq!(warped.heads[0].pixels.len(), flat.heads[0].pixels.len());
+        // The highlight box scales by the local stretch (200/300
+        // here), never by the whole-strip ratio.
+        assert!(
+            (spot.half_w - flat_spot.half_w * (200.0 / 300.0)).abs() < 0.6,
+            "half_w scales locally: {} vs {}",
+            spot.half_w,
+            flat_spot.half_w
+        );
+    }
+
+    #[test]
+    fn uniform_measures_is_a_fixed_point_when_engraving_is_already_even() {
+        // Equal durations over equal prints (200 px each): the
+        // median rate IS the print, every target equals its box, and
+        // the warp is the identity — a strip that already reads as
+        // one continuous line is copied untouched.
+        let span = |measure: u32| MeasureSpan {
+            measure,
+            start_time: f64::from(measure) * 4.0,
+            duration: 4.0,
+            length_q: 4.0,
+        };
+        let score = TranscribedScore {
+            notes: Vec::new(),
+            sheet: Vec::new(),
+            pages: vec![PageTranscription {
+                image: Some(barline_page(&[20.0, 220.0, 420.0])),
+                notes: Vec::new(),
+                sheet: Vec::new(),
+                measures: vec![span(0), span(1)],
+            }],
+            measures: vec![span(0), span(1)],
+            staves_per_system: 1,
+        };
+        let flat = build_fixed(&score);
+        let warped = build_strip(&score, 1).expect("warped builds");
+        assert_eq!(warped.width, flat.width, "the canvas keeps its width");
+        for (warped_box, flat_box) in warped.measures.iter().zip(&flat.measures) {
+            assert!(
+                (warped_box.x0 - flat_box.x0).abs() < 0.01
+                    && (warped_box.x1 - flat_box.x1).abs() < 0.01,
+                "box untouched: {} vs {}",
+                warped_box.x0,
+                flat_box.x0
+            );
+        }
     }
 }

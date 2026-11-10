@@ -1,5 +1,5 @@
 //! The window front-end: the preview's frames shown live, from the
-//! calling thread.
+//! calling thread, with the egui look panel drawn over them.
 //!
 //! Window/surface state must stay where the event loop lives, and
 //! winit's Linux event loop can't cross threads — so this module pins
@@ -17,6 +17,16 @@
 //! memory. The window is fixed at the video's pixel size (resizes
 //! would need rescaling, which v1 avoids).
 //!
+//! The look panel is the one GPU-side piece: egui runs on the same
+//! device and surface as the frame uploads — egui-winit feeds it the
+//! window events, and after each frame upload its primitives render
+//! onto the same surface texture (`egui_wgpu::Renderer`, the
+//! view-level piece; the higher-level `Painter` would want to own the
+//! surface). Between player frames a surface texture doesn't survive
+//! the present, so when the panel has something to show the last frame
+//! re-uploads under the fresh UI; otherwise the window idles until the
+//! player ships the next one. `H` toggles the panel.
+//!
 //! winit/wgpu glue: the display handle comes from the event loop
 //! (`owned_display_handle`) — winit's `Window` only supplies a window
 //! handle — so the *instance* is built with the display handle and the
@@ -28,11 +38,15 @@ use std::sync::mpsc::{self, SendError, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
+use scoreline_core::{Color, StyleType};
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::controls::Controls;
 use crate::player::Preview;
 use crate::PreviewError;
 
@@ -41,7 +55,8 @@ const FRAME_CHANNELS: usize = 4;
 /// a scheduler hiccup behind a present; ~16 MiB at 1080p.
 const CHANNEL_DEPTH: usize = 2;
 /// How long the window idles between redraw checks when no frame is
-/// queued — a no-op sleep, not a CPU spin.
+/// queued and the panel has nothing to show — a no-op sleep, not a
+/// CPU spin.
 const IDLE_POLL: Duration = Duration::from_millis(2);
 /// Inside [`PreviewError::Present`]'s text: the player kept painting
 /// after the window went away (the user closed it mid-viewing).
@@ -50,12 +65,18 @@ const WINDOW_CLOSED: &str = "WINDOW_CLOSED";
 /// Inside [`PreviewError::Present`]'s text: the player finished and its
 /// sender dropped — the window has shown every frame. Orderly.
 const END_OF_PREVIEW: &str = "END_OF_PREVIEW";
+/// Toggles the look panel. Picked up before the panel sees the event,
+/// and skipped when a widget consumed the keystroke (a color field's
+/// text entry owns the keyboard then).
+const PANEL_TOGGLE_KEY: KeyCode = KeyCode::KeyH;
 
-/// One finished, composited frame in transit.
+/// One finished, composited frame in transit. The RGBA bytes are
+/// straight alpha in the video's native channel order — the window
+/// flips them for BGRA swapchains, then keeps the upload-ready copy
+/// for panel redraws.
 struct PresentedFrame {
     rgba: Vec<u8>,
     size: (u32, u32),
-    #[allow(dead_code)] // surfaced in an on-frame overlay later
     time: f64,
 }
 
@@ -85,15 +106,25 @@ impl crate::player::Presenter for FrameSender {
 /// thread until the window closes or the recording ends. The user
 /// interface belongs to the calling thread; the player gets its own.
 ///
+/// The look panel is installed here — seeded from the preview's config
+/// — so both sides share one set of knobs.
+///
 /// The returned verdict: an error from whichever side failed first.
 /// Closing the window mid-playback is a clean exit, not an error.
 pub fn play(preview: Preview) -> Result<(), PreviewError> {
     // The window is sized to the video's pixels so frame uploads are
     // one-to-one; the player's decoder yields exactly this size — the
-    // mismatch check in `present_one` is just a safety net.
+    // mismatch check in `redraw` is just a safety net.
     let size = video_size(&preview.video_path)?;
     let event_loop = EventLoop::new()
         .map_err(|error| PreviewError::Present(format!("can't open a display: {error}")))?;
+
+    // The look panel's knobs, shared with the player thread below.
+    // Panel visibility starts with the style whose look it edits.
+    let controls = Controls::from_config(&preview.config, preview.uniform_measures);
+    let show_panel = preview.config.style == StyleType::Horizontal;
+    let mut preview = preview;
+    preview.controls = Some(controls.clone());
 
     let (frame_sender, frame_receiver) = mpsc::sync_channel::<PresentedFrame>(CHANNEL_DEPTH);
     let player = std::thread::Builder::new()
@@ -102,7 +133,7 @@ pub fn play(preview: Preview) -> Result<(), PreviewError> {
             let mut presenter = FrameSender {
                 sender: frame_sender,
             };
-            crate::player::run(&preview, &mut presenter)
+            crate::player::run(preview, &mut presenter)
         })
         .map_err(|error| PreviewError::Present(format!("can't start player thread: {error}")))?;
 
@@ -112,6 +143,8 @@ pub fn play(preview: Preview) -> Result<(), PreviewError> {
         receiver: frame_receiver,
         verdict: None,
         closed: false,
+        controls,
+        show_panel,
     };
     // run_app owns control until the window closes; whatever happened
     // inside is already in `app.verdict` (surface failures included).
@@ -161,6 +194,8 @@ struct WindowApp {
     verdict: Option<Result<(), PreviewError>>,
     /// Set once a verdict is recorded, so cleanup paths can't record twice.
     closed: bool,
+    controls: Controls,
+    show_panel: bool,
 }
 
 impl WindowApp {
@@ -176,7 +211,8 @@ impl WindowApp {
 
 impl ApplicationHandler for WindowApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let state = match WindowState::new(event_loop, self.size) {
+        let state = match WindowState::new(event_loop, self.size, &self.controls, self.show_panel)
+        {
             Ok(state) => state,
             Err(error) => {
                 self.finish(event_loop, Err(error));
@@ -194,13 +230,29 @@ impl ApplicationHandler for WindowApp {
         if id != state.window.id() {
             return;
         }
+
+        // The panel sees every event first; a repaint answer means it
+        // changed under this event (hover, focus, drag) and wants a
+        // present of the last frame with fresh UI.
+        let response = state.egui_winit.on_window_event(&state.window, &event);
+        state.ui_dirty |= response.repaint;
+
         match event {
             WindowEvent::CloseRequested => self.finish(event_loop, Ok(())),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed
+                    && event.physical_key == PhysicalKey::Code(PANEL_TOGGLE_KEY)
+                    && !response.consumed
+                {
+                    state.show_panel = !state.show_panel;
+                    state.ui_dirty = true;
+                }
+            }
             WindowEvent::RedrawRequested => {
                 if self.closed {
                     return;
                 }
-                match state.present_one(&self.receiver) {
+                match state.redraw(&self.receiver) {
                     Ok(()) => state.window.request_redraw(),
                     Err(PreviewError::Present(reason)) if reason.contains(END_OF_PREVIEW) => {
                         self.finish(event_loop, Ok(()))
@@ -215,17 +267,37 @@ impl ApplicationHandler for WindowApp {
 
 struct WindowState {
     window: Arc<Window>,
+    device: wgpu::Device,
     surface: wgpu::Surface<'static>,
     queue: wgpu::Queue,
     size: (u32, u32),
     /// Frames arrive as straight RGBA8; when the swapchain runs BGRA,
     /// channels are flipped in the frame copy before upload (see
-    /// [`swap_to_bgra`]).
+    /// [`swap_to_bgra`]). [`WindowState::last_frame`] holds post-flip
+    /// bytes.
     frame_need_swap: bool,
+    /// The newest composited frame, upload-ready. Surface textures
+    /// don't survive a present, so panel-only redraws re-upload it.
+    last_frame: Option<PresentedFrame>,
+    /// Set by window events the panel reacts to; forces presenting the
+    /// last frame even before the player ships a new one. Cleared
+    /// after a present.
+    ui_dirty: bool,
+    /// Panel visibility; `H` toggles, starts on for sheet runs.
+    show_panel: bool,
+    egui_ctx: egui::Context,
+    egui_winit: egui_winit::State,
+    egui_renderer: Renderer,
+    controls: Controls,
 }
 
 impl WindowState {
-    fn new(event_loop: &ActiveEventLoop, size: (u32, u32)) -> Result<Self, PreviewError> {
+    fn new(
+        event_loop: &ActiveEventLoop,
+        size: (u32, u32),
+        controls: &Controls,
+        show_panel: bool,
+    ) -> Result<Self, PreviewError> {
         let attributes = Window::default_attributes()
             .with_title("scoreline preview")
             .with_inner_size(winit::dpi::PhysicalSize::new(size.0, size.1))
@@ -257,7 +329,8 @@ impl WindowState {
         let capabilities = surface.get_capabilities(&adapter);
         // Frames arrive as RGBA8 bytes, so a matching RGBA8 swapchain
         // uploads with no work; otherwise keep the device's preferred
-        // format and flip channels per frame.
+        // format and flip channels per frame. The egui renderer gets
+        // the same format — it draws natively on the GPU.
         let swap_format = capabilities
             .formats
             .iter()
@@ -285,52 +358,90 @@ impl WindowState {
         };
         surface.configure(&device, &surface_config);
 
+        let egui_ctx = egui::Context::default();
+        let egui_winit = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            window.as_ref(),
+            None, // pixels per point: follow the window's scale factor
+            None, // theme: follow the system
+            None, // max texture side: the device's own limits
+        );
+        let egui_renderer = Renderer::new(&device, swap_format, RendererOptions::default());
+
         Ok(Self {
             window,
+            device,
             surface,
             queue,
             size,
             frame_need_swap: swap_format != wgpu::TextureFormat::Rgba8Unorm,
+            last_frame: None,
+            ui_dirty: false,
+            show_panel,
+            egui_ctx,
+            egui_winit,
+            egui_renderer,
+            controls: controls.clone(),
         })
     }
 
-    /// Presents one frame from the channel; the orderly end-of-preview
-    /// marker goes out as [`END_OF_PREVIEW`]'s text.
-    fn present_one(
-        &mut self,
-        receiver: &mpsc::Receiver<PresentedFrame>,
-    ) -> Result<(), PreviewError> {
-        let frame = match receiver.try_recv() {
-            Ok(frame) => frame,
+    /// Presents one turn: pull a queued player frame if there is one,
+    /// upload it, draw the panel over it, present. With no new frame
+    /// and an idle panel this sleeps instead — the orderly
+    /// end-of-preview marker goes out as [`END_OF_PREVIEW`]'s text.
+    fn redraw(&mut self, receiver: &mpsc::Receiver<PresentedFrame>) -> Result<(), PreviewError> {
+        match receiver.try_recv() {
+            Ok(frame) => {
+                if frame.size != self.size {
+                    return Err(PreviewError::Present(format!(
+                        "frame {}x{} doesn't fit the {}x{} surface",
+                        frame.size.0, frame.size.1, self.size.0, self.size.1
+                    )));
+                }
+                let mut rgba = frame.rgba;
+                if self.frame_need_swap {
+                    swap_to_bgra(&mut rgba);
+                }
+                self.last_frame = Some(PresentedFrame {
+                    rgba,
+                    size: frame.size,
+                    time: frame.time,
+                });
+            }
             Err(TryRecvError::Empty) => {
-                // Not late — the player paces frames; poll again shortly.
-                std::thread::sleep(IDLE_POLL);
-                return Ok(());
+                if !self.ui_dirty {
+                    // Not late — the player paces frames; poll again
+                    // shortly. An event-marked dirty flag skips this:
+                    // the panel re-presents the last frame at once.
+                    std::thread::sleep(IDLE_POLL);
+                    return Ok(());
+                }
             }
             Err(TryRecvError::Disconnected) => {
                 return Err(PreviewError::Present(END_OF_PREVIEW.into()));
             }
+        }
+        let Some(frame) = &self.last_frame else {
+            // No frame has ever arrived; the player is still decoding.
+            std::thread::sleep(IDLE_POLL);
+            return Ok(());
         };
 
-        if frame.size != self.size {
-            return Err(PreviewError::Present(format!(
-                "frame {}x{} doesn't fit the {}x{} surface",
-                frame.size.0, frame.size.1, self.size.0, self.size.1
-            )));
-        }
         let texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            // A minimized (occluded) or contended surface skips the
+            // frame — the next redraw tries again.
+            wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Timeout => {
+                return Ok(());
+            }
             other => {
-                // Occluded/minimized frames skip; a fixed-size window
-                // shouldn't hit the remaining states, so surface them.
+                // A fixed-size window shouldn't hit the remaining
+                // states, so surface them.
                 return Err(PreviewError::Present(format!("swapchain: {other:?}")));
             }
         };
-        let mut rgba = frame.rgba;
-        if self.frame_need_swap {
-            swap_to_bgra(&mut rgba);
-        }
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture.texture,
@@ -338,7 +449,7 @@ impl WindowState {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &rgba,
+            &frame.rgba,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(self.size.0 * FRAME_CHANNELS as u32),
@@ -350,15 +461,251 @@ impl WindowState {
                 depth_or_array_layers: 1,
             },
         );
+        self.draw_ui(&texture);
         self.queue.present(texture);
+        self.ui_dirty = false;
         Ok(())
     }
+
+    /// Runs the egui panel and paints it onto `texture`'s view — after
+    /// the video frame went in, before the present.
+    fn draw_ui(&mut self, texture: &wgpu::SurfaceTexture) {
+        let raw_input = self.egui_winit.take_egui_input(&self.window);
+        let controls = self.controls.clone();
+        let show_panel = self.show_panel;
+        let frame_time = self.last_frame.as_ref().map_or(0.0, |frame| frame.time);
+        let output = self.egui_ctx.run_ui(raw_input, |ui| {
+            if show_panel {
+                controls_panel(ui, &controls, frame_time);
+            }
+        });
+        self.egui_winit
+            .handle_platform_output(&self.window, output.platform_output);
+        for (id, deltas) in &output.textures_delta.set {
+            for delta in deltas {
+                self.egui_renderer
+                    .update_texture(&self.device, &self.queue, *id, delta);
+            }
+        }
+        let paint_jobs = self
+            .egui_ctx
+            .tessellate(output.shapes, output.pixels_per_point);
+
+        let view = texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("preview-ui"),
+            });
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("preview-egui"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    // Load: the uploaded frame stays; the panel draws
+                    // over it.
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let screen = ScreenDescriptor {
+                size_in_pixels: [self.size.0, self.size.1],
+                pixels_per_point: output.pixels_per_point,
+            };
+            self.egui_renderer
+                .render(&mut pass.forget_lifetime(), &paint_jobs, &screen);
+        }
+        self.queue.submit([encoder.finish()]);
+        for id in &output.textures_delta.free {
+            self.egui_renderer.free_texture(id);
+        }
+    }
+}
+
+/// The look panel: highlight/ink/paper/line colors, paper opacity,
+/// fades and smoke, band placement, the uniform-measures toggle.
+/// Widgets edit a local [`ControlsState`]; anything changed commits
+/// through [`Controls::edit`], and the player picks it up on its next
+/// frame (uniform measures takes a strip rebuild, a second or two).
+fn controls_panel(ui: &mut egui::Ui, controls: &Controls, frame_time: f64) {
+    egui::Panel::left("look")
+        .resizable(false)
+        .show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.heading("scoreline");
+            ui.label(egui::RichText::new(format!("t = {frame_time:.2} s")).weak());
+            ui.separator();
+
+            let mut state = controls.snapshot();
+            let mut changed = false;
+
+            egui::Grid::new("look-grid")
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    // Highlight colors: one swatch per track, cycles
+                    // when tracks outnumber them.
+                    ui.label("highlights");
+                    ui.horizontal(|ui| {
+                        for index in 0..state.note_colors.len() {
+                            let mut swatch = state.note_colors[index];
+                            if color_row(ui, &mut swatch) {
+                                state.note_colors[index] = swatch;
+                                changed = true;
+                            }
+                            if state.note_colors.len() > 1
+                                && ui
+                                    .small_button("−")
+                                    .on_hover_text("remove this highlight color")
+                                    .clicked()
+                            {
+                                state.note_colors.remove(index);
+                                changed = true;
+                            }
+                        }
+                        if ui
+                            .small_button("+")
+                            .on_hover_text("another highlight color (another hand/track)")
+                            .clicked()
+                        {
+                            let last = state.note_colors.last().copied().unwrap_or(Color::rgb(
+                                0.25, 0.82, 0.65,
+                            ));
+                            state.note_colors.push(last);
+                            changed = true;
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("ink");
+                    if color_row(ui, &mut state.ink_color) {
+                        changed = true;
+                    }
+                    ui.end_row();
+
+                    // Staff lines follow the ink unless overridden.
+                    ui.label("staff lines");
+                    ui.horizontal(|ui| {
+                        let mut override_line = state.line_color.is_some();
+                        if ui.checkbox(&mut override_line, "").changed() {
+                            state.line_color =
+                                if override_line { Some(state.ink_color) } else { None };
+                            changed = true;
+                        }
+                        if let Some(line) = state.line_color.as_mut() {
+                            if color_row(ui, line) {
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("paper");
+                    if color_row(ui, &mut state.paper_color) {
+                        changed = true;
+                    }
+                    ui.end_row();
+
+                    changed |= slider_row(
+                        ui,
+                        "paper opacity",
+                        &mut state.paper_opacity,
+                        0.0..=1.0,
+                    );
+                    changed |= slider_row(
+                        ui,
+                        "band opacity",
+                        &mut state.band_opacity,
+                        0.0..=1.0,
+                    );
+                    changed |= slider_row(ui, "edge fade", &mut state.edge_fade, 0.0..=0.45);
+                    changed |= slider_row(ui, "smoke", &mut state.smoke, 0.0..=1.0);
+                    changed |= slider_row(ui, "band top", &mut state.band_y, 0.0..=1.0);
+                    changed |= slider_row(
+                        ui,
+                        "band height",
+                        &mut state.band_height,
+                        0.05..=1.0,
+                    );
+
+                    ui.label("uniform measures");
+                    if ui
+                        .checkbox(&mut state.uniform_measures, "")
+                        .on_hover_text("re-lay measures to widths proportional to their duration (rebuilds the strip)")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+
+            if changed {
+                controls.edit(|live| *live = state);
+            }
+
+            ui.separator();
+            ui.label(egui::RichText::new("H hides this panel").weak().small());
+        });
+}
+
+/// A labeled color-edit grid row's widget; true when edited.
+fn color_row(ui: &mut egui::Ui, color: &mut Color) -> bool {
+    let mut swatch = color32_of(color);
+    let changed = ui.color_edit_button_srgba(&mut swatch).changed();
+    if changed {
+        *color = color_of32(swatch);
+    }
+    changed
+}
+
+/// A labeled slider grid row; true when the drag changed the value.
+fn slider_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> bool {
+    ui.label(label);
+    let changed = ui.add(egui::Slider::new(value, range)).changed();
+    ui.end_row();
+    changed
+}
+
+/// Core straight-alpha sRGB floats → egui's gamma-space color.
+fn color32_of(color: &Color) -> egui::Color32 {
+    let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    egui::Color32::from_rgba_unmultiplied(
+        channel(color.r),
+        channel(color.g),
+        channel(color.b),
+        channel(color.a),
+    )
+}
+
+/// egui's gamma-space color → core straight-alpha sRGB floats.
+fn color_of32(swatch: egui::Color32) -> Color {
+    Color::new(
+        f32::from(swatch.r()) / 255.0,
+        f32::from(swatch.g()) / 255.0,
+        f32::from(swatch.b()) / 255.0,
+        f32::from(swatch.a()) / 255.0,
+    )
 }
 
 /// Painted frames are straight RGBA8 (`paint_rgba`'s target); when the
 /// swapchain runs BGRA, flip the channels before upload.
 pub fn swap_to_bgra(pixels: &mut [u8]) {
-    for pixel in pixels.chunks_exact_mut(FRAME_CHANNELS) {
+    for pixel in pixels.as_chunks_mut::<FRAME_CHANNELS>().0 {
         pixel.swap(0, 2);
     }
 }
@@ -389,5 +736,19 @@ mod tests {
         let mut pixels = vec![10_u8, 20, 30, 255, 40, 50, 60, 255];
         swap_to_bgra(&mut pixels);
         assert_eq!(pixels, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+    }
+
+    #[test]
+    fn color_conversions_round_trip() {
+        let color = Color::new(0.25, 0.82, 0.65, 1.0);
+        let swatch = color32_of(&color);
+        assert_eq!(swatch.r(), 64);
+        assert_eq!(swatch.g(), 209);
+        assert_eq!(swatch.b(), 166);
+        let back = color_of32(swatch);
+        assert!((back.r - color.r).abs() < 0.005);
+        assert!((back.g - color.g).abs() < 0.005);
+        assert!((back.b - color.b).abs() < 0.005);
+        assert_eq!(back.a, 1.0);
     }
 }

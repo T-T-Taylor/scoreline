@@ -95,7 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         strip.height,
         image::Rgba([255, 255, 255, 255]),
     );
-    for (index, pixel) in strip.rgba.chunks_exact(4).enumerate() {
+    for (index, pixel) in strip.rgba.as_chunks::<4>().0.iter().enumerate() {
         image.put_pixel(
             (index % strip.width as usize) as u32,
             (index / strip.width as usize) as u32,

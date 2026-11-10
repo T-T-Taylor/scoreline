@@ -14,11 +14,11 @@ path = "src/main.rs"
 scoreline-core = { workspace = true }
 scoreline-export = { workspace = true }
 scoreline-pdf-input = { workspace = true }
+scoreline-sheet = { workspace = true }
 
 [dev-dependencies]
 image = { workspace = true }
 serde_json = { workspace = true }
 scoreline-alignment = { workspace = true }
 scoreline-audio-features = { workspace = true }
-scoreline-sheet = { workspace = true }
 scoreline-video-io = { workspace = true }

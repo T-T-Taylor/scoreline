@@ -12,7 +12,10 @@
 //!   audio device the preview runs silent on the wall clock).
 //! * [`player`] — the frame loop: decode → lay out → paint → present,
 //!   paced by the clock.
-//! * [`window`] — the winit window the frames present into.
+//! * [`window`] — the winit window the frames present into, with the
+//!   egui look panel drawn over the video.
+//! * [`controls`] — the look settings shared between the panel and the
+//!   player loop.
 //!
 //! Hardware absence degrades, never crashes: no adapter →
 //! [`PreviewError::NoAdapter`], no audio device → silent playback,
@@ -21,6 +24,7 @@
 
 pub mod audio;
 pub mod clock;
+pub mod controls;
 pub mod player;
 pub mod window;
 

@@ -28,8 +28,10 @@ pub mod layer;
 pub mod scroll;
 pub mod strip;
 
-pub use duration::notes_with_printed_durations;
+pub use duration::{notes_with_printed_durations, notes_with_printed_durations_with};
 pub use ink::{Head, HeadKind, InkObject};
 pub use layer::{DEFAULT_BAND, Highlight, SheetLayer, PLAYHEAD_FRACTION};
 pub use scroll::{ScrollKnot, ScrollMap};
-pub use strip::{MeasureBox, NoteSpot, NoteSpotOrigin, RejectedCore, SheetError, SheetStrip};
+pub use strip::{
+    MeasureBox, NoteSpot, NoteSpotOrigin, RejectedCore, SheetError, SheetStrip, StripOptions,
+};

@@ -11,12 +11,15 @@ cpal = { workspace = true }
 scoreline-audio-features = { workspace = true }
 scoreline-compositing = { workspace = true }
 scoreline-core = { workspace = true }
+scoreline-pdf-input = { workspace = true }
 scoreline-render = { workspace = true }
 scoreline-sheet = { workspace = true }
 scoreline-video-io = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }
+egui = { workspace = true }
+egui-wgpu = { workspace = true }
+egui-winit = { workspace = true }
 
 [dev-dependencies]
 scoreline-alignment = { workspace = true }
-scoreline-pdf-input = { workspace = true }

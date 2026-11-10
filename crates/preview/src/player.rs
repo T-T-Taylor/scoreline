@@ -16,11 +16,15 @@ use std::time::Duration;
 use scoreline_audio_features::DecodedAudio;
 use scoreline_compositing::overlay_onto;
 use scoreline_core::{AlignedTimeline, Color, RenderConfig, StyleType};
+use scoreline_pdf_input::TranscribedScore;
 use scoreline_render::{RenderError, Renderer, StyleContext, falling_quads};
-use scoreline_sheet::SheetLayer;
+use scoreline_sheet::{
+    SheetError, SheetLayer, StripOptions, notes_with_printed_durations_with,
+};
 use scoreline_video_io::{VideoDecoder, VideoError};
 
 use crate::clock::{Clock, SampleRing, resample_at};
+use crate::controls::Controls;
 use crate::PreviewError;
 
 /// Destinations the composed frames are shown through — a window in
@@ -39,6 +43,19 @@ pub struct Preview {
     /// contract as [`scoreline_compositing::ComposeParams::sheet`]:
     /// required when the style is `Horizontal`, ignored otherwise.
     pub sheet: Option<SheetLayer>,
+    /// Which [`StripOptions::uniform_measures`] the sheet layer above
+    /// was built with — the panel's uniform-measures checkbox starts
+    /// here, and flipping it rebuilds the layer.
+    pub uniform_measures: bool,
+    /// The transcribed score, kept so the panel can rebuild the strip
+    /// when the uniform-measures toggle flips (a seconds-long rebuild,
+    /// shared via `Arc` because a full score carries its page images).
+    /// `None` freezes the layer — headless runs don't get a panel.
+    pub score: Option<Arc<TranscribedScore>>,
+    /// The live panel knobs. [`crate::window::play`] installs one and
+    /// holds the twin; `None` keeps `config` fixed — headless runs and
+    /// tests.
+    pub controls: Option<Controls>,
 }
 
 /// How much audio the feeder keeps between the play position and the
@@ -63,13 +80,17 @@ const RING_CAPACITY: usize = (0.25 * 96_000.0) as usize;
 
 /// Runs the preview against `presenter`, blocking until the video ends.
 ///
+/// Takes the [`Preview`] by value: the sheet layer is consumed, and —
+/// when `preview.controls` is live — replaced on the fly when the panel
+/// flips uniform measures.
+///
 /// Audio comes from `video_path`'s own track (any codec [`dec`] already
 /// handles), played through the output device with each channel fed the
 /// same mono sample. Without an audio device the same loop runs on the
 /// wall clock, silently.
 ///
 /// [`dec`]: scoreline_audio_features::decode_file
-pub fn run(preview: &Preview, presenter: &mut impl Presenter) -> Result<(), PreviewError> {
+pub fn run(preview: Preview, presenter: &mut impl Presenter) -> Result<(), PreviewError> {
     let decoded = scoreline_audio_features::decode_file(&preview.video_path)
         .map_err(|error| PreviewError::AudioDecode(error.to_string()))?;
 
@@ -120,13 +141,19 @@ pub fn run(preview: &Preview, presenter: &mut impl Presenter) -> Result<(), Prev
     // Style decides the paint path, exactly as compositing does: the
     // sheet band draws on the CPU (no adapter needed), falling paints
     // on the GPU. The renderer is created before the decoder so a
-    // missing adapter fails before any decode work.
-    let sheet = match preview.config.style {
-        StyleType::Horizontal => Some(preview.sheet.as_ref().ok_or_else(|| {
-            PreviewError::Compose(
-                "style `horizontal` needs Preview::sheet — build one with SheetLayer::build".into(),
-            )
-        })?),
+    // missing adapter fails before any decode work. The sheet layer is
+    // moved out and owned here so the panel can swap in a rebuilt one
+    // mid-play.
+    let mut sheet = match preview.config.style {
+        StyleType::Horizontal => Some(match preview.sheet {
+            Some(sheet) => sheet,
+            None => {
+                return Err(PreviewError::Compose(
+                    "style `horizontal` needs Preview::sheet — build one with SheetLayer::build"
+                        .into(),
+                ));
+            }
+        }),
         _ => None,
     };
     let renderer = if sheet.is_none() {
@@ -137,17 +164,47 @@ pub fn run(preview: &Preview, presenter: &mut impl Presenter) -> Result<(), Prev
     let mut decoder = VideoDecoder::open(&preview.video_path).map_err(video_error)?;
     let (width, height) = decoder.dimensions();
 
+    // Live knobs: the generation the sheet layer was last built for,
+    // and the uniform setting it was built with — both seeded before
+    // the first frame. Per frame a fresh snapshot replaces the draw
+    // config; a uniform-measures flip is the one expensive apply, it
+    // re-lays the whole strip.
+    let mut applied_generation =
+        preview.controls.as_ref().map_or(0, Controls::generation);
+    let mut applied_uniform = preview.uniform_measures;
+
     for decoded_frame in decoder.by_ref() {
         let frame = decoded_frame.map_err(video_error)?;
         wait_until(&clock, frame.time);
 
+        let mut config = preview.config.clone();
+        if let Some(state) = preview.controls.as_ref().map(Controls::snapshot) {
+            if state.generation != applied_generation {
+                if state.uniform_measures != applied_uniform {
+                    let score = preview.score.as_ref().ok_or_else(|| {
+                        PreviewError::Compose(
+                            "uniform measures toggled but Preview::score is missing — can't \
+                             rebuild the strip"
+                                .into(),
+                        )
+                    })?;
+                    sheet = Some(rebuild_sheet(score, &preview.timeline, state.uniform_measures)?);
+                    applied_uniform = state.uniform_measures;
+                }
+                applied_generation = state.generation;
+            }
+            if sheet.is_some() {
+                config = state.render_config();
+            }
+        }
+
         let mut base = frame.pixels;
-        if let Some(sheet) = sheet {
-            sheet.draw(&mut base, (width, height), preview.config.position, frame.time, &preview.config);
+        if let Some(sheet) = &sheet {
+            sheet.draw(&mut base, (width, height), config.position, frame.time, &config);
         } else {
             let context = StyleContext {
                 timeline: &preview.timeline,
-                config: &preview.config,
+                config: &config,
                 canvas: (width as f32, height as f32),
                 now: frame.time,
             };
@@ -165,6 +222,26 @@ pub fn run(preview: &Preview, presenter: &mut impl Presenter) -> Result<(), Prev
     }
 
     Ok(())
+}
+
+/// Re-lays the strip with `uniform_measures` and rebuilds the sheet
+/// layer from the kept score — the panel's uniform-measures toggle.
+/// The alignment stays: the timeline was computed once, and the spot
+/// mapping inside the layer follows the strip's warped geometry.
+fn rebuild_sheet(
+    score: &TranscribedScore,
+    timeline: &AlignedTimeline,
+    uniform_measures: bool,
+) -> Result<SheetLayer, PreviewError> {
+    let options = StripOptions { uniform_measures };
+    let (_, strip) =
+        notes_with_printed_durations_with(score, score.staves_per_system, &options)
+            .map_err(sheet_error)?;
+    SheetLayer::build_with_strip(score, timeline, strip).map_err(sheet_error)
+}
+
+fn sheet_error(error: SheetError) -> PreviewError {
+    PreviewError::Compose(format!("rebuilding the sheet band: {error}"))
 }
 
 /// Opens the device — success or the silent fallback, which is

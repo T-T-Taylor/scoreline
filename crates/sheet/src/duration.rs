@@ -25,7 +25,7 @@
 use scoreline_core::NoteEvent;
 use scoreline_pdf_input::TranscribedScore;
 
-use crate::strip::{build_strip, NoteSpot, NoteSpotOrigin, SheetStrip};
+use crate::strip::{NoteSpot, NoteSpotOrigin, SheetStrip};
 
 /// Ink threshold matching detection's: a pixel darker than this (mean
 /// channel) is printed ink.
@@ -49,7 +49,16 @@ pub fn notes_with_printed_durations(
     score: &TranscribedScore,
     staves_per_system: usize,
 ) -> Result<(Vec<NoteEvent>, SheetStrip), crate::SheetError> {
-    let strip = build_strip(score, staves_per_system)?;
+    notes_with_printed_durations_with(score, staves_per_system, &crate::strip::StripOptions::default())
+}
+
+/// [`notes_with_printed_durations`] with explicit [`StripOptions`].
+pub fn notes_with_printed_durations_with(
+    score: &TranscribedScore,
+    staves_per_system: usize,
+    options: &crate::strip::StripOptions,
+) -> Result<(Vec<NoteEvent>, SheetStrip), crate::SheetError> {
+    let strip = crate::strip::build_strip_with(score, staves_per_system, options)?;
     let mut notes = score.notes.clone();
     for (index, note) in notes.iter_mut().enumerate() {
         // strip.notes is 1:1 with score.sheet, which is 1:1 with
@@ -148,8 +157,9 @@ fn chord_ink_is_hollow(strip: &SheetStrip, spot: &NoteSpot) -> bool {
         return false;
     };
     let Some(space) = rows
-        .chunks_exact(5)
-        .next()
+        .as_chunks::<5>()
+        .0
+        .first()
         .map(|staff| ((staff[4] - staff[0]) / 4.0).max(1.0))
     else {
         return false;
@@ -180,8 +190,9 @@ fn has_augmentation_dot(strip: &SheetStrip, spot: &NoteSpot) -> Option<bool> {
     let band = band_of(strip, spot.x)?;
     let rows = strip.staff_rows.get(band)?;
     let space = rows
-        .chunks_exact(5)
-        .next()
+        .as_chunks::<5>()
+        .0
+        .first()
         .map(|staff| ((staff[4] - staff[0]) / 4.0).max(1.0))?;
     let width = strip.width as i64;
     let height = strip.height as i64;

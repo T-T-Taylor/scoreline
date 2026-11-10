@@ -61,6 +61,12 @@ impl Color {
             )
         }
     }
+
+    /// Parses `#RGB`, `#RRGGBB`, or `#RRGGBBAA` — the inverse of
+    /// [`to_hex`](Self::to_hex), and what CLI flags take.
+    pub fn from_hex(s: &str) -> Option<Self> {
+        parse_hex_color(s)
+    }
 }
 
 impl Default for Color {
@@ -203,6 +209,28 @@ pub struct Theme {
     pub active_color: Color,
     /// Piano-roll / grid line color.
     pub grid_color: Color,
+    /// Paper color behind the printed staff (sheet mode).
+    pub paper_color: Color,
+    /// How opaque the paper itself is, 0.0–1.0 — below 1.0 the video
+    /// shows through the paper while the ink stays strong. Applied on
+    /// top of the band's global [`RenderConfig::opacity`].
+    pub paper_opacity: f32,
+    /// Printed ink color (staff lines, noteheads, text). Black by
+    /// default; white ink over a dark paper inverts the sheet.
+    pub ink_color: Color,
+    /// Staff-line ink override. `None` keeps the ink color — the
+    /// usual black-and-white sheet. Setting it (e.g. white) with black
+    /// note ink keeps the rules readable over a colored paper.
+    pub line_color: Option<Color>,
+    /// Fraction of the band height feathered at the top and bottom
+    /// edges, 0.0–0.45 — the band melts into the video instead of
+    /// ending in a hard line.
+    pub edge_fade: f32,
+    /// Smoke: value-noise modulation of the paper, 0.0–1.0. At 0 the
+    /// paper is flat; higher values thin the paper unevenly (strongest
+    /// inside the edge fade) so the band breathes like fog rather than
+    /// sitting as a hard rectangle.
+    pub smoke: f32,
 }
 
 impl Theme {
@@ -221,7 +249,7 @@ impl Default for Theme {
     /// shared by every track — both hands of a piano score highlight
     /// in the same color (per-hand colors are a per-video choice:
     /// list more colors in `note_colors` and tracks cycle through
-    /// them).
+    /// them). Sheet mode stays classic: white paper, black ink.
     fn default() -> Self {
         let hex = |s: &str| parse_hex_color(s).unwrap();
         Self {
@@ -229,6 +257,12 @@ impl Default for Theme {
             note_colors: vec![hex("#41D1A7")], // mint green, all tracks
             active_color: Color::WHITE,
             grid_color: hex("#26262F"),
+            paper_color: Color::WHITE,
+            paper_opacity: 1.0,
+            ink_color: Color::BLACK,
+            line_color: None,
+            edge_fade: 0.0,
+            smoke: 0.0,
         }
     }
 }

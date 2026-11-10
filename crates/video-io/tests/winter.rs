@@ -84,7 +84,7 @@ fn decode_yields_monotonic_nonempty_rgba_frames() {
     // meaningfully bright somewhere in the first second.
     let bright = frames
         .iter()
-        .any(|frame| frame.pixels.chunks_exact(3).any(|rgb| rgb[0] > 60));
+        .any(|frame| frame.pixels.as_chunks::<3>().0.iter().any(|rgb| rgb[0] > 60));
     assert!(bright, "all decoded pixels were quiet — decode suspect");
 }
 
@@ -179,7 +179,7 @@ fn encode_clip_with_audio_passthrough_roundtrips() {
     assert_eq!((first.width, first.height), (1920, 1080));
     // Encoded content again — not a black frame.
     assert!(
-        first.pixels.chunks_exact(3).any(|rgb| rgb[0] > 40),
+        first.pixels.as_chunks::<3>().0.iter().any(|rgb| rgb[0] > 40),
         "re-decoded output looks empty"
     );
 

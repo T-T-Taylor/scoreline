@@ -74,7 +74,7 @@ impl Frame {
         let mut ppm = String::with_capacity(16);
         ppm.push_str(&format!("P6\n{} {}\n255\n", self.width, self.height));
         let mut out = ppm.into_bytes();
-        for chunk in self.pixels.chunks_exact(4) {
+        for chunk in self.pixels.as_chunks::<4>().0 {
             // Premultiplied → straight, over black ≈ drop alpha; keep the
             // stored color channels (opaque frames are unaffected).
             out.extend_from_slice(&chunk[..3]);

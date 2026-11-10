@@ -36,7 +36,12 @@ pub fn overlay_onto(base: &mut [u8], overlay: &[u8]) -> Result<(), CompositingEr
         });
     }
 
-    for (base_px, src_px) in base.chunks_exact_mut(4).zip(overlay.chunks_exact(4)) {
+    for (base_px, src_px) in base
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(overlay.as_chunks::<4>().0.iter())
+    {
         let alpha = u32::from(src_px[3]);
         if alpha == 0 {
             // Nothing added; the video stays exactly as decoded.

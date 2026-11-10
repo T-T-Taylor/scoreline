@@ -240,10 +240,10 @@ fn extract_track_notes<'a>(
             }
 
             // Velocity-0 note-on counts as a note-off per the MIDI spec.
-            MidiMessage::NoteOn { key, .. } | MidiMessage::NoteOff { key, .. } => {
-                if !(options.filter_percussion && is_percussion(channel)) {
-                    close_note(&mut open, channel, key.as_int(), abs_tick, out);
-                }
+            MidiMessage::NoteOn { key, .. } | MidiMessage::NoteOff { key, .. }
+                if !(options.filter_percussion && is_percussion(channel)) =>
+            {
+                close_note(&mut open, channel, key.as_int(), abs_tick, out);
             }
 
             _ => {}

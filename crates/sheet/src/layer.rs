@@ -85,6 +85,9 @@ pub struct SheetLayer {
     /// Longest audio window among the highlights; bounds the backward
     /// scan for still-sounding notes.
     max_window: f64,
+    /// Per strip row: does it sit on a staff line? The line-color
+    /// override (theme `line_color`) paints exactly these rows.
+    line_rows: Vec<bool>,
 }
 
 impl SheetLayer {
@@ -190,11 +193,28 @@ impl SheetLayer {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
+        // Staff-line rows: every band's detected line rows, ±1 px of
+        // antialiasing. Bands are staff-anchored, so the rows agree
+        // across the whole strip.
+        let mut line_rows = vec![false; strip.height as usize];
+        for rows in &strip.staff_rows {
+            for &row in rows {
+                let centre = row.round() as i64;
+                for delta in -1..=1 {
+                    let row = centre + delta;
+                    if row >= 0 && (row as usize) < line_rows.len() {
+                        line_rows[row as usize] = true;
+                    }
+                }
+            }
+        }
+
         Ok(SheetLayer {
             strip,
             scroll,
             highlights,
             max_window,
+            line_rows,
         })
     }
 
@@ -383,9 +403,34 @@ impl SheetLayer {
         // footprint an exact-pixel membership check must cover.
         let footprint = (inv_scale.ceil() as i64).max(1);
 
+        // Style inks. The strip raster is black ink on white paper;
+        // ink coverage (1 − min channel) recolors every pixel into
+        // theme colors while keeping its printed shape. The paper
+        // layer's own alpha lets the video show through the paper
+        // while the ink stays strong.
+        let paper = theme.paper_color;
+        let ink = theme.ink_color;
+        let line = theme.line_color.unwrap_or(theme.ink_color);
+        let paper_alpha = theme.paper_opacity.clamp(0.0, 1.0);
+        let fade = theme.edge_fade.clamp(0.0, 0.45);
+        let smoke = theme.smoke.clamp(0.0, 1.0);
+        let fade_px = (fade * bh as f32).max(1.0);
+
         for row in by..by + bh {
             let strip_row = ((row - by) as f32 * inv_scale) as u32;
             let outside_vertically = strip_row >= strip_h;
+            // Edge fade: smoothstep from the band's top/bottom edges
+            // into the core, so the paper melts into the video instead
+            // of ending in a hard line.
+            let mut weight = opacity;
+            let mut fade_frac = 1.0_f32;
+            if fade > 0.0 {
+                let from_top = (row - by + 1) as f32 / fade_px;
+                let from_bottom = (by + bh - row) as f32 / fade_px;
+                fade_frac = from_top.min(from_bottom).clamp(0.0, 1.0);
+                fade_frac = fade_frac * fade_frac * (3.0 - 2.0 * fade_frac);
+                weight *= fade_frac;
+            }
             // Boxes covering this row (there are only a few).
             let mut row_boxes: Vec<&ActiveBox> = Vec::with_capacity(active.len());
             for active_box in &active {
@@ -395,25 +440,29 @@ impl SheetLayer {
             }
             for col in bx..bx + bw {
                 let strip_col = (scroll_left + (col - bx) as f32 * inv_scale) as i64;
-                let (mut r, mut g, mut b);
-                if outside_vertically || strip_col < 0 || strip_col >= strip_w {
-                    (r, g, b) = (255_u8, 255_u8, 255_u8); // paper beyond the strip
-                } else {
+                // Smoke: value noise thins the paper (everywhere a
+                // little, in the fade zone a lot) so the band breathes
+                // like fog instead of sitting as a flat rectangle.
+                let mut paper_a = paper_alpha;
+                let mut row_weight = weight;
+                if smoke > 0.0 {
+                    let n = noise2(col as f32 / 24.0, row as f32 / 24.0);
+                    paper_a *= 1.0 - smoke * 0.3 * n;
+                    row_weight *= 1.0 - smoke * 0.5 * n * (1.0 - fade_frac);
+                }
+                let mut coverage = 0.0_f32;
+                let mut accent: Option<Color> = None;
+                let line_row = !outside_vertically && self.line_rows[strip_row.min(strip_h - 1) as usize];
+                if !outside_vertically && strip_col >= 0 && strip_col < strip_w {
                     let index = ((strip_row as i64 * strip_w + strip_col) * 4) as usize;
-                    (r, g, b) = (
+                    let (r, g, b) = (
                         self.strip.rgba[index],
                         self.strip.rgba[index + 1],
                         self.strip.rgba[index + 2],
                     );
-                    // Highlight: ink coverage drives the recolor, so
-                    // anti-aliased noteheads keep their shape in the
-                    // accent color and the paper stays paper. Every
-                    // spot here carries its own head pixels (the
-                    // layer build drops pixel-less predictions): the
-                    // screen pixel maps to a strip pixel and only
-                    // true head ink lights up, so neighbouring heads,
-                    // stems, and accidentals the box overlaps stay
-                    // dark.
+                    coverage = 1.0 - r.min(g).min(b) as f32 / 255.0;
+                    // Highlight: exact head-pixel membership, exactly
+                    // as before — only the ink it wins changes color.
                     for active_box in &row_boxes {
                         if (col as f32) >= active_box.x0.floor()
                             && (col as f32) < active_box.x1.ceil()
@@ -449,37 +498,72 @@ impl SheetLayer {
                                     break;
                                 }
                             }
-                            if !hit {
-                                continue;
+                            if hit {
+                                accent = Some(active_box.color);
+                                break;
                             }
-                            let coverage = 1.0 - r.min(g).min(b) as f32 / 255.0;
-                            let accent = &active_box.color;
-                            r = (accent.r * 255.0 * coverage + r as f32 * (1.0 - coverage)).round() as u8;
-                            g = (accent.g * 255.0 * coverage + g as f32 * (1.0 - coverage)).round() as u8;
-                            b = (accent.b * 255.0 * coverage + b as f32 * (1.0 - coverage)).round() as u8;
                         }
                     }
                 }
+                let ink_color = accent.unwrap_or(if line_row { line } else { ink });
+                // The convex blend: ink at full band weight, paper at
+                // its own alpha, the video showing through whatever is
+                // left. With default colors and no fade this is the
+                // old `frame × (1−opacity) + band × opacity`.
+                let a_ink = row_weight * coverage;
+                let a_paper = row_weight * paper_a * (1.0 - coverage);
+                let keep = 1.0 - a_ink - a_paper;
+                let out = (row as usize * canvas_w as usize + col as usize) * 4;
+                let mut or = ink_color.r * 255.0 * a_ink
+                    + paper.r * 255.0 * a_paper
+                    + f32::from(frame[out]) * keep;
+                let mut og = ink_color.g * 255.0 * a_ink
+                    + paper.g * 255.0 * a_paper
+                    + f32::from(frame[out + 1]) * keep;
+                let mut ob = ink_color.b * 255.0 * a_ink
+                    + paper.b * 255.0 * a_paper
+                    + f32::from(frame[out + 2]) * keep;
 
-                // The playhead line, over the paper.
-                if (col as f32) >= playhead_x
-                    && (col as f32) < playhead_x + PLAYHEAD_LINE_WIDTH
-                {
+                // The playhead line, over everything.
+                if (col as f32) >= playhead_x && (col as f32) < playhead_x + PLAYHEAD_LINE_WIDTH {
                     let grid = &config.theme.grid_color;
-                    r = lerp_channel(r, grid.r, PLAYHEAD_LINE_STRENGTH);
-                    g = lerp_channel(g, grid.g, PLAYHEAD_LINE_STRENGTH);
-                    b = lerp_channel(b, grid.b, PLAYHEAD_LINE_STRENGTH);
+                    or = lerp_channel(or, grid.r, PLAYHEAD_LINE_STRENGTH);
+                    og = lerp_channel(og, grid.g, PLAYHEAD_LINE_STRENGTH);
+                    ob = lerp_channel(ob, grid.b, PLAYHEAD_LINE_STRENGTH);
                 }
 
-                let out = (row as usize * canvas_w as usize + col as usize) * 4;
-                let alpha = opacity;
-                frame[out] = lerp_u8(frame[out], r, alpha);
-                frame[out + 1] = lerp_u8(frame[out + 1], g, alpha);
-                frame[out + 2] = lerp_u8(frame[out + 2], b, alpha);
+                frame[out] = or.round().clamp(0.0, 255.0) as u8;
+                frame[out + 1] = og.round().clamp(0.0, 255.0) as u8;
+                frame[out + 2] = ob.round().clamp(0.0, 255.0) as u8;
                 frame[out + 3] = 255;
             }
         }
     }
+}
+
+/// Smooth deterministic value noise in [0, 1): a hashed integer
+/// lattice with bilinear smoothing — the smoke behind the notes.
+fn noise2(x: f32, y: f32) -> f32 {
+    let xi = x.floor();
+    let yi = y.floor();
+    let xf = x - xi;
+    let yf = y - yi;
+    let lattice = |ix: i32, iy: i32| -> f32 {
+        let mut n = ix
+            .wrapping_mul(374761393)
+            .wrapping_add(iy.wrapping_mul(668265263));
+        n = (n ^ (n >> 13)).wrapping_mul(1274126177);
+        n ^= n >> 16;
+        (n & 0xFFFF) as f32 / 65535.0
+    };
+    let (ix, iy) = (xi as i32, yi as i32);
+    let u = xf * xf * (3.0 - 2.0 * xf);
+    let v = yf * yf * (3.0 - 2.0 * yf);
+    let a = lattice(ix, iy);
+    let b = lattice(ix + 1, iy);
+    let c = lattice(ix, iy + 1);
+    let d = lattice(ix + 1, iy + 1);
+    a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v
 }
 
 fn scroll_px(bx: u32, bw: u32, fraction: f32) -> f32 {
@@ -491,18 +575,9 @@ fn playhead_screen_x(strip_x: f32, bx: u32, scroll_left: f32, scale: f32) -> f32
     bx as f32 + (strip_x - scroll_left) * scale
 }
 
-/// Blends one channel toward a 0–1 color channel by `alpha`.
-fn lerp_u8(from: u8, to: u8, alpha: f32) -> u8 {
-    (f32::from(from) + (f32::from(to) - f32::from(from)) * alpha)
-        .round()
-        .clamp(0.0, 255.0) as u8
-}
-
-/// Blends one channel toward a straight-alpha `Color` channel (0.0–1.0).
-fn lerp_channel(from: u8, to: f32, alpha: f32) -> u8 {
-    (f32::from(from) + (to * 255.0 - f32::from(from)) * alpha)
-        .round()
-        .clamp(0.0, 255.0) as u8
+/// Blends one f32 channel toward a `Color` channel (0.0–1.0) by `alpha`.
+fn lerp_channel(from: f32, to: f32, alpha: f32) -> f32 {
+    from + (to * 255.0 - from) * alpha
 }
 
 #[cfg(test)]

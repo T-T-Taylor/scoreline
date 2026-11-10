@@ -28,6 +28,7 @@
 //! (auto-discovered next to testdata on dev machines).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use scoreline_core::{Rect, RenderConfig, StyleType};
 use scoreline_pdf_input::{TranscribeOptions, transcribe_score};
@@ -90,12 +91,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // [4/4 → live] The window runs until it's closed or the recording
     // ends; audio comes from the recording, paced by the audio clock.
-    println!("\n[4/4] opening the preview window (close it to stop)…");
+    // The score travels along so the window's look panel can re-lay
+    // the strip when its uniform-measures checkbox flips.
+    println!("\n[4/4] opening the preview window (close it to stop; H hides the look panel)…");
     let preview = Preview {
         video_path: PathBuf::from(&args.video),
         timeline: aligned.timeline,
         config,
         sheet,
+        uniform_measures: true,
+        score: Some(Arc::new(score)),
+        controls: None, // window::play installs the panel's controls
     };
     Ok(scoreline_preview::window::play(preview)?)
 }

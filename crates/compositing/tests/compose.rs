@@ -104,8 +104,8 @@ fn build_synthetic_clip(path: &Path) {
     let mut encoder = VideoEncoder::create(path, (192, 108), options).expect("create clip");
     for index in 0..8u64 {
         let mut rgba = vec![0u8; 192 * 108 * 4];
-        for pixel in rgba.chunks_exact_mut(4) {
-            pixel.copy_from_slice(&[20, 50, 90, 255]);
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            *pixel = [20, 50, 90, 255];
         }
         encoder.write_frame(&rgba, index as f64 / 10.0).expect("clip frame");
     }

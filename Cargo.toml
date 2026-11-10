@@ -43,3 +43,8 @@ scoreline-cli = { path = "crates/cli" }
 scoreline-export = { path = "crates/export" }
 cpal = "0.18"
 winit = { version = "0.30", default-features = false, features = ["x11", "wayland", "rwh_06"] }
+# One version line across the three, paired with the wgpu line above:
+# egui-wgpu 0.37 needs wgpu ^30 (0.34/0.35 want wgpu 29).
+egui = "0.37"
+egui-wgpu = "0.37"
+egui-winit = { version = "0.37", default-features = false }
