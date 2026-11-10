@@ -325,6 +325,16 @@ const CHORD_GUARD_Y_SPACES: f32 = 3.5;
 const CHORD_HALF_WIDTH_SPACES: f32 = 0.95;
 const CHORD_HALF_HEIGHT_SPACES: f32 = 0.8;
 
+/// Off-column chord members re-anchor, in staff spaces past the
+/// chord's printed column. A member whose spot proved ink this far
+/// from the group's column matched a stranger: oemer sometimes
+/// attaches a mid-measure note's pitch to the chord at the beat
+/// before, and the matcher then pairs the beat-0 prediction with the
+/// stranger's head (a beamed pair mid-measure) — the member's own
+/// head, stacked with its mates at the column, never lights. The
+/// column ink near the member's pitch row is where its head prints.
+const CHORD_OFF_COLUMN_SPACES: f32 = 4.0;
+
 /// Builds the strip from a fully transcribed score.
 pub fn build_strip(
     score: &TranscribedScore,
@@ -1095,6 +1105,34 @@ pub fn build_strip(
                     .or_default() += 1;
             }
         }
+        // The chord's printed column: the anchor x with the most
+        // anchors within a space of it. Chords print stacked at one
+        // x, so the dominant column is robust even when some anchors
+        // sit on strangers.
+        let column_space = members
+            .iter()
+            .find_map(|&i| predictions[i].map(|p| p.2))
+            .unwrap_or(10.0);
+        let mut column_x = 0.0_f32;
+        let mut column_count = 0_usize;
+        for &(_, anchor_x, _) in &anchors {
+            let count = anchors
+                .iter()
+                .filter(|&&a| (a.1 - anchor_x).abs() <= column_space)
+                .count();
+            if count > column_count {
+                column_count = count;
+                column_x = anchor_x;
+            }
+        }
+        // Anchors actually at the printed column. Non-empty whenever
+        // the column vote found a pair — in particular whenever an
+        // off-column member needs it below.
+        let column_anchors: Vec<(f32, f32, u16)> = anchors
+            .iter()
+            .copied()
+            .filter(|&a| (a.1 - column_x).abs() <= column_space)
+            .collect();
         for &index in &members {
             let Some((_, py, space)) = predictions[index] else {
                 continue;
@@ -1111,10 +1149,34 @@ pub fn build_strip(
                     .copied()
                     .unwrap_or(0)
                     > 1;
-            if !matches!(spot.origin, NoteSpotOrigin::Prediction) && !riding {
+            // Off-column members: their spot proved ink (usually a
+            // solid head) far from the chord's column — a stranger's,
+            // not their own. The column ink near their pitch row is
+            // where their head prints with its mates.
+            let off_column = column_count >= 2
+                && matches!(
+                    spot.origin,
+                    NoteSpotOrigin::HeadInk | NoteSpotOrigin::SnappedInk
+                )
+                && (spot.x - column_x).abs() > space * CHORD_OFF_COLUMN_SPACES;
+            if !matches!(spot.origin, NoteSpotOrigin::Prediction)
+                && !riding
+                && !off_column
+            {
                 continue;
             }
-            let nearest = anchors
+            // The anchor pool: off-column members must not anchor to
+            // ink off the column — their own stranger spot sits at
+            // their exact pitch row and would win any nearest-by-y
+            // vote, re-pointing them to the very head that stole
+            // their match. Their head prints at the column, so only
+            // column anchors may vouch for them.
+            let pool = if off_column {
+                &column_anchors
+            } else {
+                &anchors
+            };
+            let nearest = pool
                 .iter()
                 .copied()
                 .min_by(|a, b| {

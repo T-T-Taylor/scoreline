@@ -20,7 +20,7 @@ use scoreline_audio_features::AudioError;
 use scoreline_compositing::{ComposeParams, ComposeStats, CompositingError, compose_video};
 use scoreline_core::{Rect, RenderConfig, StyleType};
 use scoreline_pdf_input::{PdfInputError, TranscribeOptions, transcribe_score};
-use scoreline_sheet::{DEFAULT_BAND, SheetError, SheetLayer};
+use scoreline_sheet::{DEFAULT_BAND, SheetError, SheetLayer, notes_with_printed_durations};
 
 /// One export: score PDF + recording → annotated video at `output`.
 #[derive(Debug, Clone)]
@@ -137,7 +137,10 @@ pub fn run_job(
 
     on_progress(Progress::TranscribeStarted);
     let score = transcribe_score(&job.score, &job.transcribe)?;
-    let notes = &score.notes;
+    // Printed-duration truth: hollow heads (+ dots) override OMR's
+    // duration splits before alignment, so windows, the DTW reference,
+    // and the highlights all follow what's actually printed.
+    let (notes, strip) = notes_with_printed_durations(&score, score.staves_per_system)?;
     if notes.is_empty() {
         return Err(ExportError::NoNotes);
     }
@@ -165,7 +168,7 @@ pub fn run_job(
         return Err(ExportError::Cancelled);
     }
     on_progress(Progress::AlignStarted);
-    let aligned = scoreline_alignment::align(notes, &chroma, Default::default())?;
+    let aligned = scoreline_alignment::align(&notes, &chroma, Default::default())?;
     let confidence = aligned.overall_confidence();
     on_progress(Progress::Aligned { confidence });
 
@@ -178,7 +181,7 @@ pub fn run_job(
     // Sheet mode (the default) builds its layer from the score and the
     // alignment's warp path; falling mode composites full-canvas.
     let (config, sheet) = if job.style == StyleType::Horizontal {
-        let layer = SheetLayer::build(&score, &aligned.timeline, score.staves_per_system)?;
+        let layer = SheetLayer::build_with_strip(&score, &aligned.timeline, strip)?;
         (
             RenderConfig {
                 style: StyleType::Horizontal,

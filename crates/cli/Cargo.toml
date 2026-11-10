@@ -17,6 +17,7 @@ scoreline-pdf-input = { workspace = true }
 
 [dev-dependencies]
 image = { workspace = true }
+serde_json = { workspace = true }
 scoreline-alignment = { workspace = true }
 scoreline-audio-features = { workspace = true }
 scoreline-sheet = { workspace = true }

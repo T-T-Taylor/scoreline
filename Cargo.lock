@@ -2051,6 +2051,7 @@ dependencies = [
  "scoreline-pdf-input",
  "scoreline-sheet",
  "scoreline-video-io",
+ "serde_json",
 ]
 
 [[package]]

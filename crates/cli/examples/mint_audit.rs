@@ -73,8 +73,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("extracting chroma…");
     let chroma = scoreline_audio_features::extract_chroma_file(&recording)?;
     println!("aligning…");
-    let aligned = scoreline_alignment::align(&score.notes, &chroma, Default::default())?;
-    let layer = SheetLayer::build(&score, &aligned.timeline, score.staves_per_system)?;
+    let (notes, strip) =
+        scoreline_sheet::notes_with_printed_durations(&score, score.staves_per_system)?;
+    let aligned = scoreline_alignment::align(&notes, &chroma, Default::default())?;
+    let layer = SheetLayer::build_with_strip(&score, &aligned.timeline, strip)?;
     let highlights = layer.highlights().to_vec();
     println!(
         "layer: {} highlights, strip {}×{}",

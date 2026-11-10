@@ -88,7 +88,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("extracting chroma…");
     let chroma = scoreline_audio_features::extract_chroma_file(&recording)?;
     println!("aligning… (the DTW takes a few minutes)");
-    let aligned = align(&score.notes, &chroma, Default::default())?;
+    // Printed-duration truth, same as the export pipeline: hollow
+    // heads override OMR's duration splits before alignment.
+    let (notes, _strip) =
+        scoreline_sheet::notes_with_printed_durations(&score, score.staves_per_system)?;
+    let aligned = align(&notes, &chroma, Default::default())?;
 
     let rate = if aligned.timeline.sample_rate > 0 {
         aligned.timeline.sample_rate

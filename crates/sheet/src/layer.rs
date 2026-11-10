@@ -98,6 +98,17 @@ impl SheetLayer {
         staves_per_system: usize,
     ) -> Result<SheetLayer, SheetError> {
         let strip = build_strip(score, staves_per_system)?;
+        Self::build_with_strip(score, timeline, strip)
+    }
+
+    /// Like [`SheetLayer::build`], but reuses an already-built strip —
+    /// the printed-duration pass builds one to read head fill from, and
+    /// rebuilding would double the strip work.
+    pub fn build_with_strip(
+        score: &TranscribedScore,
+        timeline: &AlignedTimeline,
+        strip: SheetStrip,
+    ) -> Result<SheetLayer, SheetError> {
 
         // (score_start, pitch, track) → sheet row.
         let mut spot_of: std::collections::HashMap<(u64, u8, u16), usize> =

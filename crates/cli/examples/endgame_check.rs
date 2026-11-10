@@ -69,8 +69,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let chroma = scoreline_audio_features::extract_chroma_file(&recording)?;
     let audio_end = chroma.audio_duration;
     println!("aligning…");
-    let aligned = scoreline_alignment::align(&score.notes, &chroma, Default::default())?;
-    let layer = SheetLayer::build(&score, &aligned.timeline, score.staves_per_system)?;
+    let (notes, strip) =
+        scoreline_sheet::notes_with_printed_durations(&score, score.staves_per_system)?;
+    let aligned = scoreline_alignment::align(&notes, &chroma, Default::default())?;
+    let layer = SheetLayer::build_with_strip(&score, &aligned.timeline, strip)?;
 
     // Per-note alignment facts for the tail: every score note in the
     // score range, where the DTW put it, and how confident.
