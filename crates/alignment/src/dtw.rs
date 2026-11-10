@@ -218,6 +218,10 @@ pub fn align(
         );
     }
 
+    // Held chords whose score extent the warp teleported over (see
+    // `heal_collapsed_windows`) — honest durations, starts untouched.
+    heal_collapsed_windows(&mut aligned_notes, &score_to_audio, hop, audio.audio_duration);
+
     Ok(AlignmentResult {
         timeline: AlignedTimeline::new(
             aligned_notes,
@@ -426,6 +430,116 @@ fn refine_note_timing(
     }
 
     anchors
+}
+
+/// Window healing: held chords the warp teleported over get honest
+/// durations.
+///
+/// Where the recording plays florid material the printed score
+/// doesn't have — an ad-lib run into the finale, a rolled final
+/// chord — matching pressure at the surrounding held chords is so
+/// weak the warp path freezes the audio clock across their whole
+/// score extent and teleports past it (its endpoint constraint then
+/// crawls the leftover fraction of a second). The note map goes flat,
+/// `audio_time_at(score_end)` lands on `audio_time_at(score_start)`,
+/// and a chord that sounds for seconds collapses to a zero-length
+/// window — technically lit for the 3-frame visibility floor, but a
+/// 0.1 s flash the viewer reads as a skipped note.
+///
+/// The healed duration is the note's score extent at the local tempo
+/// of the repaired score→audio map — the same clock the playhead
+/// rides — clamped by the next attack in the same track (a chord
+/// sustains until its own hand moves on) and by the audio's end.
+/// Starts never move: the map, and so the scroll and playhead, are
+/// untouched; only when a highlight stops sounding changes.
+///
+/// Returns the number of windows healed.
+fn heal_collapsed_windows(
+    aligned: &mut [AlignedNoteEvent],
+    score_to_audio: &[f64],
+    hop: f64,
+    audio_duration: f64,
+) -> usize {
+    /// A window must be collapsed below this fraction of its expected
+    /// duration to heal — healthy short notes (staccato, repeated
+    /// 16ths) sit well above it and are never touched.
+    const COLLAPSED_FRACTION: f64 = 0.35;
+    /// Don't bother healing expectations below this: a teleported
+    /// 16th's honest duration is a blink anyway.
+    const MIN_EXPECTED: f64 = 0.15;
+    /// Sample half-widths (score seconds) for measuring the local
+    /// tempo, widening until the map shows a measurable slope — a
+    /// teleport victim's own neighborhood is flat by definition, so
+    /// the slope has to come from the surrounding honest stretches.
+    const SLOPE_HALF_WIDTHS: [f64; 4] = [0.5, 1.0, 2.0, 4.0];
+    /// Slopes at or below this read as flat.
+    const MIN_SLOPE: f64 = 0.05;
+
+    // Local tempo: (audio seconds) per (score second) around a score
+    // time, from the map. Falls back to the global ratio when even a
+    // 4-second window reads flat (a whole-score teleport cannot
+    // happen — the warp is slope-constrained — so this is paranoia).
+    let score_duration = score_to_audio.len() as f64 * hop;
+    let global_slope = (audio_duration / score_duration).max(0.01);
+    let local_slope = |score_time: f64| -> f64 {
+        for &half in &SLOPE_HALF_WIDTHS {
+            let (a, b) = (score_time - half, score_time + half);
+            let (fa, fb) = (
+                frame_of(a.max(0.0), hop, score_to_audio.len()),
+                frame_of(b, hop, score_to_audio.len()),
+            );
+            if fb > fa {
+                let slope = (score_to_audio[fb] - score_to_audio[fa]) / (b - a);
+                if slope > MIN_SLOPE {
+                    return slope;
+                }
+            }
+        }
+        global_slope
+    };
+
+    // The next attack in each note's own track, in score order — a
+    // healed chord may sustain over other tracks' attacks, but ends
+    // when its own hand strikes again.
+    let mut order: Vec<usize> = (0..aligned.len()).collect();
+    order.sort_by(|&a, &b| {
+        aligned[a]
+            .score_start
+            .partial_cmp(&aligned[b].score_start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut next_attack = vec![None; aligned.len()];
+    for pair in order.windows(2) {
+        let (i, j) = (pair[0], pair[1]);
+        if aligned[i].track == aligned[j].track {
+            next_attack[i] = Some(aligned[j].audio_start);
+        }
+    }
+
+    let mut healed = 0_usize;
+    for index in 0..aligned.len() {
+        let note = &aligned[index];
+        let extent = (note.score_end - note.score_start).max(0.0);
+        if extent <= 0.0 {
+            continue;
+        }
+        let expected = extent * local_slope((note.score_start + note.score_end) * 0.5);
+        if expected < MIN_EXPECTED {
+            continue;
+        }
+        let window = note.audio_end - note.audio_start;
+        if window >= expected * COLLAPSED_FRACTION {
+            continue;
+        }
+        let healed_end = (note.audio_start + expected)
+            .min(next_attack[index].unwrap_or(audio_duration).max(note.audio_start))
+            .min(audio_duration.max(note.audio_start));
+        if healed_end > note.audio_end {
+            aligned[index].audio_end = healed_end;
+            healed += 1;
+        }
+    }
+    healed
 }
 
 /// One competition round: shift competition over the current aligned
@@ -1637,6 +1751,87 @@ mod tests {
         assert!(at(&knots[3]) >= at(&knots[2]) + 0.125 - 1e-9);
         // Sorted by score regardless of input order.
         assert!(knots.windows(2).all(|w| w[0].0 <= w[1].0));
+    }
+
+    #[test]
+    fn a_teleported_held_chord_heals_to_its_score_extent_at_local_tempo() {
+        // The finale collapse: the warp freezes the audio clock across
+        // a held chord's whole score extent (florid audio the score
+        // doesn't have), the note map goes flat, and the chord's
+        // window collapses to start == end. The healer must give it
+        // the extent back at the surrounding honest tempo — capped by
+        // the next attack in its own track — without ever moving a
+        // start or touching a healthy window.
+        let hop = 0.01_f64;
+        // Score 0–15 s. Linear 0–10 at slope 1.6, flat 10–11.5 (the
+        // teleport), linear 11.5–12 slope 4, flat 12–13.5, linear
+        // 13.5–14 slope 4, then slope 0.5 to the end (audio caps 25).
+        let map_at = |score: f64| -> f64 {
+            if score < 10.0 {
+                score * 1.6
+            } else if score < 11.5 {
+                16.0
+            } else if score < 12.0 {
+                16.0 + (score - 11.5) * 4.0
+            } else if score < 13.5 {
+                18.0
+            } else if score < 14.0 {
+                18.0 + (score - 13.5) * 4.0
+            } else {
+                20.0 + (score - 14.0) * 0.5
+            }
+        };
+        let score_to_audio: Vec<f64> = (0..1501)
+            .map(|frame| map_at(frame as f64 * hop))
+            .collect();
+        let note = |track: u16, score_start: f64, score_end: f64, start: f64, end: f64| {
+            AlignedNoteEvent {
+                pitch: 60,
+                audio_start: start,
+                audio_end: end,
+                score_start,
+                score_end,
+                velocity: 80,
+                track,
+                confidence: 0.5,
+            }
+        };
+        let mut aligned = vec![
+            // The teleported held chord: extent 1.5, window zero.
+            note(0, 10.0, 11.5, 16.0, 16.0),
+            // Same teleport, other track, no later same-track note:
+            // uncapped by attacks, capped by the audio duration.
+            note(1, 10.0, 11.0, 16.0, 16.0),
+            // Healthy window inside honest slope — must stay.
+            note(0, 11.5, 13.0, 20.0, 23.0),
+            // Second teleport, last note of its track.
+            note(1, 12.0, 13.5, 18.0, 18.0),
+            // A short healthy staccato note — must stay.
+            note(0, 14.2, 14.4, 20.6, 20.8),
+        ];
+        let healed = heal_collapsed_windows(&mut aligned, &score_to_audio, hop, 25.0);
+        assert_eq!(healed, 3, "the three collapsed windows heal");
+        // Track 0: slope at 10.75 read at half-width 0.5 is flat; at
+        // 1.0 map(9.75..11.75) = 15.6..17.0 → slope 0.7 → expected
+        // 1.5 × 0.7 = 1.05 → end 16.0 + 1.05, capped by the next
+        // track-0 attack (20.0, not binding).
+        assert!(
+            (aligned[0].audio_end - 17.05).abs() < 1e-6,
+            "held chord heals to extent × local tempo: {}",
+            aligned[0].audio_end
+        );
+        assert!((aligned[0].audio_start - 16.0).abs() < 1e-9, "start untouched");
+        // Track 1: slope at 10.5 read at half-width 1.0
+        // = (16.0 − 15.2) / 2 = 0.4 → expected 1.0 × 0.4 = 0.4 →
+        // end 16.4; no later track-1 note, audio 25 doesn't bind.
+        assert!((aligned[1].audio_end - 16.4).abs() < 1e-6);
+        // The last track-1 note: half-width 0.5 flat; 1.0 reads
+        // map(11.75..13.75) = 17.0..19.0 → slope 1.0 → expected
+        // 1.5 × 1.0 = 1.5 → end 18 + 1.5 = 19.5.
+        assert!((aligned[3].audio_end - 19.5).abs() < 1e-6);
+        // Healthy windows untouched.
+        assert!((aligned[2].audio_end - 23.0).abs() < 1e-9);
+        assert!((aligned[4].audio_end - 20.8).abs() < 1e-9);
     }
 
     #[test]

@@ -2049,6 +2049,7 @@ dependencies = [
  "scoreline-core",
  "scoreline-export",
  "scoreline-pdf-input",
+ "scoreline-sheet",
  "scoreline-video-io",
 ]
 
