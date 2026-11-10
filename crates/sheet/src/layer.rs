@@ -172,6 +172,7 @@ impl SheetLayer {
                 }
             }
         }
+        Self::adopt_orphan_heads(&mut highlights, &strip.heads, &strip.notes, &mut max_window);
         highlights.sort_by(|a, b| {
             a.audio_start
                 .partial_cmp(&b.audio_start)
@@ -186,7 +187,100 @@ impl SheetLayer {
         })
     }
 
-    /// The underlying strip (geometry + pixels) — for probes and tests.
+    /// Chord adoption: a printed notehead the transcription missed
+    /// lights with the chord that sounds it.
+    ///
+    /// The transcriber drops the tucked-in member of a printed
+    /// second-cluster more often than any other head — the medley's
+    /// final chord transcribed six of its seven printed rings — while
+    /// the strip's own head detection still finds the orphan (an
+    /// unmatched head). A chord sounds as one and must read as one,
+    /// so an orphaned head pitch-adjacent to a lit member (within a
+    /// space in y, inside the chord's printed cluster in x) rides that
+    /// member's window with its exact ink. Orphans beyond the cluster
+    /// are detection noise — clef fragments, double detections — and
+    /// stay dark.
+    fn adopt_orphan_heads(
+        highlights: &mut Vec<Highlight>,
+        heads: &[crate::ink::Head],
+        spots: &[Option<NoteSpot>],
+        max_window: &mut f64,
+    ) {
+        // A spot claims a head whose centre falls inside this ellipse
+        // of the spot's own half-sizes — the head-scale reach the
+        // matcher pairs within. Beyond it the head is nobody's.
+        let claimed = |head: &crate::ink::Head| {
+            spots.iter().flatten().any(|spot| {
+                let dx = (spot.x - head.cx) / spot.half_w.max(1.0);
+                let dy = (spot.y - head.cy) / spot.half_h.max(1.0);
+                dx * dx + dy * dy <= 1.0
+            })
+        };
+        let orphans: Vec<&crate::ink::Head> =
+            heads.iter().filter(|head| !claimed(head)).collect();
+        if orphans.is_empty() {
+            return;
+        }
+        // Chords = highlights sharing a bit-identical audio start (one
+        // onset's members map to the same audio instant).
+        let mut chords: std::collections::BTreeMap<u64, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (index, highlight) in highlights.iter().enumerate() {
+            chords
+                .entry(highlight.audio_start.to_bits())
+                .or_default()
+                .push(index);
+        }
+        let mut adopted: std::collections::HashSet<(i64, i64)> =
+            std::collections::HashSet::new();
+        for members in chords.values() {
+            for head in &orphans {
+                let key = (head.cx.round() as i64, head.cy.round() as i64);
+                if adopted.contains(&key) {
+                    continue;
+                }
+                // The nearest member in y wins; the cluster gates keep
+                // distant strangers out.
+                let nearest = members.iter().copied().min_by(|&a, &b| {
+                    let da = (highlights[a].spot.y - head.cy).abs();
+                    let db = (highlights[b].spot.y - head.cy).abs();
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let Some(member) = nearest else {
+                    continue;
+                };
+                let spot = &highlights[member].spot;
+                let dx = (spot.x - head.cx).abs();
+                let dy = (spot.y - head.cy).abs();
+                if dx > spot.half_w * 2.0 || dy > spot.half_h * 2.5 {
+                    continue;
+                }
+                let mut pixels = head.pixels.clone();
+                pixels.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                adopted.insert(key);
+                let audio_start = highlights[member].audio_start;
+                let audio_end = members
+                    .iter()
+                    .map(|&index| highlights[index].audio_end)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                highlights.push(Highlight {
+                    audio_start,
+                    audio_end,
+                    spot: NoteSpot {
+                        x: head.cx,
+                        y: head.cy,
+                        half_w: spot.half_w,
+                        half_h: spot.half_h,
+                        pixels,
+                        // The chord vouches: same rule as completion.
+                        origin: NoteSpotOrigin::ChordInk,
+                        track: spot.track,
+                    },
+                });
+                *max_window = (*max_window).max(audio_end - audio_start);
+            }
+        }
+    }    /// The underlying strip (geometry + pixels) — for probes and tests.
     pub fn strip(&self) -> &SheetStrip {
         &self.strip
     }
@@ -522,6 +616,65 @@ mod tests {
         let layer = SheetLayer::build(&score, &timeline, 1).expect("builds");
         assert_eq!(layer.strip().measures.len(), 2, "two boxes");
         assert_eq!(layer.highlighted_notes(), 2, "both aligned notes matched");
+    }
+
+    #[test]
+    fn a_chord_adopts_its_untranscribed_second() {
+        // The medley's final chord: the transcriber dropped the
+        // tucked-in member of a printed second-cluster, and the strip
+        // detected the orphan ring no score note claims. The chord
+        // sounds as one, so the orphan rides the chord's window with
+        // its exact ink; a head outside any chord's cluster stays
+        // dark.
+        let head = |cx: f32, cy: f32| crate::ink::Head {
+            object_index: 0,
+            pixels: vec![(0, 0), (1, 0), (2, 0), (0, 1), (1, 1)],
+            cx,
+            cy,
+            kind: crate::ink::HeadKind::Hollow,
+        };
+        let spot = |x: f32, y: f32| NoteSpot {
+            x,
+            y,
+            half_w: 14.0,
+            half_h: 10.5,
+            pixels: vec![(5, 5), (6, 5)],
+            origin: NoteSpotOrigin::HeadInk,
+            track: 1,
+        };
+        let highlight = |x: f32, y: f32, start: f64| Highlight {
+            audio_start: start,
+            audio_end: start + 3.0,
+            spot: spot(x, y),
+        };
+        let mut highlights = vec![
+            highlight(100.0, 100.0, 10.0), // chord member
+            highlight(100.0, 121.0, 10.0), // chord member a step up
+            highlight(300.0, 100.0, 5.0),  // an earlier note elsewhere
+        ];
+        let spots = vec![
+            Some(spot(100.0, 100.0)),
+            Some(spot(100.0, 121.0)),
+            Some(spot(300.0, 100.0)),
+        ];
+        let heads = vec![
+            head(100.0, 100.0), // claimed by the first member
+            head(119.0, 110.5), // the untranscribed second, tucked right
+            head(150.0, 400.0), // far from every chord — noise
+        ];
+        let mut max_window = 3.0;
+        SheetLayer::adopt_orphan_heads(&mut highlights, &heads, &spots, &mut max_window);
+        assert_eq!(
+            highlights.len(),
+            4,
+            "one orphan adopted: {highlights:?}"
+        );
+        let adopted = &highlights[3];
+        assert_eq!(adopted.audio_start, 10.0, "rides the chord's window");
+        assert_eq!(adopted.audio_end, 13.0);
+        assert_eq!(adopted.spot.x, 119.0, "sits on the orphan head");
+        assert_eq!(adopted.spot.pixels.len(), 5, "recolors the head's exact ink");
+        assert!((max_window - 3.0).abs() < 1e-9, "window unchanged");
     }
 
     #[test]

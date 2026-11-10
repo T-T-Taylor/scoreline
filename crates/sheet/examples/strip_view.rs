@@ -146,7 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             println!(
-                "  note m{} pitch {:3} track {} spot x {:8.1} y {:7.1} {:?} pixels {:4}",
+                "  note m{} pitch {:3} track {} spot x {:8.1} y {:7.1} {:?} pixels {:4} half {:.1}x{:.1}",
                 page_offsets[meta.page as usize] + meta.measure,
                 score.notes[index].pitch,
                 score.notes[index].track,
@@ -154,6 +154,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 spot.y,
                 spot.origin,
                 spot.pixels.len(),
+                spot.half_w,
+                spot.half_h,
             );
         }
         return Ok(());
