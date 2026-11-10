@@ -105,6 +105,46 @@ pub struct Head {
     pub kind: HeadKind,
 }
 
+/// Why a filled-head erosion core did not become a head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreReject {
+    /// Core pixel count below the element-scaled floor.
+    TooSmall,
+    /// Core wider than 0.8 space (the bass clef's curl).
+    TooWide,
+    /// Less than half as tall as wide (a whole rest's slab).
+    Slab,
+    /// Taller than 1.3 spaces (symbol fragments, text junctions).
+    TooTall,
+    /// Centroid inside the clef/key/time zone.
+    ClefZone,
+    /// Centroid outside every staff's ±3-space band.
+    OffStaff,
+    /// The head-scale ink window is markedly taller than wide.
+    WindowTooTall,
+}
+
+/// A filled-head erosion core that did not become a head, with the
+/// gate that rejected it — the fusion diagnostic. A real notehead
+/// merged into a beam or a neighbouring head loses here while its
+/// mates pass, and the only downstream trace is a note that never
+/// lights; this names the gate so a too-strict one can be found.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RejectedCore {
+    /// Core centroid, region pixels.
+    pub cx: f32,
+    /// Core centroid, region pixels.
+    pub cy: f32,
+    /// Core bounding-box width, px.
+    pub core_w: i32,
+    /// Core bounding-box height, px.
+    pub core_h: i32,
+    /// Core pixel count.
+    pub area: usize,
+    /// The gate that rejected it.
+    pub reason: CoreReject,
+}
+
 /// Erosion element radii, in staff spaces. A notehead is ~1.3 × 1.0
 /// spaces but *slanted* — its dark span shifts several pixels between
 /// top and bottom rows — so the largest axis-aligned region every row
@@ -178,13 +218,28 @@ pub(crate) fn extract_objects(
     staff_rows: &[f32],
     clef_zone: f32,
 ) -> (Vec<InkObject>, Vec<Head>) {
+    let (objects, heads, _) =
+        extract_objects_with_rejects(canvas, region, space, staff_rows, clef_zone);
+    (objects, heads)
+}
+
+/// [`extract_objects`] plus rejected cores — see
+/// [`detect_heads_with_rejects`]. Rejected-core coordinates, like the
+/// heads', are translated out of window-local pixels.
+pub(crate) fn extract_objects_with_rejects(
+    canvas: &RgbaImage,
+    region: Region,
+    space: f32,
+    staff_rows: &[f32],
+    clef_zone: f32,
+) -> (Vec<InkObject>, Vec<Head>, Vec<RejectedCore>) {
     let Region { x: x0, y: y0, w, h } = region;
     let (original, weak) = dark_mask(canvas, x0, y0, w, h);
     let mut ink = original.clone();
     let erased = erase_line_runs(&mut ink, w as usize, h as usize, space);
-    bridge_erased(&mut ink, &erased, w as usize, h as usize);
+    bridge_erased(&mut ink, &erased, w as usize, h as usize, space);
     let (mut objects, owner) = components(&ink, w as usize, h as usize, space);
-    let mut heads = detect_heads(
+    let (mut heads, mut rejects) = detect_heads_with_rejects(
         &Masks {
             ink,
             original,
@@ -218,7 +273,11 @@ pub(crate) fn extract_objects(
             pixel.1 += y0 as i32;
         }
     }
-    (objects, heads)
+    for reject in &mut rejects {
+        reject.cx += x0 as f32;
+        reject.cy += y0 as f32;
+    }
+    (objects, heads, rejects)
 }
 
 /// Dark mask over a canvas region: channel average below
@@ -300,24 +359,74 @@ pub(crate) fn erase_line_runs(
     erased
 }
 
-/// Re-bridges ink the erasure cut through: an *erased* pixel with
-/// ink on both sides along the erased direction is where a notehead
-/// was fused to the line — restore it. Bare line pixels have ink on
-/// one side only and stay erased, so lines still cannot chain
-/// objects together; white pixels the eraser never touched (a ring's
-/// hole) stay white however symmetric their walls are.
-pub(crate) fn bridge_erased(ink: &mut [bool], erased: &[bool], w: usize, h: usize) {
-    for row in 1..h.saturating_sub(1) {
-        for col in 1..w.saturating_sub(1) {
-            let index = row * w + col;
-            if ink[index] || !erased[index] {
-                continue;
+/// Re-bridges ink the erasure cut through: an erased pixel restores
+/// when, scanning outward along an axis, the first non-erased pixels
+/// on both sides are ink — a notehead fused to a line carries its own
+/// ink on both faces of the line's erased band. The scan skips only
+/// erased pixels, and only for a line's thickness: staff and ledger
+/// lines render a few pixels tall, while the other runs the eraser
+/// removes (stems, barlines) run for spaces — those must stay erased,
+/// and their length is what the skip cap walls off. Pixels with paper
+/// just past the band on either side stay erased, so lines still
+/// cannot chain objects together, and white pixels the eraser never
+/// touched (a ring's hole) cannot be re-inked by a wall flanking it.
+///
+/// One pass leaves a thick band's rows referencing each other's
+/// erasure — a 2-row band deadlocks, each row's both-sides check
+/// wanting the other restored first — so iterate to a fixed point.
+pub(crate) fn bridge_erased(
+    ink: &mut [bool],
+    erased: &[bool],
+    w: usize,
+    h: usize,
+    space: f32,
+) {
+    // How far the scan may skip consecutive erased pixels, in px: a
+    // printed line's thickness with headroom.
+    let max_skip = ((space * 0.25).ceil() as usize).max(1);
+    // Outward scan along one axis: the first non-erased pixel's ink.
+    // Returns `None` when the skip cap or the border is hit first.
+    fn face(
+        ink: &[bool],
+        erased: &[bool],
+        max_skip: usize,
+        mut pos: isize,
+        step: isize,
+    ) -> Option<bool> {
+        for _ in 0..=max_skip {
+            pos += step;
+            if pos < 0 || pos >= ink.len() as isize {
+                return None;
             }
-            let bridges = (ink[index - w] && ink[index + w])
-                || (ink[index - 1] && ink[index + 1]);
-            if bridges {
-                ink[index] = true;
+            if !erased[pos as usize] {
+                return Some(ink[pos as usize]);
             }
+        }
+        None
+    }
+    let stride = w as isize;
+    loop {
+        let mut restored = false;
+        for row in 1..h.saturating_sub(1) {
+            for col in 1..w.saturating_sub(1) {
+                let index = row * w + col;
+                if ink[index] || !erased[index] {
+                    continue;
+                }
+                let vertical = face(ink, erased, max_skip, index as isize, stride)
+                    .zip(face(ink, erased, max_skip, index as isize, -stride))
+                    .is_some_and(|(a, b)| a && b);
+                let horizontal = face(ink, erased, max_skip, index as isize, 1)
+                    .zip(face(ink, erased, max_skip, index as isize, -1))
+                    .is_some_and(|(a, b)| a && b);
+                if vertical || horizontal {
+                    ink[index] = true;
+                    restored = true;
+                }
+            }
+        }
+        if !restored {
+            break;
         }
     }
 }
@@ -415,17 +524,23 @@ pub(crate) fn components(
 /// must bracket the head centre within ±3 spaces — empty
 /// `staff_rows` skips the gate (tests, and callers without staff
 /// geometry).
-pub(crate) fn detect_heads(
+/// Detects heads in a band's masks: filled heads from erosion-core
+/// clusters, hollow heads from enclosed holes. Also returns every
+/// filled-head core a gate rejected, with the gate's name — the fusion
+/// diagnostic. Coordinates stay in the window-local pixels the masks
+/// use.
+pub(crate) fn detect_heads_with_rejects(
     masks: &Masks,
     space: f32,
     objects: &[InkObject],
     owner: &[u32],
     staff_rows: &[f32],
     clef_zone: f32,
-) -> Vec<Head> {
+) -> (Vec<Head>, Vec<RejectedCore>) {
     let w = masks.w;
     let h = masks.h;
     let mut heads: Vec<Head> = Vec::new();
+    let mut rejects: Vec<RejectedCore> = Vec::new();
     let mut hollow_claimed = vec![false; objects.len()];
 
     // Filled heads: erosion survivors. Heads that share an object —
@@ -516,21 +631,43 @@ pub(crate) fn detect_heads(
         //  - taller than 1.3 spaces or smaller than the area floor:
         //    symbol fragments and text junctions.
         let slab = core_h * 2 < core_w;
-        if cluster.len() < core_min
-            || core_w as f32 > space * 0.8
-            || slab
-            || core_h as f32 > space * 1.3
-        {
+        let mut reject = |reason| {
+            rejects.push(RejectedCore {
+                cx,
+                cy,
+                core_w,
+                core_h,
+                area: cluster.len(),
+                reason,
+            });
+        };
+        if cluster.len() < core_min {
+            reject(CoreReject::TooSmall);
+            continue;
+        }
+        if core_w as f32 > space * 0.8 {
+            reject(CoreReject::TooWide);
+            continue;
+        }
+        if slab {
+            reject(CoreReject::Slab);
+            continue;
+        }
+        if core_h as f32 > space * 1.3 {
+            reject(CoreReject::TooTall);
             continue;
         }
         if cx < clef_zone {
+            reject(CoreReject::ClefZone);
             continue;
         }
         if !within_staff_band(cy, space, staff_rows) {
+            reject(CoreReject::OffStaff);
             continue;
         }
         let pixels = head_window(&objects[object_index as usize], cx, cy, space);
         if window_too_tall(&pixels) {
+            reject(CoreReject::WindowTooTall);
             continue;
         }
         heads.push(Head {
@@ -640,7 +777,7 @@ pub(crate) fn detect_heads(
     // head — the hole is the stronger evidence.
     heads.retain(|head| !(head.kind == HeadKind::Filled && hollow_claimed[head.object_index]));
     heads.sort_by_key(|head| head.object_index);
-    heads
+    (heads, rejects)
 }
 
 /// Whether a candidate head centre sits where noteheads live: within
@@ -1062,6 +1199,51 @@ mod tests {
         for y in [10, 18, 26, 34, 42] {
             fill_rect(canvas, 0, y, 239, y);
         }
+    }
+
+    #[test]
+    fn a_head_cut_by_a_thick_staff_line_still_hosts_a_core() {
+        // Staff lines render ~2 px thick at real print DPI, and the
+        // line through a head's middle erases the head's own rows
+        // with it. Bridging that checks only immediate neighbours
+        // deadlocks — each erased row's both-sides check wants the
+        // other restored first — so the head stays split into two
+        // slab halves, no erosion core fits, and the head is never
+        // detected: the never-lit chord head. The bridge must see
+        // past the whole erased band.
+        let mut canvas = RgbaImage::from_pixel(240, 60, PAPER);
+        // Line rows 10–11 are one thick staff line; the rest are
+        // ordinary 1 px lines.
+        for y in [10, 11, 18, 26, 34, 42] {
+            fill_rect(&mut canvas, 0, y, 239, y);
+        }
+        // Filled head centred on the thick line — small enough that
+        // neither half alone hosts the erosion element.
+        fill_ellipse(&mut canvas, 50.0, 10.5, 4.0, 3.0);
+
+        let (_, heads) = extract_objects(
+            &canvas,
+            Region { x: 0, y: 0, w: 240, h: 60 },
+            8.0,
+            &[],
+            32.0,
+        );
+        assert_eq!(heads.len(), 1, "the cut head is detected: {heads:?}");
+        let (cx, cy) = (heads[0].cx, heads[0].cy);
+        assert!(
+            (cx - 50.0).abs() < 1.5 && (cy - 10.5).abs() < 1.5,
+            "head centred on the healed ink: ({cx}, {cy})"
+        );
+        // The line's bare stretches stay erased: one head object, no
+        // band-wide chain.
+        let (objects, _) = extract_objects(
+            &canvas,
+            Region { x: 0, y: 0, w: 240, h: 60 },
+            8.0,
+            &[],
+            32.0,
+        );
+        assert_eq!(objects.len(), 1, "only the head object: {objects:?}");
     }
 
     #[test]

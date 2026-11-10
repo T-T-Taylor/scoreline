@@ -129,6 +129,30 @@ pub enum NoteSpotOrigin {
     Prediction,
 }
 
+/// A filled-head erosion core the detector rejected, with the gate
+/// that rejected it — the fusion diagnostic for never-lit notes. When
+/// a printed notehead never highlights, a real core that failed a
+/// shape gate near its prediction (usually by fusing with a beam or a
+/// neighbouring head) is the first suspect; these make the loss
+/// visible instead of silent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RejectedCore {
+    /// Band (strip segment) index holding the core.
+    pub band: usize,
+    /// Core centroid, strip pixels.
+    pub cx: f32,
+    /// Core centroid, strip pixels.
+    pub cy: f32,
+    /// Core bounding-box width, px.
+    pub core_w: i32,
+    /// Core bounding-box height, px.
+    pub core_h: i32,
+    /// Core pixel count.
+    pub area: usize,
+    /// The gate that rejected it.
+    pub reason: ink::CoreReject,
+}
+
 /// The finished strip: one long row of band systems with the pixel
 /// geometry of everything that scrolls across it.
 #[derive(Debug, Clone, PartialEq)]
@@ -171,6 +195,9 @@ pub struct SheetStrip {
     /// ink, undetected fused heads' partners). The monotone matcher
     /// leaves them unlit; they only matter if the count grows.
     pub unmatched_heads: usize,
+    /// Filled-head cores the detector's gates rejected — see
+    /// [`RejectedCore`]. Diagnostic only; nothing consumes them.
+    pub rejected_cores: Vec<RejectedCore>,
     /// The global ink-object map: every surviving ink component of
     /// every band, in strip pixels. Notehead detection matches
     /// against these instead of re-reading pixels.
@@ -609,10 +636,11 @@ pub fn build_strip(
     // consume each band's heads.
     let mut heads_per_band: Vec<Vec<Head>> = Vec::with_capacity(placements.len());
     let mut objects = Vec::new();
+    let mut rejected_cores = Vec::new();
     for (band, (placement, staff_rows)) in
         placements.iter().zip(&placement_staff_rows).enumerate()
     {
-        let (band_objects, band_heads) = ink::extract_objects(
+        let (band_objects, band_heads, band_rejects) = ink::extract_objects_with_rejects(
             &canvas,
             ink::Region {
                 x: placement.x_offset.round() as u32,
@@ -626,6 +654,15 @@ pub fn build_strip(
         );
         objects.extend(band_objects);
         heads_per_band.push(band_heads);
+        rejected_cores.extend(band_rejects.into_iter().map(|reject| RejectedCore {
+            band,
+            cx: reject.cx,
+            cy: reject.cy,
+            core_w: reject.core_w,
+            core_h: reject.core_h,
+            area: reject.area,
+            reason: reject.reason,
+        }));
     }
 
     // Pass 5: note spots. Each prediction is first matched, band by
@@ -1110,6 +1147,7 @@ pub fn build_strip(
         chord_completed,
         self_proved,
         unmatched_heads,
+        rejected_cores,
         objects,
         heads,
     })

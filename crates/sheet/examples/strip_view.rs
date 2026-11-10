@@ -34,6 +34,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .position(|arg| arg == "--out")
         .map(|pos| rest[pos + 1].clone())
         .unwrap_or_else(|| "/tmp/opencode/strip".into());
+    let heads_range: Option<(f32, f32)> = rest.iter().position(|arg| arg == "--heads").map(|pos| {
+        let spec = &rest[pos + 1];
+        let (lo, hi) = spec.split_once(':').expect("--heads LO:HI");
+        (lo.parse().expect("--heads LO"), hi.parse().expect("--heads HI"))
+    });
+    let raw_range: Option<(u32, u32)> = rest.iter().position(|arg| arg == "--raw").map(|pos| {
+        let spec = &rest[pos + 1];
+        let (lo, hi) = spec.split_once(':').expect("--raw LO:HI");
+        (lo.parse().expect("--raw LO"), hi.parse().expect("--raw HI"))
+    });
 
     let options = TranscribeOptions {
         cache_dir: cache.map(std::path::PathBuf::from),
@@ -90,6 +100,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if let Some((lo, hi)) = raw_range {
+        // Pristine crop — no crosses — for pixel-level inspection.
+        let mut canvas = RgbaImage::from_raw(strip.width, strip.height, strip.rgba.clone())
+            .ok_or("strip rgba size mismatch")?;
+        let lo = lo.min(strip.width - 2);
+        let hi = (hi + 1).min(strip.width);
+        let crop = image::imageops::crop(&mut canvas, lo, 0, hi - lo, strip.height).to_image();
+        let path = format!("{out}-raw.png");
+        crop.save(&path)?;
+        println!("raw strip x {lo}..{hi} -> {path} ({}x{})", crop.width(), crop.height());
+        return Ok(());
+    }
+
+    if let Some((lo, hi)) = heads_range {
+        println!("-- heads in strip x {lo:.0}..{hi:.0} --");
+        for head in &strip.heads {
+            if head.cx < lo || head.cx > hi {
+                continue;
+            }
+            println!(
+                "  head x {:8.1} y {:7.1} pixels {:4} kind {:?}",
+                head.cx,
+                head.cy,
+                head.pixels.len(),
+                head.kind,
+            );
+        }
+        println!("-- rejected cores in strip x {lo:.0}..{hi:.0} --");
+        for core in &strip.rejected_cores {
+            if core.cx < lo || core.cx > hi {
+                continue;
+            }
+            println!(
+                "  core band {:2} x {:8.1} y {:7.1} size {:3}x{:<3} area {:4} reason {:?}",
+                core.band, core.cx, core.cy, core.core_w, core.core_h, core.area, core.reason,
+            );
+        }
+        println!("-- spots in strip x {lo:.0}..{hi:.0} --");
+        for (index, (_, meta)) in score.notes.iter().zip(&score.sheet).enumerate() {
+            let Some(Some(spot)) = strip.notes.get(index) else {
+                continue;
+            };
+            if spot.x < lo || spot.x > hi {
+                continue;
+            }
+            println!(
+                "  note m{} pitch {:3} track {} spot x {:8.1} y {:7.1} {:?} pixels {:4}",
+                page_offsets[meta.page as usize] + meta.measure,
+                score.notes[index].pitch,
+                score.notes[index].track,
+                spot.x,
+                spot.y,
+                spot.origin,
+                spot.pixels.len(),
+            );
+        }
+        return Ok(());
+    }
+
     let canvas = RgbaImage::from_raw(strip.width, strip.height, strip.rgba.clone())
         .ok_or("strip rgba size mismatch")?;
 
