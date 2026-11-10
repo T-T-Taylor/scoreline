@@ -330,14 +330,18 @@ pub fn lead_in_end(image: &PageImage, system: &System, from_x: f32, to_x: f32) -
         })
     };
 
-    // Walk the glyph clusters; the first gap wider than one staff
-    // space ends the lead-in — but only if the gap is header-scale.
-    // Real header gaps (brace→clef, clef→key) run 0.5–2.5 spaces, and
-    // even the gap to the first notehead stays under ~4. A stretch
-    // wider than that is not a header: it's a bare measure whose first
-    // note sits far in (a lone whole note after the barline), and
-    // cutting at it would strand that note right of its own box edge.
-    let gap_allow = system.staves[0].space;
+    // Walk the glyph clusters; the first gap wider than 1.5 staff
+    // spaces ends the lead-in — but only if the gap is header-scale.
+    // The header's own glyphs chain tightly: brace→clef ~1 space,
+    // clef→key ~1.1, key→time ~1.7 — all under 1.5 except key→time,
+    // which is fine to end on (a time signature right of the cut
+    // survives the crop, which is exactly the meter-change case).
+    // Header→first-note gaps run wider still (~2.2). A stretch wider
+    // than gap_max is not a header at all: it's a bare measure whose
+    // first note sits far in (a lone whole note after the barline),
+    // and cutting at it would strand that note right of its own box
+    // edge.
+    let gap_allow = system.staves[0].space * 1.5;
     let gap_max = system.staves[0].space * 6.0;
     let mut last_ink: Option<usize> = None;
     for x in x0..x1 {
@@ -355,6 +359,140 @@ pub fn lead_in_end(image: &PageImage, system: &System, from_x: f32, to_x: f32) -
         }
     }
     from_x
+}
+
+/// The band's ink extent in page x: leftmost and rightmost columns
+/// holding any dark pixel across the band's rows. Staff lines span
+/// exactly the engraved system width, so this hugs the music — the
+/// page's side margins (and any dead white a short last system left)
+/// fall outside it.
+pub fn band_ink_extent(image: &PageImage, band_top: f32, band_bottom: f32) -> (f32, f32) {
+    let width = image.width as usize;
+    let y0 = (band_top.round().max(0.0) as usize).min(image.height as usize - 1);
+    let y1 = (band_bottom.round() as usize).clamp(y0 + 1, image.height as usize);
+    let dark = |x: usize| -> bool { (y0..y1).any(|y| is_dark(&image.rgba, width, x, y)) };
+    let mut left = None;
+    let mut right = None;
+    for x in 0..width {
+        if dark(x) {
+            if left.is_none() {
+                left = Some(x);
+            }
+            right = Some(x);
+        }
+    }
+    (
+        left.map_or(0.0, |x| x as f32),
+        right.map_or(width as f32 - 1.0, |x| x as f32),
+    )
+}
+
+/// Where a repeated header should be cut from a system band: the same
+/// mid-gap [`lead_in_end`] finds, except when that final glyph cluster
+/// is a *time signature* — engravers print the meter only where it
+/// changes, so a system whose lead-in ends in the tall two-digit
+/// glyph starts a new meter and the glyph must survive the cut (the
+/// crop then starts at the glyph itself). Returns the page x to crop
+/// from, or `None` when there is no safe cut (no header-scale gap —
+/// keep the whole band).
+///
+/// The height test reads ink on the *top staff only*: time signatures
+/// stack two digits across the whole staff (~4 spaces), a key
+/// accidental's glyph runs ~2 (stem above the loop), a clef is wide
+/// (~2.7 spaces) — the height gate separates the meter from the
+/// accidental, the width gate from the clef.
+pub fn header_cut(image: &PageImage, system: &System, from_x: f32, to_x: f32) -> Option<f32> {
+    let lead_end = lead_in_end(image, system, from_x, to_x);
+    if lead_end <= from_x + 1.0 {
+        return None;
+    }
+    let width = image.width as usize;
+    let space = system.staves[0].space;
+
+    // The top staff's ink rows, staff lines excluded — the same
+    // profile lead_in_end reads, narrowed to the top staff so a low
+    // ledger note under the bottom staff can't stretch a cluster.
+    let reach = (0.4 * space).round() as usize;
+    let top = (system.staves[0].lines[0].round() as i64 - reach as i64)
+        .clamp(0, i64::from(image.height) - 1) as usize;
+    let bottom = (system.staves[0].lines[4].round() as i64 + reach as i64)
+        .clamp(0, i64::from(image.height) - 1) as usize;
+    if bottom <= top + 4 {
+        return Some(lead_end);
+    }
+    let mut is_line_row = vec![false; bottom - top + 1];
+    for line in &system.staves[0].lines {
+        let row = line.round() as i64 - top as i64;
+        for offset in -1..=1 {
+            let row = row + offset;
+            if (0..is_line_row.len() as i64).contains(&row) {
+                is_line_row[row as usize] = true;
+            }
+        }
+    }
+    let dark = |x: usize| -> bool {
+        (top..=bottom).any(|y| {
+            !is_line_row[y - top] && is_dark(&image.rgba, width, x, y)
+        })
+    };
+
+    // Walk right→left from the lead-in's end, collecting the final
+    // glyph cluster (gaps between its columns stay under half a
+    // space — the digits of a time signature stack vertically with no
+    // horizontal gap at all; accidentals in a key signature sit
+    // tighter still) and its ink rows for the height test.
+    let cluster_gap = (0.55 * space) as usize;
+    let x1 = (lead_end.round() as usize).min(width.saturating_sub(1));
+    let x0 = (from_x.round() as usize).min(x1);
+    let mut cursor = x1;
+    while cursor > x0 && !dark(cursor) {
+        cursor -= 1;
+    }
+    if cursor == x0 && !dark(cursor) {
+        return Some(lead_end);
+    }
+    // Scanning right→left, the first dark column is the cluster's
+    // right edge; glyph_left below tracks its left edge.
+    let glyph_right = cursor;
+    let mut glyph_left = cursor;
+    let mut glyph_rows: Vec<usize> = Vec::new();
+    let mut gap = 0_usize;
+    loop {
+        if dark(cursor) {
+            gap = 0;
+            glyph_left = cursor;
+            glyph_rows.extend(
+                (top..=bottom)
+                    .filter(|&y| !is_line_row[y - top] && is_dark(&image.rgba, width, cursor, y)),
+            );
+        } else {
+            gap += 1;
+            if gap > cluster_gap {
+                break;
+            }
+        }
+        if cursor == x0 {
+            break;
+        }
+        cursor -= 1;
+    }
+
+    // Tall *and narrow* cluster = time signature: keep the glyph, crop
+    // from it. The height gate separates the stacked digits (a full
+    // staff, ~4 spaces) from a key accidental (~2 — the flat's stem
+    // rides well above its loop but falls short of the staff's top);
+    // the width gate separates them from a tall clef in a keyless
+    // header — a clef is the final cluster there and must not survive
+    // the cut.
+    let min_row = glyph_rows.iter().min().copied().unwrap_or(top);
+    let max_row = glyph_rows.iter().max().copied().unwrap_or(top);
+    let height = (max_row - min_row) as f32;
+    let cluster_width = (glyph_right - glyph_left) as f32;
+    if glyph_rows.len() > 2 && height >= 2.8 * space && cluster_width <= 1.3 * space {
+        Some(glyph_left as f32)
+    } else {
+        Some(lead_end)
+    }
 }
 
 fn flush_cluster(cluster: &mut Vec<usize>, out: &mut Vec<f32>) {
@@ -375,7 +513,7 @@ fn staff_of(group: &[f32], space: f32) -> Staff {
     }
 }
 
-fn is_dark(rgba: &[u8], width: usize, x: usize, y: usize) -> bool {
+pub(crate) fn is_dark(rgba: &[u8], width: usize, x: usize, y: usize) -> bool {
     let index = (y * width + x) * 4;
     let (r, g, b) = (rgba[index], rgba[index + 1], rgba[index + 2]);
     (u16::from(r) + u16::from(g) + u16::from(b)) / 3 < u16::from(INK_THRESHOLD)

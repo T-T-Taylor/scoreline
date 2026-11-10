@@ -18,7 +18,7 @@ use image::{imageops, Rgba, RgbaImage};
 use scoreline_core::SheetNoteMeta;
 use scoreline_pdf_input::{PageImage, TranscribedScore};
 
-use crate::detect::{detect_systems, lead_in_end, System};
+use crate::detect::{band_ink_extent, detect_systems, header_cut, lead_in_end, System};
 use crate::ink::{self, Head, InkObject};
 
 /// What the strip builder can fail with.
@@ -206,6 +206,10 @@ pub struct SheetStrip {
     /// coordinates — placement ground truth OMR pitch errors can't
     /// displace.
     pub heads: Vec<Head>,
+    /// Per band: that band's ten staff line rows in strip pixels
+    /// (top→bottom, five per staff). Line-row exclusion for ink
+    /// sampling off the canvas (augmentation dots, fill classification).
+    pub staff_rows: Vec<Vec<f32>>,
 }
 
 /// Where one system's band landed on the strip. Systems are indexed
@@ -218,12 +222,24 @@ struct Placement {
     band_width: u32,
     /// First band row (page image y the band was cropped from).
     band_top: f32,
+    /// First band column (page image x the band was cropped from).
+    /// Page x left of this was dropped — the page margin, and on every
+    /// band after the first the printed clef/key header too.
+    crop_left: f32,
     /// Band px → strip px, horizontally.
     sx: f32,
     /// Band px → strip px, vertically.
     sy: f32,
     /// Staff space of the band's system, in strip px.
     space: f32,
+}
+
+impl Placement {
+    /// Maps a page-image x onto the strip: the crop shifted every
+    /// band's content left by its dropped lead.
+    fn strip_x(&self, page_x: f32) -> f32 {
+        self.x_offset + (page_x - self.crop_left) * self.sx
+    }
 }
 
 /// White margins flanking the paper and separating consecutive systems,
@@ -332,21 +348,51 @@ pub fn build_strip(
     }
 
     // Pass 1: slice every system's band, rescale to the uniform height,
-    // and lay out the placements left to right.
+    // and lay out the placements left to right. Each band is cropped
+    // to the system's ink extent, and every band after the first also
+    // drops its printed clef/key header — the strip reads as one
+    // continuous run of measures instead of restarting at every
+    // system (and page) break. A header ending in a time signature
+    // keeps that glyph: the meter changed at this system.
     let band_height = median(&band_rows).unwrap_or(200.0).round().max(60.0) as u32;
     let mut bands: Vec<RgbaImage> = Vec::new();
     let mut placements: Vec<Placement> = Vec::new();
     // Per placement: the system's staff line rows in strip pixels —
     // the position gate notehead detection applies.
     let mut placement_staff_rows: Vec<Vec<f32>> = Vec::new();
+    // Per placement: whether its printed header was cropped off.
+    let mut header_cuts: Vec<bool> = Vec::new();
     let mut total_width = MARGIN * 2;
+    let mut band_index = 0_usize;
     for (page, systems) in page_systems.iter().enumerate() {
         let image = score.pages[page].image.as_ref().expect("checked above");
         for system in systems.iter() {
             let y0 = (system.band_top.round() as i64).clamp(0, i64::from(image.height) - 1) as u32;
             let y1 = (system.band_bottom.round() as i64)
                 .clamp(i64::from(y0) + 1, i64::from(image.height)) as u32;
-            let band = band_slice(image, y0, y1 - y0);
+            let pad = system.staves.first().map_or(6.0, |staff| staff.space);
+            // Ink extent in page x: the strip keeps this plus a one-
+            // space breathing pad on each side.
+            let (ink_left, ink_right) = band_ink_extent(image, system.band_top, system.band_bottom);
+            let mut crop_left = (ink_left - pad).max(0.0);
+            let mut header_cut_applied = false;
+            if band_index > 0 {
+                // Drop the repeated clef/key header — mid-gap past it,
+                // or at its meter glyph when one is printed there.
+                let boxes = system.measure_boxes();
+                let cut = boxes
+                    .first()
+                    .and_then(|&(left, right)| header_cut(image, system, left, right));
+                if let Some(cut) = cut {
+                    crop_left = cut;
+                    header_cut_applied = true;
+                }
+            }
+            header_cuts.push(header_cut_applied);
+            let crop_right = (ink_right + pad).min(image.width as f32 - 1.0).max(crop_left + 1.0);
+            let crop_width = ((crop_right - crop_left).round() as u32).clamp(1, image.width);
+            let crop_left = crop_left.clamp(0.0, (image.width as f32 - 1.0).max(0.0));
+            let band = band_slice_cols(image, y0, y1 - y0, crop_left.round() as u32, crop_width);
             let sy = band_height as f32 / (y1 - y0) as f32;
             let sx = sy; // uniform aspect: bands keep their engraved shape
             let scaled_width = ((band.width() as f32 * sx).round() as u32).max(1);
@@ -361,6 +407,7 @@ pub fn build_strip(
                 x_offset: total_width as f32,
                 band_width: scaled_width,
                 band_top: system.band_top,
+                crop_left,
                 sx,
                 sy,
                 space,
@@ -379,6 +426,7 @@ pub fn build_strip(
             );
             total_width += scaled_width + MARGIN;
             bands.push(resized);
+            band_index += 1;
         }
     }
 
@@ -400,6 +448,9 @@ pub fn build_strip(
     // clock even where a barline was missed.
     let mut measures: Vec<MeasureBox> = Vec::new();
     let mut measure_runs: Vec<MeasureRun> = Vec::new();
+    // Per placement: whether the lead-in walk moved the first box's
+    // edge past the header ink.
+    let mut trim_moved = vec![false; placements.len()];
     let mut measure_offsets: Vec<u32> = Vec::with_capacity(score.pages.len() + 1);
     let mut measure_offset = 0_u32;
     let mut span_base = 0_usize;
@@ -429,10 +480,14 @@ pub fn build_strip(
                 if box_index == 0 {
                     // Page coords in, page coords out; scaled below.
                     left_page = lead_in_end(image, system, left, right);
+                    // The walk chains the header glyphs and stops in
+                    // the gap past them: when it moved, the box edge
+                    // IS the header's end.
+                    trim_moved[placement_base + system_index] = left_page > left + 1.0;
                 }
                 boxes.push((
-                    placement.x_offset + left_page * placement.sx,
-                    placement.x_offset + right * placement.sx,
+                    placement.strip_x(left_page),
+                    placement.strip_x(right),
                 ));
                 system_of.push(system_index);
             }
@@ -609,22 +664,40 @@ pub fn build_strip(
     measure_offsets.push(measure_offset);
 
     // Header false-positive zone per band: every head left of the
-    // band's first measure box edge plus [`HEADER_ZONE_SPACES`] is
-    // clef/key/time ink and never a notehead. Anchored on the box
-    // edge, not the band edge: the box opens right after the brace
-    // lead-in, so the zone hugs the header ink wherever the lead-in
-    // is wide.
+    // band's first measure box edge is clef/key/time ink and never a
+    // notehead. Anchored on the box edge, not the band edge: the box
+    // opens right after the brace lead-in, so the zone hugs the header
+    // ink wherever the lead-in is wide. When the lead-in walk moved
+    // the box edge past the header, that edge already ends the header
+    // — only a half-space of antialiasing can sit past it, and a wide
+    // reach here would zone the first measure's own heads. Bands whose
+    // box stayed put keep the wide reach: their header ink lies ahead
+    // of the edge. And bands whose header was cropped off need no zone
+    // at all — the ink it guards against is gone.
     let mut zones: Vec<Option<f32>> = vec![None; placements.len()];
     for measure in &measures {
-        let anchored = measure.x0 + placements[measure.band].space * HEADER_ZONE_SPACES;
+        if header_cuts[measure.band] {
+            continue;
+        }
+        let reach = if trim_moved[measure.band] {
+            0.5
+        } else {
+            HEADER_ZONE_SPACES
+        };
+        let anchored = measure.x0 + placements[measure.band].space * reach;
         let slot = &mut zones[measure.band];
         *slot = Some(slot.map_or(anchored, |zone| zone.min(anchored)));
     }
     let header_zone: Vec<f32> = zones
         .into_iter()
         .zip(&placements)
-        .map(|(zone, placement)| {
-            zone.unwrap_or(placement.x_offset + placement.space * 4.0)
+        .zip(&header_cuts)
+        .map(|((zone, placement), cut)| {
+            if *cut {
+                placement.x_offset
+            } else {
+                zone.unwrap_or(placement.x_offset + placement.space * 4.0)
+            }
         })
         .collect();
 
@@ -1150,6 +1223,7 @@ pub fn build_strip(
         rejected_cores,
         objects,
         heads,
+        staff_rows: placement_staff_rows,
     })
 }
 
@@ -1485,6 +1559,14 @@ fn band_slice(image: &PageImage, y0: u32, height: u32) -> RgbaImage {
     let end = start + height as usize * width * 4;
     let data = image.rgba[start..end.min(image.rgba.len())].to_vec();
     RgbaImage::from_raw(image.width, height, data).expect("band slice of exact size")
+}
+
+/// Crops rows *and* columns: one system's band, trimmed to the page x
+/// range the strip keeps (ink extent, minus a repeated header on
+/// every band after the first).
+fn band_slice_cols(image: &PageImage, y0: u32, height: u32, x0: u32, width: u32) -> RgbaImage {
+    let band = band_slice(image, y0, height);
+    imageops::crop_imm(&band, x0, 0, width.max(1), height).to_image()
 }
 
 fn median(values: &[f32]) -> Option<f32> {
@@ -2272,5 +2354,295 @@ mod tests {
     fn snap_without_ink_keeps_prediction() {
         let canvas = RgbaImage::from_pixel(80, 56, Rgba([255, 255, 255, 255]));
         assert!(snap_spot_to_ink(&canvas, 40.0, 28.0, 8.0, &[], 0.0, SNAP_WINDOW).is_none());
+    }
+
+    /// A two-system page: staff rows 10..50 and 90..130, the same
+    /// barlines in both systems. The fair band cut puts the systems at
+    /// rows 0..70 and 70..140, so the uniform band height is 70 and
+    /// bands rescale at exactly 1.0 — strip x = band offset + page x.
+    fn two_system_canvas() -> RgbaImage {
+        let width = 300_usize;
+        let height = 140_usize;
+        let mut rgba = vec![255_u8; width * height * 4];
+        let fill = |x: usize, y: usize, rgba: &mut [u8]| {
+            let index = (y * width + x) * 4;
+            rgba[index] = 20;
+            rgba[index + 1] = 20;
+            rgba[index + 2] = 20;
+            rgba[index + 3] = 255;
+        };
+        for system_top in [10_usize, 90] {
+            for line in 0..5 {
+                for x in 0..width {
+                    fill(x, system_top + line * 10, &mut rgba);
+                }
+            }
+            for x in [20, 160, width - 1] {
+                for y in system_top..system_top + 40 {
+                    fill(x, y, &mut rgba);
+                }
+            }
+        }
+        RgbaImage::from_raw(width as u32, height as u32, rgba).expect("fixture canvas")
+    }
+
+    fn canvas_page(canvas: RgbaImage) -> PageImage {
+        PageImage {
+            width: canvas.width(),
+            height: canvas.height(),
+            rgba: canvas.into_raw(),
+        }
+    }
+
+    /// A one-page score over the given canvas: `measures` printed
+    /// boxes (4.0 quarters each), notes derived from the metas the
+    /// way `head_score` builds them.
+    fn score_with_page(
+        image: PageImage,
+        metas: Vec<SheetNoteMeta>,
+        measures: u32,
+    ) -> TranscribedScore {
+        const SEMITONES: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
+        let span = |measure: u32| MeasureSpan {
+            measure,
+            start_time: f64::from(measure) * 4.0,
+            duration: 4.0,
+            length_q: 4.0,
+        };
+        let notes = metas
+            .iter()
+            .map(|meta| {
+                let pitch = 12 * (i32::from(meta.octave) + 1)
+                    + SEMITONES[usize::from(meta.step)]
+                    + i32::from(meta.alter);
+                let start = f64::from(meta.measure) * 4.0
+                    + f64::from(meta.position_q) * 4.0 / f64::from(meta.measure_len_q);
+                NoteEvent {
+                    pitch: pitch as u8,
+                    start_time: start,
+                    end_time: start + 1.0,
+                    velocity: 100,
+                    track: 0,
+                    instrument: None,
+                }
+            })
+            .collect();
+        TranscribedScore {
+            notes,
+            sheet: metas,
+            pages: vec![PageTranscription {
+                image: Some(image),
+                notes: Vec::new(),
+                sheet: Vec::new(),
+                measures: (0..measures).map(span).collect(),
+            }],
+            measures: (0..measures).map(span).collect(),
+            staves_per_system: 1,
+        }
+    }
+
+    /// Reads the strip canvas at a strip point: true when it's ink.
+    fn dark_at(strip: &SheetStrip, x: f32, y: f32) -> bool {
+        let x = x.round() as i64;
+        let y = y.round() as i64;
+        let index = (y * i64::from(strip.width) + x) * 4;
+        let (r, _g, _b) = (
+            strip.rgba[index as usize],
+            strip.rgba[index as usize + 1],
+            strip.rgba[index as usize + 2],
+        );
+        r < 150
+    }
+
+    /// The band-0 head position that pins the strip's scale: a head
+    /// printed at page `head_page_x` sits at 2·MARGIN + head_page_x·sx.
+    fn scale_of(strip: &SheetStrip, head_page_x: f32) -> f32 {
+        let spot = strip.notes[0].as_ref().expect("band 0 note placed");
+        (spot.x - 2.0 * MARGIN as f32) / head_page_x
+    }
+
+    #[test]
+    fn stitching_cuts_the_repeated_header_from_following_bands() {
+        // Band 1 prints a clef + key signature before its first head.
+        // The strip drops them (mid-gap cut at page 78), so band 1's
+        // content lands 78·sx px left of where the same band without
+        // a header would put it — the seam reads as one continuous
+        // run instead of a restart.
+        let build = |header: bool| {
+            let mut canvas = two_system_canvas();
+            if header {
+                fill_ellipse(&mut canvas, 30.0, 110.0, 7.0, 16.0); // clef
+                fill_ellipse(&mut canvas, 50.0, 110.0, 6.0, 4.0); // key accidental
+            }
+            fill_ellipse(&mut canvas, 106.0, 50.0, 6.0, 4.0);
+            fill_ellipse(&mut canvas, 106.0, 130.0, 6.0, 4.0);
+            // The first box's left edge is the lead-in gap, so the
+            // beat-fraction run differs with the header: uncut it
+            // spans (20..160), cut it spans (78..160) — the head at
+            // page 106 sits at the same fraction of its own run.
+            let position_q = if header { 1.365_85 } else { 2.457_142_9 };
+            score_with_page(
+                canvas_page(canvas),
+                vec![meta(0, 0.0, 4.0, 0), meta(2, position_q, 4.0, 0)],
+                4,
+            )
+        };
+        let ctrl = build_strip(&build(false), 1).expect("clean page builds");
+        let cut = build_strip(&build(true), 1).expect("headered page builds");
+
+        let ctrl1 = ctrl.notes[1].as_ref().expect("band 1 note placed");
+        let cut0 = cut.notes[0].as_ref().expect("band 0 note placed");
+        let cut1 = cut.notes[1].as_ref().expect("band 1 note placed");
+        assert_eq!(cut0.origin, NoteSpotOrigin::HeadInk);
+        assert_eq!(cut1.origin, NoteSpotOrigin::HeadInk);
+        assert_eq!(cut0.x, ctrl.notes[0].as_ref().expect("ctrl band 0").x,
+            "band 0 keeps its own content");
+
+        let sx = scale_of(&cut, 106.0);
+        // Cut content: band offset (2·MARGIN + band 0 width + MARGIN)
+        // plus the head's in-band position past the crop (106 − 78).
+        let band1_offset = 2.0 * MARGIN as f32 + 299.0 * sx + MARGIN as f32;
+        assert!(
+            (cut1.x - (band1_offset + 28.0 * sx)).abs() < 2.0,
+            "head at the cropped position: {} vs {}",
+            cut1.x,
+            band1_offset + 28.0 * sx
+        );
+        // The same page without header ink keeps the head 78·sx right:
+        // exactly the dropped lead's width.
+        assert!(
+            (ctrl1.x - cut1.x - 78.0 * sx).abs() < 2.0,
+            "shift equals the cut: {}",
+            ctrl1.x - cut1.x
+        );
+        assert!(cut.width < ctrl.width);
+        let expected = ((299.0 + 221.0) * sx) as u32 + 4 * MARGIN;
+        assert!(
+            cut.width.abs_diff(expected) <= 3,
+            "band 1 is 221·sx wide: {} vs {expected}",
+            cut.width
+        );
+
+        // The key accidental is physically gone from the canvas: at
+        // the strip point where the uncut layout would print it
+        // (in-band col 50, a row clear of the staff lines) the cut
+        // strip holds band 1's empty page 128 instead.
+        let key_x = band1_offset + 50.0 * sx;
+        let key_y = cut1.y + (108.0 - 130.0) * sx;
+        assert!(!dark_at(&cut, key_x, key_y), "the cut drops the accidental");
+    }
+
+    #[test]
+    fn stitching_keeps_a_time_signature_glyph_on_the_band_that_changes_meter() {
+        // Band 1's lead-in ends in a tall, narrow glyph: a time
+        // signature (the meter changes here). The cut moves to the
+        // glyph's left edge (page 44), not the mid-gap lead end (77) —
+        // the meter prints, the clef before it still drops.
+        let mut canvas = two_system_canvas();
+        fill_ellipse(&mut canvas, 30.0, 110.0, 6.0, 16.0); // clef, cols 24..36
+        // Time signature: two stacked digits (cols 44..54), one in
+        // each space flanking the middle line — tall (38 px) and
+        // narrow (11 px) together, but each digit covers well under
+        // the barline-coverage threshold so detection never mistakes
+        // the glyph for a barline.
+        for x in 44..=54 {
+            for y in 91..=103 {
+                canvas.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+            }
+            for y in 117..=129 {
+                canvas.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+            }
+        }
+        fill_ellipse(&mut canvas, 106.0, 50.0, 6.0, 4.0);
+        fill_ellipse(&mut canvas, 106.0, 130.0, 6.0, 4.0);
+        let score = score_with_page(
+            canvas_page(canvas),
+            // The run is the lead-trimmed box (77.5..160): the head at
+            // 106 sits 28.5/82.5 of the way across it.
+            vec![meta(0, 0.0, 4.0, 0), meta(2, 1.381_82, 4.0, 0)],
+            4,
+        );
+        let strip = build_strip(&score, 1).expect("fixture builds");
+
+        let cut1 = strip.notes[1].as_ref().expect("band 1 note placed");
+        assert_eq!(cut1.origin, NoteSpotOrigin::HeadInk);
+        let sx = scale_of(&strip, 106.0);
+        let band1_offset = 2.0 * MARGIN as f32 + 299.0 * sx + MARGIN as f32;
+        // Cut at the glyph (44): the head sits (106−44)·sx in-band.
+        // A blind mid-gap cut (77) would put it at +29·sx — 33 px off.
+        assert!(
+            (cut1.x - (band1_offset + 62.0 * sx)).abs() < 2.0,
+            "crop starts at the meter glyph: {}",
+            cut1.x
+        );
+        // The first band-1 measure box opens at the lead-in gap
+        // (page 77.5), remapped through the 44 px crop: strip_x puts
+        // it 33.5·sx into the band.
+        let box0 = &strip.measures[2];
+        assert!(
+            (box0.x0 - (band1_offset + 33.5 * sx)).abs() < 2.5,
+            "box edge remapped through the crop: {}",
+            box0.x0
+        );
+        // The glyph itself prints: its upper digit's ink at page
+        // (49, 95) — a row clear of the staff lines — survives the
+        // crop, and the dropped clef's column (page 74, in-band) is
+        // white paper.
+        assert!(
+            dark_at(&strip, band1_offset + 5.0 * sx, cut1.y - 35.0 * sx),
+            "the time signature survives"
+        );
+        assert!(
+            !dark_at(&strip, band1_offset + 30.0 * sx, cut1.y - 6.0 * sx),
+            "the clef before it is gone"
+        );
+    }
+
+    #[test]
+    fn stitching_keeps_the_first_bands_header() {
+        // Band 0 opens the piece: its clef + key signature stay, and
+        // their ink never shifts content — the same page with and
+        // without a header lays out identically.
+        let build = |header: bool| {
+            let mut canvas = RgbaImage::from_pixel(300, 60, Rgba([255, 255, 255, 255]));
+            let fill = |x: usize, y: usize, canvas: &mut RgbaImage| {
+                canvas.put_pixel(x as u32, y as u32, Rgba([20, 20, 20, 255]));
+            };
+            for line in 0..5 {
+                for x in 0..300 {
+                    fill(x, 10 + line * 10, &mut canvas);
+                }
+            }
+            for x in [20_usize, 160, 299] {
+                for y in 10..50 {
+                    fill(x, y, &mut canvas);
+                }
+            }
+            if header {
+                fill_ellipse(&mut canvas, 30.0, 30.0, 7.0, 16.0); // clef
+                fill_ellipse(&mut canvas, 50.0, 30.0, 6.0, 4.0); // key accidental
+            }
+            // The head sits far enough past the header that no
+            // header-scale gap precedes it — the box spans (20..160)
+            // either way, one beat fraction serves both builds.
+            fill_ellipse(&mut canvas, 156.0, 50.0, 6.0, 4.0);
+            score_with_page(canvas_page(canvas), vec![meta(0, 3.885_7, 4.0, 0)], 2)
+        };
+        let ctrl = build_strip(&build(false), 1).expect("clean page builds");
+        let kept = build_strip(&build(true), 1).expect("headered page builds");
+
+        let spot = kept.notes[0].as_ref().expect("note placed");
+        let ctrl_spot = ctrl.notes[0].as_ref().expect("ctrl note placed");
+        assert_eq!(spot.origin, NoteSpotOrigin::HeadInk);
+        assert_eq!(spot.x, ctrl_spot.x, "band 0's header shifts nothing");
+        assert_eq!(kept.width, ctrl.width);
+
+        // The key accidental still prints (page 50, row 28 — clear
+        // of the staff lines).
+        let sx = scale_of(&kept, 156.0);
+        assert!(
+            dark_at(&kept, 2.0 * MARGIN as f32 + 50.0 * sx, spot.y - 22.0 * sx),
+            "the opening signature stays visible"
+        );
     }
 }
