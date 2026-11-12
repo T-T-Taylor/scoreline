@@ -7,7 +7,7 @@
 //! Usage: strip_view <pdf> --cache <dir> --measures 35,41 [--out <prefix>]
 
 use scoreline_pdf_input::{TranscribeOptions, transcribe_score};
-use scoreline_sheet::strip::{NoteSpotOrigin, build_strip};
+use scoreline_sheet::strip::{NoteSpotOrigin, StripOptions, build_strip_with};
 use image::{Rgba, RgbaImage};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -44,13 +44,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (lo, hi) = spec.split_once(':').expect("--raw LO:HI");
         (lo.parse().expect("--raw LO"), hi.parse().expect("--raw HI"))
     });
+    let no_uniform = rest.iter().any(|arg| arg == "--no-uniform");
 
     let options = TranscribeOptions {
         cache_dir: cache.map(std::path::PathBuf::from),
         ..TranscribeOptions::default()
     };
     let score = transcribe_score(&pdf, &options)?;
-    let strip = build_strip(&score, score.staves_per_system)?;
+    let strip = build_strip_with(
+        &score,
+        score.staves_per_system,
+        &StripOptions {
+            uniform_measures: !no_uniform,
+        },
+    )?;
 
     // Global measure ids: page offset + page-local.
     let mut page_offsets: Vec<u32> = Vec::with_capacity(score.pages.len());

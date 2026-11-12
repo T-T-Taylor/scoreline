@@ -242,8 +242,11 @@ impl Placement {
     }
 }
 
-/// White margins flanking the paper and separating consecutive systems,
-/// in strip pixels.
+/// White margins flanking the paper (the strip's lead-in and its
+/// trailing edge), in strip pixels. Consecutive systems butt together
+/// instead of restarting after a paper gap: the next band starts on the
+/// previous band's trailing white pad, so the staff lines and the scroll
+/// read as one continuous line.
 const MARGIN: u32 = 24;
 
 /// How far outside the staves each band's crop keeps, in staff spaces.
@@ -457,6 +460,10 @@ pub fn build_strip_with(
     let mut header_cuts: Vec<bool> = Vec::new();
     let mut total_width = MARGIN * 2;
     let mut band_index = 0_usize;
+    // Right padding (white paper) of the previous band. The next band
+    // starts on top of it so systems share one continuous staff line
+    // instead of restarting after a paper margin.
+    let mut previous_right_pad = 0_u32;
     for (page, systems) in page_systems.iter().enumerate() {
         let image = score.pages[page].image.as_ref().expect("checked above");
         for (system_index, system) in systems.iter().enumerate() {
@@ -556,8 +563,28 @@ pub fn build_strip_with(
             }
             let resized =
                 RgbaImage::from_raw(scaled_width, band_height, band_rows).expect("band canvas");
+            // The band's trailing white paper: how many columns past
+            // its last ink. The next band starts there, so the two
+            // systems share one staff line (and one barline) instead
+            // of showing a gap where the paper margin was.
+            let right_pad = {
+                let mut pad = 0_u32;
+                for x in (0..scaled_width).rev() {
+                    let inked = (0..band_height).any(|y| {
+                        let pixel = resized.get_pixel(x, y);
+                        pixel[0] < 250 || pixel[1] < 250 || pixel[2] < 250
+                    });
+                    if inked {
+                        break;
+                    }
+                    pad += 1;
+                }
+                pad
+            };
+            let overlap = previous_right_pad.min(scaled_width.saturating_sub(1));
+            let x_offset = total_width - overlap;
             placements.push(Placement {
-                x_offset: total_width as f32,
+                x_offset: x_offset as f32,
                 band_width: scaled_width,
                 band_top: y0 as f32,
                 crop_left,
@@ -577,11 +604,14 @@ pub fn build_strip_with(
                     })
                     .collect(),
             );
-            total_width += scaled_width + MARGIN;
+            total_width = x_offset + scaled_width;
+            previous_right_pad = right_pad;
             bands.push(resized);
             band_index += 1;
         }
     }
+    // Trailing paper margin after the final system.
+    total_width += MARGIN;
 
     // Pass 2: blit.
     let mut canvas = RgbaImage::from_pixel(total_width, band_height, Rgba([255, 255, 255, 255]));
@@ -1456,6 +1486,9 @@ pub fn build_strip_with(
 /// between. Before the first knot it is the identity (the leading
 /// header region keeps its width); past the last knot it extends by
 /// the same slope it arrived on (the trailing margin keeps its width).
+/// The uniform-measure warp builds it from many small knots — one per
+/// printed-glyph / whitespace run — so ink columns keep their exact
+/// width while the gaps between them absorb a measure's size change.
 #[derive(Debug, Clone)]
 struct XMap {
     olds: Vec<f32>,
@@ -1500,20 +1533,29 @@ impl XMap {
         }
         o0 + (o1 - o0) * (nx - n0) / (n1 - n0)
     }
-
-    /// Local horizontal scale at `x` — how much a small span there
-    /// stretched or shrank. Highlight boxes scale with it.
-    fn scale_at(&self, x: f32) -> f32 {
-        let d = 8.0_f32;
-        ((self.map(x + d) - self.map(x - d)) / (2.0 * d)).clamp(0.55, 1.8)
-    }
 }
 
-/// Re-layouts every measure to a duration-proportional width: builds
-/// the knot map from the measure boxes, resamples the canvas columns
-/// through it, and remaps every piece of strip geometry — boxes, runs,
-/// note spots (and their exact pixels), heads, and the ink-object map.
-/// Vertical geometry is untouched. Returns the new strip width.
+/// Fraction of the score's median measure duration a span must cover
+/// before its duration is trusted as whole bars. OMR sometimes drops an
+/// eighth from a full bar (2.5q for a 3q measure); snapping those to a
+/// full cell keeps the scroll uniform instead of printing one narrow
+/// measure among full ones. Genuine anacrusis measures (well under half
+/// a bar) keep their printed width.
+const WARP_SNAP_RATIO: f32 = 0.6;
+
+/// Pixel average below which a column counts as printed ink in the
+/// warp's profile. The same threshold the head detector uses.
+const WARP_INK_AVERAGE: u32 = 150;
+
+/// Re-layouts every measure to a duration-proportional width. Printed
+/// strokes (noteheads, stems, beams, clefs, barlines, text) keep their
+/// exact pixel width; only the white gaps between them stretch or
+/// shrink to reach the measure's target. Full measures land one cell
+/// wide, merged measures one cell per printed bar, and an anacrusis
+/// keeps its engraved width. The same monotone map moves every piece
+/// of strip geometry — boxes, runs, note spots (and their exact
+/// pixels), heads, and the ink-object map. Vertical geometry is
+/// untouched. Returns the new strip width.
 fn warp_uniform_measures(
     canvas: &mut RgbaImage,
     measures: &mut [MeasureBox],
@@ -1533,63 +1575,197 @@ fn warp_uniform_measures(
     for (index, box_) in measures.iter().enumerate() {
         by_measure.entry(box_.measure).or_default().push(index);
     }
-
-    // The scale: strip px per score second, the median measure's own
-    // rate — the strip keeps its overall look, measures merely even out
-    // around it.
-    let mut rates: Vec<f32> = Vec::new();
-    for idxs in by_measure.values() {
+    let mut groups: Vec<(Vec<usize>, f32, f32)> = Vec::with_capacity(by_measure.len());
+    for idxs in by_measure.into_values() {
         let first = &measures[idxs[0]];
         let last = &measures[*idxs.last().expect("non-empty group")];
-        let width = last.x1 - first.x0;
-        let duration = (last.score_end - first.score_start) as f32;
-        if duration > 0.05 && width > 4.0 {
-            rates.push(width / duration);
+        groups.push((
+            idxs,
+            last.x1 - first.x0,
+            (last.score_end - first.score_start) as f32,
+        ));
+    }
+
+    // The score's meter: the median printed measure's duration. The
+    // durations are snapped to it below so a dropped eighth cannot
+    // resize a whole measure.
+    let meter = median(
+        &groups
+            .iter()
+            .map(|(_, _, duration)| *duration)
+            .filter(|duration| *duration > 0.05)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or(0.0);
+    if meter <= 0.05 {
+        return canvas.width();
+    }
+
+    // The scale: strip px per score second, the median measure's own
+    // printed rate — the strip keeps its overall look, measures merely
+    // even out around it.
+    let mut rates: Vec<f32> = Vec::new();
+    for (_, printed, duration) in &groups {
+        let ratio = duration / meter;
+        let snapped = if ratio >= WARP_SNAP_RATIO {
+            meter * ratio.round().max(1.0)
+        } else {
+            *duration
+        };
+        if snapped > 0.05 && *printed > 4.0 {
+            rates.push(printed / snapped);
         }
     }
-    rates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let unit = median(&rates).unwrap_or(120.0);
 
-    // Knots: each box boundary maps to its re-laid position. Gaps
-    // between boxes (the inter-band margins, a band's lead-in) keep
-    // their old width — only measure interiors rescale.
-    let mut olds: Vec<f32> = Vec::with_capacity(measures.len() * 2 + 2);
-    let mut news: Vec<f32> = Vec::with_capacity(measures.len() * 2 + 2);
-    let push = |olds: &mut Vec<f32>, news: &mut Vec<f32>, old: f32, new: f32| {
+    // Per-box target widths. A full bar takes one cell; a merged span
+    // with several printed boxes takes one cell per bar (equal shares
+    // within a band, score-time shares when a long measure straddles a
+    // system break). A short measure keeps its printed width: its
+    // extra room is header padding, not music, and squeezing that was
+    // what scrunched the opening pickup notes.
+    let mut targets = vec![0.0_f32; measures.len()];
+    for (idxs, printed, duration) in &groups {
+        let ratio = duration / meter;
+        if ratio < WARP_SNAP_RATIO {
+            for &index in idxs {
+                targets[index] = measures[index].x1 - measures[index].x0;
+            }
+            continue;
+        }
+        let want = (unit * meter * ratio.round().max(1.0)).max(4.0);
+        let band = measures[idxs[0]].band;
+        let same_band = idxs.iter().all(|&index| measures[index].band == band);
+        if same_band {
+            let share = want / idxs.len() as f32;
+            for &index in idxs {
+                targets[index] = share;
+            }
+        } else {
+            let total = duration.max(0.05);
+            for &index in idxs {
+                let duration =
+                    (measures[index].score_end - measures[index].score_start) as f32;
+                targets[index] = want * (duration / total).clamp(0.0, 1.0);
+            }
+        }
+        let _ = printed;
+    }
+
+    // Column ink profile: how many dark pixels each strip column holds.
+    // Bands sit side by side, so a column's count belongs to one band
+    // only; the staff lines form the baseline and anything above it is
+    // a printed stroke.
+    let (width, height) = canvas.dimensions();
+    let raw = canvas.as_raw();
+    let mut column_dark = vec![0_u32; width as usize];
+    for row in 0..height as usize {
+        let base = row * width as usize * 4;
+        for (col, count) in column_dark.iter_mut().enumerate() {
+            let index = base + col * 4;
+            let average = (u32::from(raw[index])
+                + u32::from(raw[index + 1])
+                + u32::from(raw[index + 2]))
+                / 3;
+            if average < WARP_INK_AVERAGE {
+                *count += 1;
+            }
+        }
+    }
+
+    // Knots: each box maps to its target width through runs of ink and
+    // whitespace. Between boxes the old gap is preserved (band seams
+    // are already collapsed to a normal measure gap by the layout).
+    let mut olds: Vec<f32> = Vec::with_capacity(measures.len() * 8 + 2);
+    let mut news: Vec<f32> = Vec::with_capacity(measures.len() * 8 + 2);
+    fn push_knot(olds: &mut Vec<f32>, news: &mut Vec<f32>, old: f32, new: f32) {
         if olds.is_empty() || old > olds[olds.len() - 1] + 0.01 {
             olds.push(old);
             news.push(new);
         }
-    };
+    }
     let first = &measures[0];
-    olds.push(first.x0);
-    news.push(first.x0);
+    push_knot(&mut olds, &mut news, first.x0, first.x0);
     let mut cursor = first.x0;
-    for idxs in by_measure.values() {
-        let first_box = &measures[idxs[0]];
-        let last_box = &measures[*idxs.last().expect("non-empty group")];
-        let duration = ((last_box.score_end - first_box.score_start) as f32).max(0.05);
-        let target = (unit * duration).max(4.0);
-        let window: f32 = idxs
-            .iter()
-            .map(|&i| (measures[i].score_end - measures[i].score_start) as f32)
-            .sum();
-        for &i in idxs {
-            let box_ = &measures[i];
-            let share = if window > 0.0 {
-                ((box_.score_end - box_.score_start) as f32 / window).clamp(0.0, 1.0)
-            } else {
-                1.0 / idxs.len() as f32
-            };
-            let w = target * share;
-            push(&mut olds, &mut news, box_.x0, cursor);
-            push(&mut olds, &mut news, box_.x1, cursor + w);
-            cursor += w;
-            // Preserve the old gap to the next box.
-            if let Some(next) = measures.get(i + 1) {
-                cursor += (next.x0 - box_.x1).max(0.0);
+    let mut previous_x1 = first.x0;
+    for (box_, &target) in measures.iter().zip(&targets) {
+        let target = target.max(0.0);
+        cursor += (box_.x0 - previous_x1).max(0.0);
+        push_knot(&mut olds, &mut news, box_.x0, cursor);
+        let source = box_.x1 - box_.x0;
+        if source <= 0.0 || target <= 0.0 {
+            cursor += source;
+            previous_x1 = box_.x1;
+            continue;
+        }
+
+        // Classify the box's integer columns, then normalise the run
+        // widths to the box's exact (fractional) width.
+        let mut runs: Vec<(f32, bool)> = Vec::new();
+        let c0 = box_.x0.round() as i64;
+        let c1 = box_.x1.round() as i64;
+        if c1 > c0 && c0 >= 0 && c1 as usize <= column_dark.len() {
+            let slice = &column_dark[c0 as usize..c1 as usize];
+            let baseline = median(
+                &slice.iter().map(|&count| count as f32).collect::<Vec<_>>(),
+            )
+            .unwrap_or(0.0);
+            let mut ink = slice[0] as f32 > baseline;
+            let mut start = 0_usize;
+            for index in 1..=slice.len() {
+                let next = index < slice.len() && slice[index] as f32 > baseline;
+                if index == slice.len() || next != ink {
+                    runs.push(((index - start) as f32, ink));
+                    start = index;
+                    ink = next;
+                }
             }
         }
+        let covered: f32 = runs.iter().map(|(run, _)| *run).sum();
+        if covered <= 0.0 {
+            push_knot(&mut olds, &mut news, box_.x1, cursor + target);
+            cursor += target;
+            previous_x1 = box_.x1;
+            continue;
+        }
+        let norm = source / covered;
+        let rigid: f32 = runs
+            .iter()
+            .filter(|(_, ink)| *ink)
+            .map(|(run, _)| *run * norm)
+            .sum();
+        let gap = source - rigid;
+        // If the ink alone is wider than the target (a very dense
+        // measure squeezed into one cell), fall back to a uniform
+        // scale; otherwise every white gap shares the change equally.
+        let uniform = gap <= 0.5 || target <= rigid + 0.5;
+        let gap_scale = if uniform { 1.0 } else { (target - rigid) / gap };
+        let mut old_at = box_.x0;
+        let mut new_at = cursor;
+        for (run, ink) in &runs {
+            let run = *run * norm;
+            let new = if uniform {
+                run * target / source
+            } else if *ink {
+                run
+            } else {
+                run * gap_scale
+            };
+            old_at += run;
+            new_at += new;
+            push_knot(&mut olds, &mut news, old_at, new_at);
+        }
+        // Pin the box edge exactly even when the last run's rounded
+        // width left a fraction.
+        if (old_at - box_.x1).abs() < 0.05 {
+            if let Some(last_new) = news.last_mut() {
+                *last_new = cursor + target;
+            }
+        } else {
+            push_knot(&mut olds, &mut news, box_.x1, cursor + target);
+        }
+        cursor += target;
+        previous_x1 = box_.x1;
     }
     let map = XMap { olds, news };
 
@@ -1642,9 +1818,9 @@ fn warp_uniform_measures(
         run.x1 = map.map(run.x1);
     }
     for spot in notes.iter_mut().flatten() {
-        let scale = map.scale_at(spot.x);
         spot.x = map.map(spot.x);
-        spot.half_w *= scale;
+        // Glyph ink keeps its exact width, so the notehead — and the
+        // recolor box riding it — does not stretch or squeeze.
         remap_pixels(&mut spot.pixels, &map, new_w);
     }
     for head in heads.iter_mut() {
@@ -3047,9 +3223,11 @@ mod tests {
             "band 0 keeps its own content");
 
         let sx = scale_of(&cut, 106.0);
-        // Cut content: band offset (2·MARGIN + band 0 width + MARGIN)
-        // plus the head's in-band position past the crop (106 − 78).
-        let band1_offset = 2.0 * MARGIN as f32 + 299.0 * sx + MARGIN as f32;
+        // Cut content: band offset (2·MARGIN lead-in + band 0's width,
+        // whose trailing paper pad is zero here) plus the head's
+        // in-band position past the crop (106 − 78). The next system
+        // starts on the previous band's pad — no separating margin.
+        let band1_offset = 2.0 * MARGIN as f32 + 299.0 * sx;
         assert!(
             (cut1.x - (band1_offset + 28.0 * sx)).abs() < 2.0,
             "head at the cropped position: {} vs {}",
@@ -3064,7 +3242,7 @@ mod tests {
             ctrl1.x - cut1.x
         );
         assert!(cut.width < ctrl.width);
-        let expected = ((299.0 + 221.0) * sx) as u32 + 4 * MARGIN;
+        let expected = ((299.0 + 221.0) * sx) as u32 + 3 * MARGIN;
         assert!(
             cut.width.abs_diff(expected) <= 3,
             "band 1 is 221·sx wide: {} vs {expected}",
@@ -3115,7 +3293,7 @@ mod tests {
         let cut1 = strip.notes[1].as_ref().expect("band 1 note placed");
         assert_eq!(cut1.origin, NoteSpotOrigin::HeadInk);
         let sx = scale_of(&strip, 106.0);
-        let band1_offset = 2.0 * MARGIN as f32 + 299.0 * sx + MARGIN as f32;
+        let band1_offset = 2.0 * MARGIN as f32 + 299.0 * sx;
         // Cut at the glyph (44): the head sits (106−44)·sx in-band.
         // A blind mid-gap cut (77) would put it at +29·sx — 33 px off.
         assert!(
@@ -3284,6 +3462,211 @@ mod tests {
         );
     }
 
+    /// A pickup-measure page: barlines at 20 / 140 / 380 / 620, so
+    /// the anacrusis prints 120 px and the two full bars 240 / 239.
+    /// The pickup lasts 0.5 s against the full bars' 1.5 s and carries
+    /// one notehead at page (100, 50), two thirds into its box.
+    fn pickup_measures() -> TranscribedScore {
+        let start = |measure: u32| match measure {
+            0 => 0.0,
+            1 => 0.5,
+            _ => 2.0,
+        };
+        let duration = |measure: u32| if measure == 0 { 0.5 } else { 1.5 };
+        let length = |measure: u32| if measure == 0 { 1.0 } else { 3.0 };
+        let spans: Vec<MeasureSpan> = (0..3)
+            .map(|measure| MeasureSpan {
+                measure,
+                start_time: start(measure),
+                duration: duration(measure),
+                length_q: length(measure),
+            })
+            .collect();
+        let mut image = barline_page(&[20.0, 140.0, 380.0, 620.0]);
+        {
+            let mut canvas =
+                RgbaImage::from_raw(image.width, image.height, image.rgba.clone())
+                    .expect("fixture canvas");
+            fill_ellipse(&mut canvas, 100.0, 50.0, 6.0, 4.0);
+            image.rgba = canvas.into_raw();
+        }
+        TranscribedScore {
+            notes: vec![NoteEvent {
+                pitch: 64,
+                start_time: 0.25,
+                end_time: 1.25,
+                velocity: 100,
+                track: 0,
+                instrument: None,
+            }],
+            sheet: vec![meta(0, 0.666_67, 1.0, 0)],
+            pages: vec![PageTranscription {
+                image: Some(image),
+                notes: Vec::new(),
+                sheet: Vec::new(),
+                measures: spans.clone(),
+            }],
+            measures: spans,
+            staves_per_system: 1,
+        }
+    }
+
+    #[test]
+    fn an_anacrusis_keeps_its_printed_width_and_spacing() {
+        // The pickup's duration is a third of a full bar, so a
+        // duration-proportional width would squeeze its 120 px box to
+        // 80 — compressing the note spacing and the notehead glyph
+        // with it. A genuine anacrusis is its own engraved size: the
+        // box, the head's x, and the head's ink all stay put, while
+        // the full bars land one uniform cell.
+        let score = pickup_measures();
+        let flat = build_fixed(&score);
+        let warped = build_strip(&score, 1).expect("warped builds");
+
+        let flat_pickup = &flat.measures[0];
+        let pickup = &warped.measures[0];
+        assert!(
+            (pickup.x0 - flat_pickup.x0).abs() < 0.01
+                && (pickup.x1 - flat_pickup.x1).abs() < 0.01,
+            "the pickup box keeps its print: {}..{} vs {}..{}",
+            pickup.x0,
+            pickup.x1,
+            flat_pickup.x0,
+            flat_pickup.x1
+        );
+        let pickup_spot = warped.notes[0].as_ref().expect("pickup note placed");
+        let flat_spot = flat.notes[0].as_ref().expect("flat pickup note placed");
+        assert_eq!(pickup_spot.origin, NoteSpotOrigin::HeadInk);
+        assert!(
+            (pickup_spot.x - flat_spot.x).abs() < 0.01,
+            "pickup spacing is untouched: {} vs {}",
+            pickup_spot.x,
+            flat_spot.x
+        );
+        let ink_width = |spot: &NoteSpot| {
+            let lo = spot.pixels.iter().map(|(x, _)| *x).min().unwrap();
+            let hi = spot.pixels.iter().map(|(x, _)| *x).max().unwrap();
+            hi - lo
+        };
+        assert_eq!(
+            ink_width(pickup_spot),
+            ink_width(flat_spot),
+            "the pickup's notehead keeps its engraved width"
+        );
+
+        let cell = warped.measures[1].x1 - warped.measures[1].x0;
+        assert!((cell - 240.0).abs() <= 1.0, "full bar cell: {cell}");
+        let second = warped.measures[2].x1 - warped.measures[2].x0;
+        assert!(
+            (second - cell).abs() <= 1.0,
+            "both full bars take the same cell: {cell} vs {second}"
+        );
+    }
+
+    /// Three bars printed 300 / 300 / 299 px and lasting 1.5 s each,
+    /// except OMR under-walks the middle one as 1.0 s (2q instead of
+    /// the printed 3q).
+    fn undercounted_measures() -> TranscribedScore {
+        let spans: Vec<MeasureSpan> = (0..3)
+            .map(|measure| MeasureSpan {
+                measure,
+                start_time: match measure {
+                    0 => 0.0,
+                    1 => 1.5,
+                    _ => 2.5,
+                },
+                duration: if measure == 1 { 1.0 } else { 1.5 },
+                length_q: if measure == 1 { 2.0 } else { 3.0 },
+            })
+            .collect();
+        TranscribedScore {
+            notes: Vec::new(),
+            sheet: Vec::new(),
+            pages: vec![PageTranscription {
+                image: Some(barline_page(&[20.0, 320.0, 620.0])),
+                notes: Vec::new(),
+                sheet: Vec::new(),
+                measures: spans.clone(),
+            }],
+            measures: spans,
+            staves_per_system: 1,
+        }
+    }
+
+    #[test]
+    fn an_undercounted_full_bar_snaps_to_one_cell() {
+        // The middle measure prints exactly as wide as its neighbours
+        // but OMR read its walk as 2q (1.0 s): a duration-proportional
+        // layout would print it 200 px against their 300 px — the
+        // "later measures look unnaturally resized" defect. A
+        // near-full duration snaps to the meter, so all three bars
+        // take the same cell and the line stays even.
+        let score = undercounted_measures();
+        let flat = build_fixed(&score);
+        let warped = build_strip(&score, 1).expect("warped builds");
+
+        let widths: Vec<f32> = warped
+            .measures
+            .iter()
+            .map(|box_| box_.x1 - box_.x0)
+            .collect();
+        for (index, width) in widths.iter().enumerate() {
+            assert!(
+                (width - 300.0).abs() <= 1.0,
+                "measure {index} lands one cell: {width}"
+            );
+        }
+        assert!(
+            (widths[1] - widths[0]).abs() <= 1.0,
+            "the under-walked bar matches its neighbours: {} vs {}",
+            widths[1],
+            widths[0]
+        );
+        // The fixed point: this page already printed uniform bars (its
+        // last barline is clipped one pixel by the page edge), so the
+        // warp only rounds that edge to the shared cell — no drifting
+        // resample of every bar.
+        for (warped_box, flat_box) in warped.measures.iter().zip(&flat.measures) {
+            assert!(
+                (warped_box.x0 - flat_box.x0).abs() < 0.01
+                    && (warped_box.x1 - flat_box.x1).abs() <= 1.5,
+                "printed-even bars stay on their print: {}..{} vs {}..{}",
+                warped_box.x0,
+                warped_box.x1,
+                flat_box.x0,
+                flat_box.x1
+            );
+        }
+        assert_eq!(
+            warped.measures[0].x0,
+            2.0 * MARGIN as f32 + 20.0,
+            "the lead-in keeps its width"
+        );
+    }
+
+    #[test]
+    fn consecutive_systems_butt_without_a_paper_margin() {
+        // Two systems cropped tight to their staves. The next band
+        // starts on the previous band's trailing pad instead of after
+        // a MARGIN of blank paper: only band 1's own printed lead-in
+        // (page 0..20) sits between band 0's last barline and band 1's
+        // first measure box — 20 px, less than one paper margin. The
+        // strip ends one MARGIN past the final box, nothing between.
+        let score = score_with_page(canvas_page(two_system_canvas()), Vec::new(), 4);
+        let strip = build_fixed(&score);
+        let seam = strip.measures[2].x0 - strip.measures[1].x1;
+        assert_eq!(seam, 20.0, "only band 1's printed lead-in crosses the seam");
+        assert!(
+            seam < MARGIN as f32,
+            "no inter-band paper margin: {seam} px"
+        );
+        assert_eq!(
+            strip.width as f32,
+            strip.measures[3].x1 + MARGIN as f32,
+            "one trailing margin after the last system"
+        );
+    }
+
     #[test]
     fn the_warp_moves_spots_heads_and_pixels_with_the_ink() {
         let score = uneven_measures();
@@ -3321,13 +3704,20 @@ mod tests {
         // The detected head lives in the same warped coordinates.
         assert!((warped.heads[0].cx - spot.x).abs() < 1.5);
         assert_eq!(warped.heads[0].pixels.len(), flat.heads[0].pixels.len());
-        // The highlight box scales by the local stretch (200/300
-        // here), never by the whole-strip ratio.
+        // The highlight box rides the glyph, and glyph ink keeps its
+        // exact width through the warp — the box must not stretch or
+        // squeeze with the measure.
         assert!(
-            (spot.half_w - flat_spot.half_w * (200.0 / 300.0)).abs() < 0.6,
-            "half_w scales locally: {} vs {}",
+            (spot.half_w - flat_spot.half_w).abs() < 0.01,
+            "half_w survives the warp: {} vs {}",
             spot.half_w,
             flat_spot.half_w
+        );
+        let flat_min = flat_spot.pixels.iter().map(|(x, _)| *x).min().unwrap();
+        let flat_max = flat_spot.pixels.iter().map(|(x, _)| *x).max().unwrap();
+        assert!(
+            ((max_x - min_x) - (flat_max - flat_min)).abs() <= 1,
+            "the notehead itself keeps its engraved width"
         );
     }
 
