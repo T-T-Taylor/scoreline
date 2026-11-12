@@ -9,7 +9,7 @@
 //!
 //! 1. [`detect`] finds staff systems, staff lines, and barlines on each
 //!    page image (pure pixel work — eyeball-verified via the
-//!    `strip_probe` example).
+//!    `audit_probe` and `crop_probe` examples).
 //! 2. [`strip`] re-flows the systems into one uniform-height strip and
 //!    computes the pixel geometry of every measure and note on it.
 //! 3. [`scroll`] maps recording time → strip x through the alignment's

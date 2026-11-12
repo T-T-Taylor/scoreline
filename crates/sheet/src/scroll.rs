@@ -218,6 +218,34 @@ impl ScrollMap {
         let frac = ((t - left.time) / span).clamp(0.0, 1.0) as f32;
         left.x + (right.x - left.x) * frac
     }
+
+    /// Audio time whose playhead sits at strip x `x`, px — the inverse
+    /// of [`ScrollMap::x_at`]. Knots advance monotonically in both
+    /// axes, so the segment walk is a function. This is what ghost-note
+    /// windows (and any strip-position-derived timing) must use: the
+    /// map the playhead actually follows, so a highlight starting at a
+    /// printed column lights exactly when the playhead reaches it.
+    pub fn t_at(&self, x: f32) -> f64 {
+        let knots = &self.knots;
+        if knots.is_empty() {
+            return 0.0;
+        }
+        if x <= knots[0].x {
+            return knots[0].time;
+        }
+        let last = knots[knots.len() - 1];
+        if x >= last.x {
+            return last.time;
+        }
+        let upper = knots.partition_point(|knot| knot.x < x).max(1);
+        let (left, right) = (knots[upper - 1], knots[upper]);
+        let span = right.x - left.x;
+        if span <= 0.0 {
+            return left.time;
+        }
+        let frac = f64::from(((x - left.x) / span).clamp(0.0, 1.0));
+        left.time + (right.time - left.time) * frac
+    }
 }
 
 #[cfg(test)]
@@ -416,6 +444,48 @@ mod tests {
             knots.windows(2).all(|pair| pair[0].x < pair[1].x && pair[0].time <= pair[1].time),
             "knots must advance in both x and time: {knots:?}"
         );
+    }
+
+    #[test]
+    fn t_at_inverts_x_at_across_the_whole_map() {
+        // `t_at` is the inverse map the ghost pass must rely on: a
+        // head at strip x lights at the audio time whose playhead
+        // sits there. Over every knot span, x_at's segment lerp and
+        // t_at's segment lerp are exact inverses, so composing them
+        // must recover any interior time — on both slopes of an
+        // anchored map (a first-beat anchor changes the segment slope
+        // after it, exposing any inversion error as a discontinuity
+        // at the knot).
+        let measures = vec![box_at(0, 0.0, 400.0, 0.0, 4.0)];
+        let timeline = identity_timeline(4);
+        let anchors = vec![
+            ScrollKnot { time: 1.0, x: 350.0 },
+            ScrollKnot { time: 3.0, x: 100.0 },
+        ];
+        let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
+        assert_eq!(map.knots()[1].x, 350.0, "the kept anchor splits the slope");
+
+        // The map's domain runs to its last knot: past it `x_at`
+        // saturates at the final x and no inverse can reach further.
+        // Sample densely inside, interior and at knot edges alike.
+        let (t0, t1) = (map.knots()[0].time, map.knots().last().unwrap().time);
+        let (x0, x1) = (map.knots()[0].x, map.knots().last().unwrap().x);
+        for t in (0..=100).map(|i| t0 + (t1 - t0) * i as f64 / 100.0) {
+            let round = map.t_at(map.x_at(t));
+            assert!(
+                (round - t).abs() < 1e-2,
+                "t_at(x_at({t})) = {round}, not near {t}"
+            );
+        }
+        // And the inverse direction: any x within the playhead's range
+        // round-trips to its own time.
+        for x in (0..=100).map(|i| x0 + (x1 - x0) * i as f32 / 100.0) {
+            let round = map.x_at(map.t_at(x));
+            assert!(
+                (round - x).abs() < 1.0,
+                "x_at(t_at({x})) = {round}, not near {x}"
+            );
+        }
     }
 
     #[test]

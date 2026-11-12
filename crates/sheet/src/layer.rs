@@ -110,7 +110,7 @@ impl SheetLayer {
     pub fn build_with_strip(
         score: &TranscribedScore,
         timeline: &AlignedTimeline,
-        strip: SheetStrip,
+        mut strip: SheetStrip,
     ) -> Result<SheetLayer, SheetError> {
 
         // (score_start, pitch, track) → sheet row.
@@ -186,7 +186,8 @@ impl SheetLayer {
                 }
             }
         }
-        Self::adopt_orphan_heads(&mut highlights, &strip.heads, &strip.notes, &mut max_window);
+        Self::adopt_orphan_heads(&mut highlights, &mut strip.heads, &mut max_window);
+        Self::adopt_untimed_ghost_heads(&mut highlights, &strip, &scroll, &mut max_window);
         highlights.sort_by(|a, b| {
             a.audio_start
                 .partial_cmp(&b.audio_start)
@@ -233,22 +234,21 @@ impl SheetLayer {
     /// stay dark.
     fn adopt_orphan_heads(
         highlights: &mut Vec<Highlight>,
-        heads: &[crate::ink::Head],
-        spots: &[Option<NoteSpot>],
+        heads: &mut [crate::ink::Head],
         max_window: &mut f64,
     ) {
-        // A spot claims a head whose centre falls inside this ellipse
-        // of the spot's own half-sizes — the head-scale reach the
-        // matcher pairs within. Beyond it the head is nobody's.
-        let claimed = |head: &crate::ink::Head| {
-            spots.iter().flatten().any(|spot| {
-                let dx = (spot.x - head.cx) / spot.half_w.max(1.0);
-                let dy = (spot.y - head.cy) / spot.half_h.max(1.0);
-                dx * dx + dy * dy <= 1.0
-            })
-        };
-        let orphans: Vec<&crate::ink::Head> =
-            heads.iter().filter(|head| !claimed(head)).collect();
+        // A head is claimed when the strip matcher paired it to a
+        // score note — the `matched` flag, not an ellipse overlap.
+        // Fused-second chords ride a mate's tall window (fused-first
+        // heads sit inside each other's half-size boxes), so a
+        // geometric claim paints a neighbour's ink as taken; the
+        // matcher's own pairing is the truth.
+        let orphans: Vec<usize> = heads
+            .iter()
+            .enumerate()
+            .filter(|(_, head)| !head.matched)
+            .map(|(index, _)| index)
+            .collect();
         if orphans.is_empty() {
             return;
         }
@@ -265,41 +265,55 @@ impl SheetLayer {
         let mut adopted: std::collections::HashSet<(i64, i64)> =
             std::collections::HashSet::new();
         for members in chords.values() {
-            for head in &orphans {
-                let key = (head.cx.round() as i64, head.cy.round() as i64);
+            for &or_head in &orphans {
+                let hcx = heads[or_head].cx;
+                let hcy = heads[or_head].cy;
+                let key = (hcx.round() as i64, hcy.round() as i64);
                 if adopted.contains(&key) {
                     continue;
                 }
                 // The nearest member in y wins; the cluster gates keep
                 // distant strangers out.
                 let nearest = members.iter().copied().min_by(|&a, &b| {
-                    let da = (highlights[a].spot.y - head.cy).abs();
-                    let db = (highlights[b].spot.y - head.cy).abs();
+                    let da = (highlights[a].spot.y - hcy).abs();
+                    let db = (highlights[b].spot.y - hcy).abs();
                     da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
                 });
                 let Some(member) = nearest else {
                     continue;
                 };
                 let spot = &highlights[member].spot;
-                let dx = (spot.x - head.cx).abs();
-                let dy = (spot.y - head.cy).abs();
+                let dx = (spot.x - hcx).abs();
+                let dy = (spot.y - hcy).abs();
                 if dx > spot.half_w * 2.0 || dy > spot.half_h * 2.5 {
                     continue;
                 }
-                let mut pixels = head.pixels.clone();
+                let mut pixels = heads[or_head].pixels.clone();
                 pixels.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
                 adopted.insert(key);
+                // Adopted: the head is no longer anybody's to take —
+                // the ghost pass must not re-adopt it with a scroll
+                // window of its own.
+                heads[or_head].matched = true;
                 let audio_start = highlights[member].audio_start;
+                // The orphan holds for as long as the chord's members
+                // on its *own* track. A piano chord's hands sound the
+                // same onset but release independently, and an orphan
+                // riding the far hand's release would hold a strip head
+                // past its own voice's end (m9's and m10's second
+                // treble heads carried the bass's longer window).
+                let track = highlights[member].spot.track;
                 let audio_end = members
                     .iter()
+                    .filter(|&&index| highlights[index].spot.track == track)
                     .map(|&index| highlights[index].audio_end)
                     .fold(f64::NEG_INFINITY, f64::max);
                 highlights.push(Highlight {
                     audio_start,
                     audio_end,
                     spot: NoteSpot {
-                        x: head.cx,
-                        y: head.cy,
+                        x: hcx,
+                        y: hcy,
                         half_w: spot.half_w,
                         half_h: spot.half_h,
                         pixels,
@@ -311,7 +325,111 @@ impl SheetLayer {
                 *max_window = (*max_window).max(audio_end - audio_start);
             }
         }
-    }    /// The underlying strip (geometry + pixels) — for probes and tests.
+    }    /// Detected noteheads the score never transcribed: a single-note
+    /// onset — not a chord's tucked-in member, which
+    /// [`Self::adopt_orphan_heads`] covers — that the OMR dropped
+    /// from the sheet but the strip's head detection still found
+    /// (m4's B3, and the handful of other single notes that print
+    /// with no sheet row). The note sounds in the recording, so it
+    /// must light; there is simply no score row to ride.
+    ///
+    /// Its column inside its measure box fixes its place on the strip;
+    /// the scroll map the playhead follows — the same piecewise map the
+    /// user watches — turns that column and its value run into audio
+    /// instants, so the ghost lights exactly when the playhead reaches
+    /// it and releases when it reaches the next column. Its value runs
+    /// to the next printed column on the same staff (staves are ~6
+    /// spaces apart, so a 4.5-space y window keeps the search on the
+    /// ghost's own staff) or to the measure's end.
+    fn adopt_untimed_ghost_heads(
+        highlights: &mut Vec<Highlight>,
+        strip: &SheetStrip,
+        scroll: &ScrollMap,
+        max_window: &mut f64,
+    ) {
+        // A head is claimed by the strip's own pairing — `matched`
+        // (set by the matcher or the orphan adoption above) — not by
+        // whether it sits inside a spot's half-size ellipse. The
+        // ellipse is a head-scale reach: a fused-second head rides
+        // its mate's tall window and "inside" there paints real ink
+        // as taken. The matcher's pairing is the truth.
+        for head in &strip.heads {
+            if head.matched {
+                continue;
+            }
+            let Some(box_) = strip
+                .measures
+                .iter()
+                .find(|b| head.cx >= b.x0 && head.cx < b.x1)
+            else {
+                continue;
+            };
+            let span = box_.x1 - box_.x0;
+            if span <= 0.0 {
+                continue;
+            }
+            // Value: the run of horizontal ink to the next head on the
+            // same staff (staves sit ~6 spaces apart, so a 4.5-space y
+            // window keeps the search on the ghost's own staff). A
+            // chord prints its members a pixel or a space apart on one
+            // column, so the next column must be past a
+            // half-space offset or the mate's itself — the chord
+            // releases at the next onset, not at its own right edge —
+            // and heads in the same cluster share that release. Real
+            // columns can print past the barline — a measure-final
+            // note releases at the next measure's onset, not at the
+            // bar edge — so the measure's end is only the fallback for
+            // a strip's last lone head. Space from the band's own
+            // staff lines.
+            let space = strip
+                .staff_rows
+                .get(box_.band)
+                .and_then(|rows| rows.first().map(|top| rows[1] - top))
+                .unwrap_or(21.0);
+            let next_x = strip
+                .heads
+                .iter()
+                .filter(|other| other.cx > head.cx + space * 0.55)
+                .filter(|other| (other.cy - head.cy).abs() <= 4.5 * space)
+                .map(|other| other.cx)
+                .reduce(f32::min)
+                .unwrap_or(box_.x1);
+            let value_x = (next_x - head.cx).max(space * 0.25);
+            let audio_start = scroll.t_at(head.cx);
+            let audio_end = scroll
+                .t_at(head.cx + value_x)
+                .max(audio_start + MIN_VISIBLE_SECONDS);
+
+            let mut pixels = head.pixels.clone();
+            pixels.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let (min_x, min_y) = pixels
+                .iter()
+                .copied()
+                .reduce(|acc, p| (acc.0.min(p.0), acc.1.min(p.1)))
+                .unwrap_or((0, 0));
+            let (max_x, max_y) = pixels
+                .iter()
+                .copied()
+                .reduce(|acc, p| (acc.0.max(p.0), acc.1.max(p.1)))
+                .unwrap_or((0, 0));
+            highlights.push(Highlight {
+                audio_start,
+                audio_end,
+                spot: NoteSpot {
+                    x: head.cx,
+                    y: head.cy,
+                    half_w: f32::max(1.0, ((max_x - min_x) as f32 + 1.0) * 0.5),
+                    half_h: f32::max(1.0, ((max_y - min_y) as f32 + 1.0) * 0.5),
+                    pixels,
+                    origin: NoteSpotOrigin::ChordInk,
+                    track: 0,
+                },
+            });
+            *max_window = (*max_window).max(audio_end - audio_start);
+        }
+    }
+
+    /// The underlying strip (geometry + pixels) — for probes and tests.
     pub fn strip(&self) -> &SheetStrip {
         &self.strip
     }
@@ -712,12 +830,13 @@ mod tests {
         // sounds as one, so the orphan rides the chord's window with
         // its exact ink; a head outside any chord's cluster stays
         // dark.
-        let head = |cx: f32, cy: f32| crate::ink::Head {
+        let head = |cx: f32, cy: f32, matched: bool| crate::ink::Head {
             object_index: 0,
             pixels: vec![(0, 0), (1, 0), (2, 0), (0, 1), (1, 1)],
             cx,
             cy,
             kind: crate::ink::HeadKind::Hollow,
+            matched,
         };
         let spot = |x: f32, y: f32| NoteSpot {
             x,
@@ -738,18 +857,13 @@ mod tests {
             highlight(100.0, 121.0, 10.0), // chord member a step up
             highlight(300.0, 100.0, 5.0),  // an earlier note elsewhere
         ];
-        let spots = vec![
-            Some(spot(100.0, 100.0)),
-            Some(spot(100.0, 121.0)),
-            Some(spot(300.0, 100.0)),
-        ];
-        let heads = vec![
-            head(100.0, 100.0), // claimed by the first member
-            head(119.0, 110.5), // the untranscribed second, tucked right
-            head(150.0, 400.0), // far from every chord — noise
+        let mut heads = vec![
+            head(100.0, 100.0, true), // claimed by the first member
+            head(119.0, 110.5, false), // the untranscribed second, tucked right
+            head(150.0, 400.0, false), // far from every chord — noise
         ];
         let mut max_window = 3.0;
-        SheetLayer::adopt_orphan_heads(&mut highlights, &heads, &spots, &mut max_window);
+        SheetLayer::adopt_orphan_heads(&mut highlights, &mut heads, &mut max_window);
         assert_eq!(
             highlights.len(),
             4,
@@ -761,6 +875,96 @@ mod tests {
         assert_eq!(adopted.spot.x, 119.0, "sits on the orphan head");
         assert_eq!(adopted.spot.pixels.len(), 5, "recolors the head's exact ink");
         assert!((max_window - 3.0).abs() < 1e-9, "window unchanged");
+    }
+
+    #[test]
+    fn a_lone_untranscribed_head_still_lights() {
+        // The OMR dropped a single note — not a chord's tucked-in
+        // member, but a whole onset the sheet prints with no score
+        // row (m4's B3). The ghost pass gives it a window from the
+        // scroll map itself: the playhead reaches its printed column
+        // at `t_at`, and the run of ink to the measure's end bounds
+        // its release.
+        let head = |cx: f32, cy: f32, matched: bool| crate::ink::Head {
+            object_index: 0,
+            pixels: vec![(0, 0), (1, 0), (2, 0), (0, 1), (1, 1)],
+            cx,
+            cy,
+            kind: crate::ink::HeadKind::Filled,
+            matched,
+        };
+        let claimed = NoteSpot {
+            x: 100.0,
+            y: 50.0,
+            half_w: 16.0,
+            half_h: 12.0,
+            pixels: vec![(5, 5), (6, 5)],
+            origin: NoteSpotOrigin::HeadInk,
+            track: 0,
+        };
+        let highlights = vec![Highlight {
+            audio_start: 0.0,
+            audio_end: 1.0,
+            spot: claimed.clone(),
+        }];
+        // Identity score→audio map (score_hop 1.0 s): a measure spanning
+        // score 0..4 maps linearly onto audio 0..4, so every t_at below
+        // is exact.
+        let timeline = AlignedTimeline::new(
+            vec![aligned(0.0, 0), aligned(4.0, 0)],
+            10.0,
+            44_100,
+            vec![],
+        )
+        .with_score_map((0..=10).map(|f| f as f64).collect(), 1.0);
+        let boxed = crate::strip::MeasureBox {
+            measure: 0,
+            x0: 0.0,
+            x1: 400.0,
+            score_start: 0.0,
+            score_end: 4.0,
+            band: 0,
+        };
+        let strip = SheetStrip {
+            rgba: Vec::new(),
+            width: 400,
+            height: 60,
+            measures: vec![boxed],
+            measure_runs: vec![crate::strip::MeasureRun {
+                measure: 0,
+                system: 0,
+                x0: 0.0,
+                x1: 400.0,
+            }],
+            notes: vec![Some(claimed)],
+            skipped_notes: 0,
+            ink_snapped: 0,
+            inkless_notes: 0,
+            heads_matched: 1,
+            chord_completed: 0,
+            self_proved: 0,
+            unmatched_heads: 1,
+            rejected_cores: Vec::new(),
+            objects: Vec::new(),
+            heads: vec![
+                head(100.0, 50.0, true), // claimed by the score note
+                head(250.0, 50.0, false), // the untranscribed ghost
+            ],
+            staff_rows: vec![vec![40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0]],
+        };
+        let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
+        let mut highlights = highlights;
+        let mut max_window = 1.0; // the claimed note's own span
+        SheetLayer::adopt_untimed_ghost_heads(&mut highlights, &strip, &scroll, &mut max_window);
+        assert_eq!(highlights.len(), 2, "ghost adopted: {highlights:?}");
+        let ghost = &highlights[1];
+        assert_eq!(ghost.spot.x, 250.0, "sits on the ghost head");
+        assert_eq!(ghost.spot.pixels.len(), 5, "recolors the head's exact ink");
+        // Ghost at x 250/400 of the 4-second measure, releasing at the
+        // measure's end (no next head to the right).
+        assert!((ghost.audio_start - 2.5).abs() < 1e-6, "start via scroll: {}", ghost.audio_start);
+        assert!((ghost.audio_end - 4.0).abs() < 1e-6, "release via scroll: {}", ghost.audio_end);
+        assert!((max_window - 1.5).abs() < 1e-9, "max window grows to the ghost's span");
     }
 
     #[test]

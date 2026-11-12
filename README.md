@@ -90,13 +90,15 @@ How the strip is built (`crates/sheet`):
 4. **layer** — per-frame band draw: paper over the video, ink
    recolored where notes sound, playhead line.
 
-The `strip_probe` example runs the whole sheet stage on a real PDF and
-writes annotated diagnostics (detected systems/barlines on each page,
-the assembled strip with note spots painted as squares) for eyeballing:
+The `audit_probe` example runs the whole sheet stage on a real PDF plus
+recording and prints per-measure lightability (how many notes in each
+measure become ink recolors vs. stay dark), misplacement outliers, and
+the warp path's band-edge dwell — the numbers behind "notes get
+skipped" reports:
 
 ```console
-$ cargo run -p scoreline-sheet --release --example strip_probe -- \
-    testdata/stars-were-gleaming-christmas-medley.pdf /tmp/sheet-probe \
+$ cargo run -p scoreline-sheet --release --example audit_probe -- \
+    testdata/stars-were-gleaming-christmas-medley.pdf "testdata/Winter 1.mp4" \
     --cache ~/.cache/scoreline/omr
 ```
 

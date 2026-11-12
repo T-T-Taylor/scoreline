@@ -103,6 +103,13 @@ pub struct Head {
     /// Head centre, canvas pixels.
     pub cy: f32,
     pub kind: HeadKind,
+    /// Set when the strip matcher paired this exact head to a score
+    /// note. Contrast with spot-ellipse overlap: a head may sit inside
+    /// a neighbour's half-size box (a fused-second head 8 px away rides
+    /// its mate's tall window) while remaining unclaimed — the being
+    /// claimed test downstream is "was this head matched", not "is it
+    /// near a spot".
+    pub matched: bool,
 }
 
 /// Why a filled-head erosion core did not become a head.
@@ -676,6 +683,7 @@ pub(crate) fn detect_heads_with_rejects(
             cx,
             cy,
             kind: HeadKind::Filled,
+            matched: false,
         });
     }
 
@@ -695,7 +703,30 @@ pub(crate) fn detect_heads_with_rejects(
     // post-erasure owner map) owns the head's pixels — ties, ledger
     // lines, and beams can be part of that object without
     // disqualifying the ring they touched.
-    let sealed = sealed_mask(&masks.original, &masks.weak);
+    let mut sealed = sealed_mask(&masks.original, &masks.weak);
+    // A hairline closing seals the one-or-two-pixel slit some printing
+    // leaves where a ring wall meets a stem, so the counter reads as
+    // one enclosed hole again. A 3×3 close, though, swallows any hole
+    // narrower than its kernel — precisely the lobe of a half note
+    // printed on a staff line. Whitelist-revert: remember the holes of
+    // the *unclosed* seal, run the closing, then take back every
+    // closing-added pixel that sat inside one of those holes. The
+    // closing may aid a wall, never fill an interior.
+    let pre_holes = enclosed_holes(&sealed, w, h);
+    let mut sheltered = vec![false; w * h];
+    for hole in &pre_holes {
+        for &(x, y) in &hole.pixels {
+            sheltered[y as usize * w + x as usize] = true;
+        }
+    }
+    let mut closed = sealed.clone();
+    close_hairline_gaps(&mut closed, w, h);
+    sealed = closed;
+    for (index, pixel) in sealed.iter_mut().enumerate() {
+        if *pixel && sheltered[index] {
+            *pixel = false; // closing filled a pre-existing hole; undo
+        }
+    }
     // Staff lines can cut a ring's interior in two; rejoin those
     // lobes before gating, or half notes printed on a line vanish.
     let holes = merge_line_split_holes(enclosed_holes(&sealed, w, h), &sealed, w, h, space);
@@ -770,6 +801,7 @@ pub(crate) fn detect_heads_with_rejects(
             cx,
             cy,
             kind: HeadKind::Hollow,
+            matched: false,
         });
     }
 
@@ -965,6 +997,78 @@ fn sealed_mask(ink: &[bool], weak: &[bool]) -> Vec<bool> {
         *pixel |= gray;
     }
     sealed
+}
+
+/// Binary closing with a 3×3 square, additions only: dilation fills
+/// every white pixel that has an ink neighbour, erosion then takes
+/// back every pixel it grew unless its whole neighbourhood stayed
+/// ink — a slit one or two pixels wide between two ink masses seals,
+/// while open paper and outlines never shrink. The result is a
+/// strict superset of the input (closing is extensive), so hole
+/// finding sees exactly the holes it saw before plus counters whose
+/// only leak was a hairline slit. Callers that must not let the
+/// closing swallow an existing small hole use a whitelist-revert
+/// (seal the slit, then undo any closing-added pixel inside a hole
+/// the unclosed mask already had).
+fn close_hairline_gaps(ink: &mut [bool], w: usize, h: usize) {
+    let mut grown = ink.to_vec();
+    for y in 0..h {
+        for x in 0..w {
+            let index = y * w + x;
+            if ink[index] {
+                continue;
+            }
+            let mut near = false;
+            'scan: for dy in -1_i32..=1 {
+                for dx in -1_i32..=1 {
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx < 0
+                        || ny < 0
+                        || nx >= w as i32
+                        || ny >= h as i32
+                        || !ink[(ny as usize) * w + nx as usize]
+                    {
+                        continue;
+                    }
+                    near = true;
+                    break 'scan;
+                }
+            }
+            if near {
+                grown[index] = true;
+            }
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let index = y * w + x;
+            if !grown[index] || ink[index] {
+                continue;
+            }
+            let mut solid = true;
+            for dy in -1_i32..=1 {
+                for dx in -1_i32..=1 {
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        solid = false;
+                        break;
+                    }
+                    if !grown[(ny as usize) * w + nx as usize] {
+                        solid = false;
+                        break;
+                    }
+                }
+                if !solid {
+                    break;
+                }
+            }
+            if solid {
+                ink[index] = true;
+            }
+        }
+    }
 }
 
 /// White regions the border-connected flood cannot reach: holes

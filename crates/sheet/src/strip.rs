@@ -337,6 +337,15 @@ const CHORD_WINDOW_SPACES: f32 = 1.2;
 const CHORD_GUARD_Y_SPACES: f32 = 3.5;
 const CHORD_HALF_WIDTH_SPACES: f32 = 0.95;
 const CHORD_HALF_HEIGHT_SPACES: f32 = 0.8;
+/// How far the force-gather's erase window extends past the head-scale
+/// ellipse, in staff spaces. A hollow notehead printed on a staff line
+/// has its interior split by the line, and a stem often flanks it —
+/// both are long ink runs that must be stripped before the shape gate
+/// can see the ring, and the erasure only counts a run as a line once
+/// it exceeds [`ink::LINE_RUN_WIDTH_SPACES`]·space. The mask is
+/// gathered over a window padded past the ellipse so those runs cross
+/// the threshold even when the object sits at the window's centre.
+const CHORD_FORCE_ERASE_PAD_SPACES: f32 = 1.2;
 
 /// Off-column chord members re-anchor, in staff spaces past the
 /// chord's printed column. A member whose spot proved ink this far
@@ -558,7 +567,34 @@ pub fn build_strip_with(
                     let up_to = (staff_row - TEXT_SCAN_SPACES_BELOW_STAFF * space)
                         .max(0.0)
                         .round() as u32;
-                    erase_text_lines(&mut band_rows, scaled_width, band_height, up_to);
+                    erase_text_lines(
+                        &mut band_rows,
+                        scaled_width,
+                        band_height,
+                        0,
+                        up_to,
+                        TEXT_RUNS_PER_ROW,
+                        TEXT_SPAN_FRACTION,
+                    );
+                }
+                // Page-bottom furniture that prints INSIDE the margin —
+                // a copyright and website footer sits a few spaces
+                // under the last system's staff, closer than the page
+                // edge whose rows the zone erase already whites. Only
+                // the page's last system has furniture below it.
+                if system_index + 1 == systems.len() {
+                    let staff_row = (staff_bottom - y0 as f32) * sy;
+                    let from = (staff_row + TEXT_SCAN_SPACES_BELOW_STAFF * space)
+                        .round() as u32;
+                    erase_text_lines(
+                        &mut band_rows,
+                        scaled_width,
+                        band_height,
+                        from,
+                        band_height,
+                        TEXT_FOOTER_RUNS_PER_ROW,
+                        TEXT_FOOTER_SPAN_FRACTION,
+                    );
                 }
             }
             let resized =
@@ -1124,6 +1160,14 @@ pub fn build_strip_with(
             note_matched[ni] = true;
             let note_index = note_indices[ni];
             let head = &band_heads[hj];
+            // The matched head is a clone (sorted/clustered) of an
+            // original in `heads_per_band`; flag the original so the
+            // layer's adoption passes can tell "matched to a note"
+            // from merely "sits inside a spot's ellipse" (fused-second
+            // chord heads ride each other's tall windows).
+            if let Some(pos) = heads_per_band[band].iter().position(|h| h == head) {
+                heads_per_band[band][pos].matched = true;
+            }
             let (min_x, min_y) = head
                 .pixels
                 .iter()
@@ -1370,7 +1414,7 @@ pub fn build_strip_with(
                 continue;
             }
             let band = note_band[index];
-            let completed = snap_spot_to_ink(
+            let snap_hit = snap_spot_to_ink(
                 &canvas,
                 mate_x,
                 py,
@@ -1378,9 +1422,24 @@ pub fn build_strip_with(
                 &placement_staff_rows[band],
                 header_zone[band],
                 CHORD_WINDOW,
-            )
-            .filter(|spot| !spot.pixels.is_empty())
-            .unwrap_or_else(|| chord_force_ink(&canvas, mate_x, py, space));
+            );
+            // A snap that came back on the *mate's own head* — the
+            // nearest detection-grade head *is* the anchor, usually
+            // because the member's own head printed but failed
+            // detection (a hollow ring a staff line splits, a head
+            // fused into its mate's component) — would re-ride the
+            // mate and leave the member dark. The mate's x with the
+            // member's predicted pitch row is where the member's own
+            // ink prints; force it straight off the canvas instead.
+            let snap_rode_mate = snap_hit.as_ref().is_none_or(|spot| {
+                (spot.x - mate_x).abs() <= space * 0.4
+                    && (spot.y - mate_y).abs() <= space * 0.6
+            });
+            let completed = if snap_rode_mate {
+                chord_force_ink(&canvas, mate_x, py, space)
+            } else {
+                snap_hit.expect("snap_rode_mate implies a snap hit")
+            };
             if completed.pixels.is_empty() {
                 continue;
             }
@@ -1437,6 +1496,64 @@ pub fn build_strip_with(
             track,
         });
         self_proved += 1;
+    }
+
+    // Consumed-head tagging. A snapped, chord-completed,
+    // or self-proven note rides one specific detected head's ink — the
+    // snap pass re-detects that head and clones its pixels, completion
+    // gathers its ink whole, self-proof gathers a head-shaped blob at
+    // the prediction — while the DP assignment never paired that head
+    // (its note lost the monotone race or never placed). Left untagged,
+    // the layer's orphan/ghost adoption would hand the head a second,
+    // scroll-derived window and double-light ink a note already owns.
+    // The DP's `matched` flag says "paired to a note"; these heads are
+    // equally owned — the spot's ellipse carries their centre and its
+    // pixels contain the head's. HeadInk spots are deliberately not
+    // ownership: a fused-second head rides its mate's tall HeadInk
+    // window while remaining a real printed note the orphan pass must
+    // still see (the medley's final chord). Only ink-minting passes
+    // that took another head's exact pixels count.
+    if !notes.is_empty() {
+        let consumed: Vec<ConsumedInk> =
+            notes
+                .iter()
+                .flatten()
+                .filter(|spot| {
+                    matches!(
+                        spot.origin,
+                        NoteSpotOrigin::SnappedInk
+                            | NoteSpotOrigin::ChordInk
+                            | NoteSpotOrigin::ProvenInk
+                    )
+                })
+                .map(|spot| {
+                    (
+                        spot.x,
+                        spot.y,
+                        spot.half_w,
+                        spot.half_h,
+                        spot.pixels.iter().copied().collect(),
+                    )
+                })
+                .collect();
+        if !consumed.is_empty() {
+            for band_heads in &mut heads_per_band {
+                for head in band_heads.iter_mut() {
+                    if head.matched {
+                        continue;
+                    }
+                    let owned = consumed.iter().any(|(sx, sy, hw, hh, ink)| {
+                        let dx = (sx - head.cx) / hw.max(1.0);
+                        let dy = (sy - head.cy) / hh.max(1.0);
+                        dx * dx + dy * dy <= 1.0 && head.pixels.iter().all(|p| ink.contains(p))
+                    });
+                    if owned {
+                        head.matched = true;
+                        unmatched_heads -= 1;
+                    }
+                }
+            }
+        }
     }
 
     let mut heads: Vec<Head> = heads_per_band.into_iter().flatten().collect();
@@ -1960,6 +2077,19 @@ struct SnappedSpot {
     pixels: Vec<(i32, i32)>,
 }
 
+/// One ink-minting spot standing in for ownership: its centre, its
+/// recolor box, and the set of pixels it paints — what consumed-head
+/// tagging compares against unclaimed heads. A spot that carries a
+/// head's centre inside its ellipse and its whole pixel set has taken
+/// that head's ink; the head is a note's, not an orphan's.
+type ConsumedInk = (
+    f32,
+    f32,
+    f32,
+    f32,
+    std::collections::HashSet<(i32, i32)>,
+);
+
 /// The snap window's reach around its target, in staff spaces: right
 /// of the target x and each way of the target y (left is always
 /// [`SNAP_WINDOW_LEFT_SPACES`]). The snap pass uses the full reach;
@@ -2080,15 +2210,25 @@ fn snap_spot_to_ink(
 /// accidental) returns empty pixels and the caller keeps the
 /// prediction box — the member stays dark rather than recoloring
 /// notation that is not a notehead.
+///
+/// The gather runs over a window padded past the ellipse, and long
+/// runs of ink — staff lines, stems, beams — are erased from it
+/// first. A solid head prints as an ink blob and survives untouched;
+/// a hollow head prints as a thin ring that staff lines pass straight
+/// through, so without the erasure the line's long run widens the
+/// ring's box and fails the very shape gate that keeps beams dark. A
+/// head printed directly on a line therefore needs the line gone
+/// before its walls can read as a ring.
 fn chord_force_ink(canvas: &RgbaImage, x: f32, y: f32, space: f32) -> SnappedSpot {
     let half_w = space * CHORD_HALF_WIDTH_SPACES;
     let half_h = space * CHORD_HALF_HEIGHT_SPACES;
     let width = i64::from(canvas.width());
     let height = i64::from(canvas.height());
-    let wx0 = ((x - half_w).floor() as i64).clamp(0, width);
-    let wx1 = ((x + half_w).ceil() as i64).clamp(wx0, width);
-    let wy0 = ((y - half_h).floor() as i64).clamp(0, height);
-    let wy1 = ((y + half_h).ceil() as i64).clamp(wy0, height);
+    let pad = space * CHORD_FORCE_ERASE_PAD_SPACES;
+    let wx0 = ((x - half_w - pad).floor() as i64).clamp(0, width);
+    let wx1 = ((x + half_w + pad).ceil() as i64).clamp(0, width);
+    let wy0 = ((y - half_h - pad).floor() as i64).clamp(0, height);
+    let wy1 = ((y + half_h + pad).ceil() as i64).clamp(0, height);
     let mut pixels = Vec::new();
     if wx1 > wx0 && wy1 > wy0 {
         // Ink by the weak threshold's own lights: strict ink and the
@@ -2101,15 +2241,21 @@ fn chord_force_ink(canvas: &RgbaImage, x: f32, y: f32, space: f32) -> SnappedSpo
             (wx1 - wx0) as u32,
             (wy1 - wy0) as u32,
         );
-        let stride = (wx1 - wx0) as usize;
+        let ww = (wx1 - wx0) as usize;
+        let hh = (wy1 - wy0) as usize;
+        let mut grounds = Vec::with_capacity(strict.len());
+        for (&ink, &gray) in strict.iter().zip(&weak) {
+            grounds.push(ink || gray);
+        }
+        ink::erase_line_runs(&mut grounds, ww, hh, space);
         let centre_x = x - wx0 as f32;
         let centre_y = y - wy0 as f32;
         for ly in 0..wy1 - wy0 {
             for lx in 0..wx1 - wx0 {
                 let dx = (lx as f32 + 0.5 - centre_x) / half_w;
                 let dy = (ly as f32 + 0.5 - centre_y) / half_h;
-                let index = ly as usize * stride + lx as usize;
-                if dx * dx + dy * dy <= 1.0 && (strict[index] || weak[index]) {
+                let index = ly as usize * ww + lx as usize;
+                if dx * dx + dy * dy <= 1.0 && grounds[index] {
                     pixels.push(((wx0 + lx) as i32, (wy0 + ly) as i32));
                 }
             }
@@ -2135,7 +2281,8 @@ fn chord_force_ink(canvas: &RgbaImage, x: f32, y: f32, space: f32) -> SnappedSpo
 
 /// Shape gate for forced recolor ink: does the gathered ink have a
 /// notehead's proportions? A head is a ~1.3 × 1.0 staff-space slanted
-/// blob; a beam is a thin diagonal, a stem a narrow column, a ledger
+/// blob (filled) or the thin ring walls of an open note, and both are
+/// lit; a beam is a thin diagonal, a stem a narrow column, a ledger
 /// line a long low bar, an accidental a narrow stroke — each fails at
 /// least one bound, and lighting any of them is the "coloring things
 /// that are not notes" defect. Chord completion vouches for a
@@ -2154,11 +2301,41 @@ fn head_ink_shape(pixels: &[(i32, i32)], space: f32) -> bool {
     }
     let width = (max_x - min_x + 1) as f32 / space;
     let height = (max_y - min_y + 1) as f32 / space;
+    if width < 0.55 || width > 1.9 || height < 0.45 || height > 1.5 {
+        return false;
+    }
     // Ink bulk within the bounding box: heads are solid blobs, thin
-    // strokes (beams, lines, stems) fill little of theirs.
+    // strokes (beams, lines, stems) fill little of theirs — but a
+    // hollow ring fills only its walls, so bulk alone cannot separate
+    // a head from the ink that merely fences an empty middle.
     let fill = pixels.len() as f32
         / ((max_x - min_x + 1) as f32 * (max_y - min_y + 1) as f32);
-    width >= 0.7 && height >= 0.5 && fill >= 0.45
+    if fill < 0.22 || fill > 0.95 {
+        return false;
+    }
+    // Where does the ink sit? A filled head carries most of it across
+    // the box's middle; a ring carries almost none there, its walls
+    // hugging the perimeter. That split is what tells a real head from
+    // sparse strokes that happen to fit a head-scale box: an
+    // accidental fills its middle with strokes (neither solid nor
+    // hollow), a beam's diagonal crosses it, and both stay dark. The
+    // hollow branch needs a near-empty centre, not merely a thin one:
+    // a beam's diagonal fills a good quarter of the centre box, where
+    // a ring's hollow interior stays blank to antialiasing debris.
+    let box_w = max_x - min_x + 1;
+    let box_h = max_y - min_y + 1;
+    let cx0 = min_x + box_w / 4;
+    let cx1 = max_x - box_w / 4;
+    let cy0 = min_y + box_h / 4;
+    let cy1 = max_y - box_h / 4;
+    let centre_area = (cx1 - cx0 + 1).max(1) * (cy1 - cy0 + 1).max(1);
+    let centre_ink = pixels
+        .iter()
+        .filter(|&&(px, py)| px >= cx0 && px <= cx1 && py >= cy0 && py <= cy1)
+        .count() as f32;
+    let centre_fill = centre_ink / centre_area as f32;
+    (fill >= 0.42 && centre_fill >= 0.5)
+        || (fill <= 0.62 && centre_fill <= 0.2)
 }
 
 /// Crops a horizontal band of rows out of a page image.
@@ -2188,19 +2365,42 @@ const TEXT_RUNS_PER_ROW: u32 = 14;
 /// fermatas (the notation that does sit this high) stay under a few
 /// percent; text runs wide.
 const TEXT_SPAN_FRACTION: f32 = 0.10;
-/// Text lines are scanned only above this many spaces from the staff:
-/// everything below is notation territory (beams top out ~4 spaces up,
-/// and a chopped beam is far worse than a stray credit).
+/// Pages' bottom footers print deep into the crop margin — 4-5 spaces
+/// below the last staff, past where any notation reaches — so the
+/// footer scan can take a word or a tight URL as text: fewer runs and
+/// a smaller share of the band's width suffice.
+const TEXT_FOOTER_RUNS_PER_ROW: u32 = 7;
+/// Fraction of the band's width a page-bottom footer line must span. A
+/// right-aligned website URL covers a tenth of a page; a fragile
+/// notation group (a slur, a pedal mark) that somehow printed this
+/// deep stays under it.
+const TEXT_FOOTER_SPAN_FRACTION: f32 = 0.03;
+/// Text lines are scanned only above/below this many spaces from the
+/// staff: everything closer is notation territory (beams top out ~4
+/// spaces up, ledger clusters reach a few spaces down, and a chopped
+/// beam is far worse than a stray credit).
 const TEXT_SCAN_SPACES_BELOW_STAFF: f32 = 3.8;
 
-/// Erases text-like row groups from the top margin of a band canvas:
-/// consecutive rows (gaps ≤ 2) with ≥ [`TEXT_RUNS_PER_ROW`] dark runs
-/// per row spanning ≥ [`TEXT_SPAN_FRACTION`] of the band's width, in
-/// rows 0..`up_to`. This is what removes arranger credits and other
+/// Erases text-like row groups from a row range of a band canvas:
+/// consecutive rows (gaps ≤ 2) with ≥ `min_runs` dark runs per row
+/// spanning ≥ `TEXT_SPAN_FRACTION` of the band's width, in rows
+/// `from..to`. This is what removes arranger credits and other
 /// page-top furniture that prints inside the crop margin — closer to
-/// the staff than the title, but higher than any notation reaches.
-fn erase_text_lines(rows: &mut [u8], width: u32, height: u32, up_to: u32) {
-    let up_to = (up_to as usize).min(height as usize);
+/// the staff than the title, but higher than any notation reaches —
+/// and, in the rows below a page's last staff, the page-bottom
+/// copyright and website footers that print inside the margin.
+fn erase_text_lines(
+    rows: &mut [u8],
+    width: u32,
+    height: u32,
+    from: u32,
+    to: u32,
+    min_runs: u32,
+    span_fraction: f32,
+) {
+    let height = height as usize;
+    let from = (from as usize).min(height);
+    let to = (to as usize).min(height).max(from);
     let span = width as usize * 4;
     let width = width as usize;
     let dark_runs = |rows: &[u8], row: usize| -> (u32, i32, i32) {
@@ -2232,20 +2432,25 @@ fn erase_text_lines(rows: &mut [u8], width: u32, height: u32, up_to: u32) {
     let flush = |group: &mut Option<(usize, usize, i32, i32)>, rows: &mut [u8]| {
         if let Some((start, end, min_col, max_col)) = group.take() {
             let wide = max_col >= 0
-                && (max_col - min_col) as f32 >= TEXT_SPAN_FRACTION * width as f32;
+                && (max_col - min_col) as f32 >= span_fraction * width as f32;
             if wide {
-                // +2 rows catches the line's antialiased fringe and
-                // descenders — always blank in the margin.
-                for row in start..(end + 2).min(height as usize - 1) {
+                // ±2 rows catches the line's antialiased fringe, the
+                // ascenders above it, and its descenders below — all
+                // blank margin around a furniture line, separate from
+                // the staff's own notation by the scan's gap, so the
+                // overshoot can only touch the frame.
+                let begin = start.saturating_sub(2);
+                let limit = (end + 2).min(height);
+                for row in begin..limit {
                     let base = row * span;
                     rows[base..base + span].fill(255);
                 }
             }
         }
     };
-    for row in 0..up_to {
+    for row in from..to {
         let (runs, min_col, max_col) = dark_runs(rows, row);
-        let texty = runs >= TEXT_RUNS_PER_ROW;
+        let texty = runs >= min_runs;
         match (&mut group, texty) {
             (Some(state), true) => {
                 state.1 = row;
@@ -2534,7 +2739,10 @@ mod tests {
         assert!((spot.y - strip.heads[0].cy).abs() < 2.0);
         assert!(!spot.pixels.is_empty(), "snap carries the head's pixels");
         assert_eq!(strip.heads_matched, 0);
-        assert_eq!(strip.unmatched_heads, 1);
+        assert_eq!(
+            strip.unmatched_heads, 0,
+            "the snapped head is claimed (tagged matched), not an orphan"
+        );
     }
 
     #[test]
