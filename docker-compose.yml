@@ -1,0 +1,96 @@
+# Scoreline web stack on one VPS. `docker compose up -d --build` brings
+# up Postgres, the API, and the render worker. Caddy (TLS + reverse
+# proxy) is behind a profile — enable with `--profile caddy` once a
+# domain is attached.
+#
+# Copy .env.example → .env and set SCORELINE_API_KEY + (for caddy)
+# SCORELINE_DOMAIN.
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-scoreline}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      POSTGRES_DB: ${POSTGRES_DB:-scoreline}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-scoreline}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  api:
+    build: .
+    restart: unless-stopped
+    command: api
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SCORELINE_DATABASE_URL: postgres://${POSTGRES_USER:-scoreline}:${POSTGRES_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-scoreline}
+      SCORELINE_DATA_DIR: /data
+      SCORELINE_API_KEY: ${SCORELINE_API_KEY:-change-me}
+      SCORELINE_SESSION_SECRET: ${SCORELINE_SESSION_SECRET:?set SCORELINE_SESSION_SECRET (32+ bytes)}
+      SCORELINE_HTTP_ADDR: 0.0.0.0:8080
+      # Behind Caddy (TLS), cookies get the Secure flag:
+      SCORELINE_COOKIE_SECURE: ${SCORELINE_COOKIE_SECURE:-false}
+      # Never enable in production:
+      SCORELINE_AUTH_DEV: ${SCORELINE_AUTH_DEV:-false}
+      # GoHighLevel marketplace app — set these to activate GHL login:
+      GHL_CLIENT_ID: ${GHL_CLIENT_ID:-}
+      GHL_CLIENT_SECRET: ${GHL_CLIENT_SECRET:-}
+      GHL_REDIRECT_URI: ${GHL_REDIRECT_URI:-https://${SCORELINE_DOMAIN:-app.scoreline.local}/api/auth/callback/gohighlevel}
+      SCORELINE_APP_URL: ${SCORELINE_APP_URL:-https://${SCORELINE_DOMAIN:-app.scoreline.local}}
+    volumes:
+      - data:/data
+    ports:
+      - "${SCORELINE_HTTP_PORT:-8080}:8080"
+
+  worker:
+    build: .
+    restart: unless-stopped
+    command: worker
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SCORELINE_DATABASE_URL: postgres://${POSTGRES_USER:-scoreline}:${POSTGRES_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-scoreline}
+      SCORELINE_DATA_DIR: /data
+      SCORELINE_PDFIUM_LIB: /opt/pdfium/libpdfium.so
+    volumes:
+      - data:/data
+    # GPU passthrough for a GPU VPS (otherwise lavapipe renders the
+    # falling style in software): uncomment for an NVIDIA host.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  # TLS reverse proxy; join it with `docker compose --profile caddy up -d`.
+  caddy:
+    image: caddy:2
+    profiles: ["caddy"]
+    restart: unless-stopped
+    depends_on:
+      - api
+    environment:
+      SCORELINE_DOMAIN: ${SCORELINE_DOMAIN:?set SCORELINE_DOMAIN for TLS}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  pgdata:
+  data:
+  caddy_data:
+  caddy_config:

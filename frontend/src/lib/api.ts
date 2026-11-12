@@ -1,0 +1,321 @@
+// The web API client, replacing the Tauri bridge (`export.ts` used
+// `invoke`/`listen`). Types mirror the backend's serde shapes
+// (crates/service + scoreline-export) — keep them in sync.
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+/** One render's typed phase event, exactly as scoreline-export emits it. */
+export type ProgressBody =
+  | string
+  | {
+      Transcribed?: { notes: number; score_seconds: number };
+      Extracted?: { sample_rate: number; seconds: number; frames: number; hop_ms: number };
+      Aligned?: { confidence: number };
+      ComposeStarted?: { sheet: boolean };
+      Composed?: { frames: number; seconds: number; size: [number, number] };
+      [key: string]: unknown;
+    };
+
+export interface Project {
+  id: string;
+  tenant_id: string;
+  name: string;
+  created_at: string;
+}
+
+export interface Asset {
+  id: string;
+  tenant_id: string;
+  project_id: string;
+  kind: "score" | "recording";
+  storage_key: string;
+  original_name: string;
+  size_bytes: number;
+  created_at: string;
+}
+
+export type RenderStatus =
+  | "queued"
+  | "running"
+  | "cancelling"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface Render {
+  id: string;
+  tenant_id: string;
+  project_id: string;
+  score_asset_id: string;
+  recording_asset_id: string;
+  style: string;
+  theme_json: string | null;
+  band_json: string | null;
+  start_sec: number | null;
+  end_sec: number | null;
+  opacity: number | null;
+  status: RenderStatus;
+  progress_json: string | null;
+  error: string | null;
+  result_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RenderInput {
+  score_asset_id: string;
+  recording_asset_id: string;
+  style?: "sheet" | "falling";
+  theme?: unknown;
+  start_sec?: number;
+  end_sec?: number;
+  band?: { x: number; y: number; width: number; height: number };
+  opacity?: number;
+}
+
+export interface Me {
+  auth: "ghl" | "dev";
+  user: { id: string; name: string; email: string | null };
+  tenant: { id: string; name: string };
+}
+
+/** One `progress` SSE message: `{"id":N,"payload":<ProgressBody>}`. */
+export interface SseProgressMessage {
+  id: number;
+  payload: string | Record<string, unknown>;
+}
+
+// ---------------------------------------------------------------------------
+// Transport
+// ---------------------------------------------------------------------------
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(path, init);
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    try {
+      const body = await res.json();
+      if (typeof body?.error === "string") message = body.error;
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new Error(message);
+  }
+  return (await res.json()) as T;
+}
+
+const JSON_HEADERS = { "Content-Type": "application/json" };
+
+// ---------------------------------------------------------------------------
+// Auth
+// ---------------------------------------------------------------------------
+
+/** Current session, or null when logged out / the API is unreachable. */
+export async function me(): Promise<Me | null> {
+  try {
+    return await request<Me>("/api/auth/me");
+  } catch {
+    return null;
+  }
+}
+
+/** The GHL Marketplace authorize URL to navigate the browser to. */
+export async function ghlLoginUrl(): Promise<string> {
+  const body = await request<{ url: string }>("/api/auth/login");
+  return body.url;
+}
+
+/** Non-GHL dev login (only functional when SCORELINE_AUTH_DEV=true). */
+export async function devLogin(): Promise<void> {
+  await request("/api/auth/dev", { method: "POST" });
+}
+
+export async function logout(): Promise<void> {
+  await request("/api/auth/logout", { method: "POST" });
+}
+
+// ---------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------
+
+export function listProjects(): Promise<Project[]> {
+  return request<Project[]>("/api/projects");
+}
+
+export function createProject(name: string): Promise<Project> {
+  return request<Project>("/api/projects", {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ name }),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Assets
+// ---------------------------------------------------------------------------
+
+export function listAssets(projectId: string): Promise<Asset[]> {
+  return request<Asset[]>(`/api/projects/${projectId}/assets`);
+}
+
+export function uploadAsset(
+  projectId: string,
+  file: File,
+  kind: "score" | "recording",
+): Promise<Asset> {
+  const form = new FormData();
+  form.append("kind", kind);
+  form.append("file", file);
+  return request<Asset>(`/api/projects/${projectId}/assets`, {
+    method: "POST",
+    body: form,
+  });
+}
+
+export function assetFileUrl(assetId: string): string {
+  return `/api/assets/${assetId}/file`;
+}
+
+// ---------------------------------------------------------------------------
+// Renders
+// ---------------------------------------------------------------------------
+
+export function createRender(projectId: string, input: RenderInput): Promise<Render> {
+  return request<Render>(`/api/projects/${projectId}/renders`, {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify(input),
+  });
+}
+
+export function listRenders(projectId: string): Promise<Render[]> {
+  return request<Render[]>(`/api/projects/${projectId}/renders`);
+}
+
+export function cancelRender(projectId: string, renderId: string): Promise<Render> {
+  return request<Render>(`/api/projects/${projectId}/renders/${renderId}/cancel`, {
+    method: "POST",
+  });
+}
+
+export function outputUrl(projectId: string, renderId: string): string {
+  return `/api/projects/${projectId}/renders/${renderId}/output`;
+}
+
+// ---------------------------------------------------------------------------
+// SSE
+// ---------------------------------------------------------------------------
+
+/** Subscribes to a render's typed progress stream; returns the source
+ * so callers can close it. Auto-closes when the terminal `status`
+ * event arrives. */
+export function openRenderStream(
+  projectId: string,
+  renderId: string,
+  onProgress: (message: SseProgressMessage) => void,
+  onStatus: (render: Render) => void,
+): EventSource {
+  const source = new EventSource(`/api/projects/${projectId}/renders/${renderId}/events`);
+  source.addEventListener("progress", (event) => {
+    try {
+      const message = JSON.parse((event as MessageEvent).data) as SseProgressMessage;
+      onProgress(message);
+    } catch {
+      /* malformed frame — skip */
+    }
+  });
+  source.addEventListener("status", (event) => {
+    try {
+      const render = JSON.parse((event as MessageEvent).data) as Render;
+      onStatus(render);
+    } finally {
+      source.close();
+    }
+  });
+  return source;
+}
+
+// ---------------------------------------------------------------------------
+// Presentation helpers
+// ---------------------------------------------------------------------------
+
+export function isTerminal(status: RenderStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+/** Renders a live or stored progress payload as a short human line. */
+export function describeProgress(payload: string | Record<string, unknown>): string {
+  if (typeof payload === "string") {
+    switch (payload) {
+      case "TranscribeStarted":
+        return "transcribing sheet music…";
+      case "ExtractStarted":
+        return "extracting audio features…";
+      case "AlignStarted":
+        return "aligning score to recording…";
+      default:
+        return payload;
+    }
+  }
+  if (payload.Transcribed) {
+    const t = payload.Transcribed as { notes: number; score_seconds: number };
+    return `score: ${t.notes} notes, ${t.score_seconds.toFixed(1)}s`;
+  }
+  if (payload.Extracted) {
+    const e = payload.Extracted as { sample_rate: number; seconds: number; frames: number; hop_ms: number };
+    return `audio: ${e.sample_rate} Hz, ${e.seconds.toFixed(1)}s, ${e.frames} frames`;
+  }
+  if (payload.Aligned) {
+    const a = payload.Aligned as { confidence: number };
+    return `aligned (confidence ${a.confidence.toFixed(3)})`;
+  }
+  if (payload.ComposeStarted) {
+    return "composing…";
+  }
+  if (payload.Composed) {
+    const c = payload.Composed as { frames: number; seconds: number; size: [number, number] };
+    return `composed: ${c.seconds.toFixed(1)}s, ${c.size[0]}×${c.size[1]}`;
+  }
+  return JSON.stringify(payload);
+}
+
+/** Best single-line summary of a render's current state. */
+export function describeRender(render: Render): string {
+  if (render.progress_json && render.status !== "queued" && render.status !== "cancelling") {
+    try {
+      return describeProgress(JSON.parse(render.progress_json));
+    } catch {
+      /* fall through to status text */
+    }
+  }
+  switch (render.status) {
+    case "queued":
+      return "queued";
+    case "running":
+      return "rendering…";
+    case "cancelling":
+      return "cancelling…";
+    case "completed":
+      return "completed";
+    case "failed":
+      return `failed: ${render.error ?? "unknown error"}`;
+    case "cancelled":
+      return "cancelled";
+  }
+}
+
+/** Human-readable byte count (e.g. `12.4 MB`). */
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB"];
+  let value = bytes;
+  let unit = "B";
+  for (const candidate of units) {
+    value /= 1024;
+    unit = candidate;
+    if (value < 1024) break;
+  }
+  return `${value.toFixed(value < 10 ? 1 : 0)} ${unit}`;
+}

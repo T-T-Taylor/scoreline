@@ -1,0 +1,112 @@
+//! Postgres connection + schema bootstrap. The schema is created with
+//! plain `CREATE TABLE IF NOT EXISTS` statements at startup (no
+//! migration framework yet; one migration file will replace this when
+//! the schema lands in review).
+
+use sqlx::postgres::{PgPool, PgPoolOptions};
+
+/// The single Phase-1 tenant every row hangs off, until GHL OAuth
+/// (Phase 2) maps each `location_id` to its own tenant row.
+pub const LOCAL_TENANT: &str = "local";
+
+/// The statements run once per process start, in order.
+const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS tenants (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )",
+    "CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        ghl_user_id TEXT,
+        email TEXT,
+        name TEXT,
+        last_login_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )",
+    "CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )",
+    "CREATE TABLE IF NOT EXISTS assets (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        storage_key TEXT NOT NULL,
+        original_name TEXT NOT NULL,
+        size_bytes BIGINT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )",
+    // A render is an export job instance. `status` doubles as the
+    // queue: queued → running → completed | failed | cancelled, with
+    // `cancelling` flagged between a running job's phase boundaries.
+    "CREATE TABLE IF NOT EXISTS renders (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        score_asset_id TEXT NOT NULL,
+        recording_asset_id TEXT NOT NULL,
+        style TEXT NOT NULL DEFAULT 'sheet',
+        theme_json TEXT,
+        band_json TEXT,
+        start_sec DOUBLE PRECISION,
+        end_sec DOUBLE PRECISION,
+        opacity DOUBLE PRECISION,
+        status TEXT NOT NULL DEFAULT 'queued',
+        progress_json TEXT,
+        error TEXT,
+        result_key TEXT,
+        claimed_at TIMESTAMPTZ,
+        worker_id TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )",
+    "CREATE INDEX IF NOT EXISTS renders_status_idx ON renders (status, created_at)",
+    "CREATE TABLE IF NOT EXISTS render_events (
+        id BIGSERIAL PRIMARY KEY,
+        render_id TEXT NOT NULL REFERENCES renders(id) ON DELETE CASCADE,
+        payload TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )",
+    "CREATE INDEX IF NOT EXISTS render_events_render_idx ON render_events (render_id, id)",
+    // Phase 2 additions (idempotent on databases created by Phase 1):
+    // GHL OAuth token storage per tenant, and a unique key on the
+    // GHL user id (partial so the NULL-id dev user can coexist).
+    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS ghl_access_token TEXT",
+    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS ghl_refresh_token TEXT",
+    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS ghl_expires_at TIMESTAMPTZ",
+    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active'",
+    "CREATE UNIQUE INDEX IF NOT EXISTS users_ghl_user_id_key ON users (ghl_user_id) WHERE ghl_user_id IS NOT NULL",
+];
+
+/// Connects and ensures the schema exists, seeding the Phase-1 tenant.
+///
+/// Bootstrap runs inside a transaction behind a Postgres advisory lock
+/// so API and worker can start at the same time — `CREATE INDEX IF NOT
+/// EXISTS` alone is still racy against a concurrently-creating peer
+/// (`duplicate key ... pg_class_relname_nsp_index`).
+pub async fn connect(database_url: &str) -> anyhow::Result<PgPool> {
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(database_url)
+        .await?;
+    let mut tx = pool.begin().await?;
+    // Arbitrary but fixed key for "scoreline schema bootstrap".
+    sqlx::query("SELECT pg_advisory_xact_lock(837005)")
+        .execute(&mut *tx)
+        .await?;
+    for statement in SCHEMA {
+        sqlx::query(statement).execute(&mut *tx).await?;
+    }
+    sqlx::query("INSERT INTO tenants (id, name, status) VALUES ($1, $2, 'active') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name")
+        .bind(LOCAL_TENANT)
+        .bind("Phase 1 — single shared tenant (pre-GHL OAuth)")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(pool)
+}

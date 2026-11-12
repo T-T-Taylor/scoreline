@@ -3,11 +3,16 @@
      accents matching the render themes. */
   --paper: #f7f5ee;
   --stage: #101215;
+  --panel: #171a1f;
+  --panel-edge: #262b33;
   --ink: #26221c;
+  --text: #dce2ea;
+  --muted: #8b94a1;
   --accent-mint: #5dd39e;
   --accent-sky: #6ec1e4;
+  --danger: #ef6f6c;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-  color: var(--ink);
+  color: var(--text);
   background: var(--stage);
 }
 
@@ -18,6 +23,373 @@
 
 body {
   min-height: 100vh;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+.primary {
+  background: var(--accent-mint);
+  color: #0b1410;
+  border: none;
+  border-radius: 8px;
+  padding: 0.55rem 1rem;
+  font-weight: 600;
+}
+
+.primary:disabled,
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ghost {
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--panel-edge);
+  border-radius: 8px;
+  padding: 0.55rem 1rem;
+}
+
+.small {
+  padding: 0.3rem 0.6rem;
+  font-size: 0.85rem;
+}
+
+input[type="text"],
+input[type="number"],
+select {
+  background: var(--panel);
+  border: 1px solid var(--panel-edge);
+  border-radius: 8px;
+  padding: 0.5rem 0.6rem;
+  color: var(--text);
+}
+
+a.primary {
+  text-decoration: none;
+  display: inline-block;
+}
+
+/* ---- login --------------------------------------------------------- */
+
+.login {
+  min-height: 100vh;
   display: grid;
   place-items: center;
+}
+
+.login-card {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  align-items: stretch;
+  width: min(24rem, 90vw);
+}
+
+.login-card h1 {
+  font-size: 2rem;
+  letter-spacing: -0.03em;
+}
+
+.tagline {
+  color: var(--muted);
+  margin-bottom: 0.5rem;
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 0.85rem;
+  line-height: 1.5;
+}
+
+.error {
+  color: var(--danger);
+  font-size: 0.9rem;
+}
+
+/* ---- app shell ------------------------------------------------------ */
+
+.shell {
+  min-height: 100vh;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.8rem 1.2rem;
+  border-bottom: 1px solid var(--panel-edge);
+  background: var(--panel);
+}
+
+.topbar strong {
+  margin-right: auto;
+}
+
+.who {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.dev-badge {
+  color: var(--accent-sky);
+  font-style: normal;
+  border: 1px solid var(--accent-sky);
+  border-radius: 999px;
+  padding: 0 0.4rem;
+  font-size: 0.7rem;
+  margin-left: 0.3rem;
+}
+
+.content {
+  max-width: 54rem;
+  margin: 0 auto;
+  padding: 1.2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1.2rem;
+}
+
+.card {
+  background: var(--panel);
+  border: 1px solid var(--panel-edge);
+  border-radius: 12px;
+  padding: 1.2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.card h2 {
+  font-size: 1.1rem;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.row {
+  display: flex;
+  gap: 0.6rem;
+}
+
+.row input {
+  flex: 1;
+}
+
+/* ---- dashboard ------------------------------------------------------ */
+
+.project-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0;
+}
+
+.project-list li {
+  margin: 0;
+}
+
+.project {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  text-align: left;
+  background: var(--stage);
+  border: 1px solid var(--panel-edge);
+  border-radius: 8px;
+  padding: 0.7rem 0.9rem;
+  color: var(--text);
+}
+
+.project-name {
+  font-weight: 600;
+}
+
+/* ---- project workspace --------------------------------------------- */
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  gap: 1rem;
+}
+
+.upload-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  background: var(--stage);
+  border-radius: 8px;
+  padding: 0.9rem;
+}
+
+.upload-box h3 {
+  font-size: 0.95rem;
+}
+
+.assets {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+.assets th,
+.assets td {
+  text-align: left;
+  padding: 0.4rem 0.5rem;
+  border-bottom: 1px solid var(--panel-edge);
+}
+
+.badge {
+  border-radius: 999px;
+  padding: 0.1rem 0.55rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.badge.score {
+  background: rgba(96, 193, 228, 0.18);
+  color: var(--accent-sky);
+}
+
+.badge.recording {
+  background: rgba(93, 211, 158, 0.16);
+  color: var(--accent-mint);
+}
+
+.badge.queued,
+.badge.running,
+.badge.cancelling {
+  background: rgba(236, 197, 96, 0.16);
+  color: #ecc560;
+}
+
+.badge.completed {
+  background: rgba(93, 211, 158, 0.16);
+  color: var(--accent-mint);
+}
+
+.badge.failed {
+  background: rgba(239, 111, 108, 0.16);
+  color: var(--danger);
+}
+
+.badge.cancelled {
+  background: rgba(139, 148, 161, 0.18);
+  color: var(--muted);
+}
+
+.render-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+.render-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.render-form select {
+  color: var(--text);
+}
+
+.radio-row {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.radio-row label {
+  flex-direction: row;
+  align-items: center;
+  color: var(--text);
+}
+
+.grid-4 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr));
+  gap: 0.6rem;
+}
+
+details summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+details {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.render-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0;
+}
+
+.render-row {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  background: var(--stage);
+  border: 1px solid var(--panel-edge);
+  border-radius: 8px;
+  padding: 0.6rem 0.8rem;
+}
+
+.render-desc {
+  flex: 1;
+}
+
+.actions {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.live {
+  list-style: none;
+  margin: 0.4rem 0 0;
+  padding: 0.5rem 0.8rem;
+  font-size: 0.85rem;
+  color: var(--text);
+  background: #0e1114;
+  border-left: 3px solid var(--accent-sky);
+  border-radius: 0 8px 8px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  max-height: 16rem;
+  overflow-y: auto;
+}
+
+.boot {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
 }

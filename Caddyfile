@@ -1,0 +1,5 @@
+# TLS + reverse proxy for the API — which also serves the built Svelte
+# app from SCORELINE_STATIC_DIR. SCORELINE_DOMAIN is substituted by compose.
+{$SCORELINE_DOMAIN} {
+	reverse_proxy api:8080
+}

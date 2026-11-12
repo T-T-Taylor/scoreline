@@ -1,0 +1,44 @@
+[package]
+name = "scoreline-service"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Tim Taylor"]
+
+# The web backend: an axum HTTP API (`api` bin) and a render worker
+# (`worker` bin) sharing one lib. Both live on the same Postgres/S3
+# data model the web app will use.
+#
+#   api    — projects/assets/renders REST + SSE progress events
+#   worker — claims queued renders and runs them through
+#            scoreline-export's `run_job`, the exact pipeline the CLI
+#            drives, reporting the same typed Progress events.
+#
+# Phase 2 auth: GHL OAuth (parameterized, dormant until a marketplace
+# app exists) plus a dev login behind `SCORELINE_AUTH_DEV`. Every row
+# hangs off `tenant_id`; the Phase-1 `X-Api-Key` stays as a fallback
+# authenticator for tooling, mapping to the `local` tenant.
+
+[dependencies]
+scoreline-core = { workspace = true }
+scoreline-export = { workspace = true }
+scoreline-pdf-input = { workspace = true }
+
+axum = { workspace = true }
+tokio = { workspace = true }
+sqlx = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+async-stream = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tower-http = { workspace = true }
+anyhow = { workspace = true }
+tokio-util = { workspace = true }
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+jsonwebtoken = { workspace = true }
+reqwest = { workspace = true }
+url = { workspace = true }

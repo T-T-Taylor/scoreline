@@ -48,3 +48,27 @@ winit = { version = "0.30", default-features = false, features = ["x11", "waylan
 egui = "0.37"
 egui-wgpu = "0.37"
 egui-winit = { version = "0.37", default-features = false }
+axum = { version = "0.8", features = ["multipart"] }
+tokio = { version = "1", features = ["full"] }
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio-rustls",
+    "postgres",
+    "chrono",
+    "derive",
+] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+async-stream = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tower-http = { version = "0.6", features = ["trace", "cors"] }
+anyhow = "1"
+tokio-util = { version = "0.7", features = ["io"] }
+futures-util = "0.3"
+jsonwebtoken = "9"
+# rustls only — no OpenSSL; matches the rest of the workspace.
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "rustls-tls",
+] }
+url = { version = "2", features = ["serde"] }
