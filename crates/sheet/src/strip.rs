@@ -2319,7 +2319,7 @@ fn head_ink_shape(pixels: &[(i32, i32)], space: f32) -> bool {
     // sparse strokes that happen to fit a head-scale box: an
     // accidental fills its middle with strokes (neither solid nor
     // hollow), a beam's diagonal crosses it, and both stay dark. The
-    // hollow branch needs a near-empty centre, not merely a thin one:
+    // hollow branches need a near-empty centre, not merely a thin one:
     // a beam's diagonal fills a good quarter of the centre box, where
     // a ring's hollow interior stays blank to antialiasing debris.
     let box_w = max_x - min_x + 1;
@@ -2334,8 +2334,19 @@ fn head_ink_shape(pixels: &[(i32, i32)], space: f32) -> bool {
         .filter(|&&(px, py)| px >= cx0 && px <= cx1 && py >= cy0 && py <= cy1)
         .count() as f32;
     let centre_fill = centre_ink / centre_area as f32;
+    // Three accept branches. A solid head: bulk across the middle.
+    // A clean ring: thin walls, an empty middle. A *thick* ring —
+    // walls grown fat by a stem fused into one component, or a hollow
+    // head printed with a narrow crescent of an interior — carries
+    // real wall ink (fill ≥ the beam/ledger floor) yet still keeps a
+    // genuine hollow middle (centre_fill below the accidental/beam
+    // bandwidth that the solid branch already absorbs). Thick rings
+    // are exactly the heads whose counters never seal detection (a
+    // ring bisected by a staff line, fused with a stem), so chord
+    // completion needs this third band to light them.
     (fill >= 0.42 && centre_fill >= 0.5)
         || (fill <= 0.62 && centre_fill <= 0.2)
+        || ((0.38..=0.62).contains(&fill) && (0.2..=0.45).contains(&centre_fill))
 }
 
 /// Crops a horizontal band of rows out of a page image.
@@ -3205,6 +3216,64 @@ mod tests {
         let space = 10.0_f32;
         assert!(!head_ink_shape(&beam, space), "a beam is not a head");
         assert!(head_ink_shape(&head, space), "a head passes");
+    }
+
+    #[test]
+    fn completion_accepts_a_staff_line_bisected_thick_ring() {
+        // The D3 rings Pass-6 recovers: a hollow head whose walls are
+        // grown fat by a fused stem, printed spanning a staff line, so
+        // its counter never seals into a detectable hollow. The forced
+        // gather returns the ring's wall pixels (fill ~0.45 here) with
+        // a genuinely hollow middle (centre_fill under the solid
+        // branch's floor yet over an empty counter's). The dedicated
+        // thick-ring branch must take it — while a stem alone stays
+        // refused by the bounding-box bounds it cannot satisfy.
+        let space = 25.0_f32;
+        let mut pixels = Vec::new();
+        // Ring: cols 3..18, rows 3..17, 4px walls (the hollow middle
+        // stays blank).
+        for y in 3..18 {
+            for x in 3..19 {
+                let wall = !(7..15).contains(&x) || !(7..15).contains(&y);
+                if wall {
+                    pixels.push((x, y));
+                }
+            }
+        }
+        // Stem fused to the bbox's right edge, the print's own column.
+        for y in 5..25 {
+            for x in 24..29 {
+                pixels.push((x, y));
+            }
+        }
+        let (mut min_x, mut min_y) = (i32::MAX, i32::MAX);
+        let (mut max_x, mut max_y) = (i32::MIN, i32::MIN);
+        for &(x, y) in &pixels {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        let box_w = max_x - min_x + 1;
+        let box_h = max_y - min_y + 1;
+        let fill = pixels.len() as f32 / (box_w as f32 * box_h as f32);
+        let cx0 = min_x + box_w / 4;
+        let cx1 = max_x - box_w / 4;
+        let cy0 = min_y + box_h / 4;
+        let cy1 = max_y - box_h / 4;
+        let centre_ink = pixels
+            .iter()
+            .filter(|&&(px, py)| px >= cx0 && px <= cx1 && py >= cy0 && py <= cy1)
+            .count() as f32;
+        let centre_fill = centre_ink / ((cx1 - cx0 + 1) * (cy1 - cy0 + 1)) as f32;
+        assert!(
+            (0.38..=0.62).contains(&fill) && (0.2..=0.45).contains(&centre_fill),
+            "fixture must sit in the thick-ring band: fill={fill:.3} centre_fill={centre_fill:.3}"
+        );
+        assert!(head_ink_shape(&pixels, space), "a thick ring is a head");
+
+        let stem_only: Vec<(i32, i32)> = (5..25).flat_map(|y| (24..29).map(move |x| (x, y))).collect();
+        assert!(!head_ink_shape(&stem_only, space), "a bare stem is not a head");
     }
 
     #[test]
