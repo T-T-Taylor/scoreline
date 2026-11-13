@@ -169,28 +169,78 @@ impl ScrollMap {
         // pixels in zero time. Anchors that do not advance x (an
         // onset whose printed head is shared with an earlier one) are
         // dropped — there is no better position the print can offer.
-        let mut candidates: Vec<ScrollKnot> = Vec::with_capacity(edges.len() + anchors.len());
-        candidates.extend_from_slice(&edges);
-        candidates.extend_from_slice(anchors);
-        candidates
-            .sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
+        //
+        // When several note anchors land in the same instant but
+        // point at heads far apart — a dyad whose members print a
+        // measure apart because one head was matched a beat off — no
+        // single x is right. The furthest-wins rule parked the
+        // playhead on the extreme and every other member lit a whole
+        // measure *behind* it. The conflicting note anchors instead
+        // sit the playhead at their median: real chords share a head
+        // column, so their median is the chord's own x (the common
+        // case is untouched), and a stray member is only as far off
+        // as half its own spread.
         const MERGE_WINDOW_S: f64 = 0.025;
         const MIN_STEP_PX: f32 = 0.5;
+        let mut candidates: Vec<(ScrollKnot, bool)> = Vec::with_capacity(edges.len() + anchors.len());
+        candidates.extend(edges.into_iter().map(|knot| (knot, true)));
+        candidates.extend(anchors.iter().map(|&knot| (knot, false)));
+        candidates.sort_by(|a, b| a.0.time.partial_cmp(&b.0.time).unwrap_or(std::cmp::Ordering::Equal));
         let mut knots: Vec<ScrollKnot> = Vec::with_capacity(candidates.len());
-        for knot in candidates {
-            let Some(last) = knots.last_mut() else {
-                knots.push(knot);
-                continue;
-            };
-            if knot.x <= last.x + MIN_STEP_PX {
+        let mut index = 0;
+        while index < candidates.len() {
+            // One arrival group: every candidate whose time falls
+            // inside this window.
+            let window_end = candidates[index].0.time + MERGE_WINDOW_S;
+            let mut last_in_group = index;
+            while last_in_group + 1 < candidates.len()
+                && candidates[last_in_group + 1].0.time < window_end
+            {
+                last_in_group += 1;
+            }
+            let group = &candidates[index..=last_in_group];
+            let last_x = knots.last().map_or(f32::NEG_INFINITY, |knot| knot.x);
+            let advancing: Vec<&(ScrollKnot, bool)> = group
+                .iter()
+                .filter(|(knot, _)| knot.x > last_x + MIN_STEP_PX)
+                .collect();
+            if advancing.is_empty() {
+                index = last_in_group + 1;
                 continue;
             }
-            if knot.time - last.time < MERGE_WINDOW_S {
-                // Near-simultaneous: keep the furthest position.
-                *last = knot;
+            // The note anchors of the group (box edges excluded from
+            // the median — a lone first-beat note must rule over its
+            // barline edge, not compromise with it).
+            let note_xs: Vec<f32> = advancing
+                .iter()
+                .filter(|(_, edge)| !*edge)
+                .map(|(knot, _)| knot.x)
+                .collect();
+            let x = if note_xs.len() >= 2 {
+                let mut sorted = note_xs;
+                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let middle = sorted.len() / 2;
+                if sorted.len() % 2 == 1 {
+                    sorted[middle]
+                } else {
+                    (sorted[middle - 1] + sorted[middle]) * 0.5
+                }
             } else {
-                knots.push(knot);
-            }
+                // Regular furthest-wins: one anchor (or only edges).
+                advancing
+                    .iter()
+                    .map(|(knot, _)| knot.x)
+                    .fold(f32::NEG_INFINITY, f32::max)
+            };
+            // The arrival's time: the latest advancing candidate in
+            // the window (groups only move forward, so this is monotone).
+            let time = advancing
+                .iter()
+                .map(|(knot, _)| knot.time)
+                .fold(f64::NEG_INFINITY, f64::max)
+                .max(knots.last().map_or(f64::NEG_INFINITY, |knot| knot.time));
+            knots.push(ScrollKnot { time, x });
+            index = last_in_group + 1;
         }
         ScrollMap { knots }
     }
@@ -532,6 +582,49 @@ mod tests {
             "stalled anchor must be dropped: {:?}",
             map.knots()
         );
+    }
+
+    #[test]
+    fn conflicting_same_time_anchors_use_their_median() {
+        // Two notes sound at the same instant but their printed heads
+        // sit 200px apart (a dyad whose members were matched a beat
+        // apart). Furthest-wins parked the playhead on the extreme and
+        // the other member lit a full measure behind it. The median
+        // sits the playhead between them so neither member is more
+        // than half the spread off.
+        let measures = vec![box_at(0, 0.0, 400.0, 0.0, 4.0)];
+        let timeline = identity_timeline(4);
+        let anchors = vec![
+            ScrollKnot { time: 1.0, x: 100.0 },
+            ScrollKnot { time: 1.0, x: 300.0 },
+        ];
+        let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
+        assert_eq!(map.x_at(1.0), 200.0, "playhead divides the conflict");
+        // Monotone in both axes still holds.
+        let knots = map.knots();
+        assert!(
+            knots
+                .windows(2)
+                .all(|pair| pair[0].x < pair[1].x && pair[0].time <= pair[1].time),
+            "knots must advance: {knots:?}"
+        );
+    }
+
+    #[test]
+    fn a_real_chord_keeps_its_shared_column() {
+        // A chord's members print at the same head column; their
+        // median is that column, so the median rule changes nothing
+        // for the common case — the playhead lands on the chord.
+        let measures = vec![box_at(0, 0.0, 400.0, 0.0, 4.0)];
+        let timeline = identity_timeline(4);
+        let anchors = vec![
+            ScrollKnot { time: 1.0, x: 200.1 },
+            ScrollKnot { time: 1.0, x: 200.4 },
+            ScrollKnot { time: 1.0, x: 200.2 },
+        ];
+        let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
+        let x = map.x_at(1.0);
+        assert!((x - 200.2).abs() <= 0.2, "median keeps the chord: {x}");
     }
 
     #[test]

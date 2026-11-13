@@ -1750,7 +1750,14 @@ fn warp_uniform_measures(
             }
             continue;
         }
-        let want = (unit * meter * ratio.round().max(1.0)).max(4.0);
+        // One cell per printed box, never fewer: a merged measure with
+        // several boxes spans several engraved bars (each delimited by
+        // its own barline), so the cells reflect the box count, not a
+        // rounding of the recorded duration. Rounding down here would
+        // split one cell across two (or three) boxes — the half-width
+        // scrunched bars that read as a squeezed, misformed region.
+        let cells = ratio.round().max(1.0).max(idxs.len() as f32);
+        let want = (unit * meter * cells).max(4.0);
         let band = measures[idxs[0]].band;
         let same_band = idxs.iter().all(|&index| measures[index].band == band);
         if same_band {
@@ -4033,6 +4040,64 @@ mod tests {
                 warped_box.x0,
                 flat_box.x0
             );
+        }
+    }
+
+    #[test]
+    fn a_merged_two_box_measure_keeps_one_cell_per_printed_bar() {
+        // A span that claims two printed boxes (a 4q measure merged
+        // from two engraved 2q bars — the medley's M51 shape) lasts
+        // 4 seconds against the 3 s meter, so its ratio 1.33 rounds
+        // to a single cell. The warp must not split that one cell
+        // across the two boxes — that was the half-width scrunched
+        // bar — but give each printed box its own full cell, the same
+        // width the neighbor 3 s measures draw.
+        let span = |measure: u32, start_time: f64, duration: f64, length_q: f32| MeasureSpan {
+            measure,
+            start_time,
+            duration,
+            length_q,
+        };
+        let spans = vec![
+            span(0, 0.0, 4.0, 4.0),
+            span(1, 4.0, 3.0, 2.0),
+            span(2, 7.0, 3.0, 2.0),
+        ];
+        let score = TranscribedScore {
+            notes: Vec::new(),
+            sheet: Vec::new(),
+            pages: vec![PageTranscription {
+                image: Some(barline_page(&[20.0, 160.0, 300.0, 440.0, 580.0])),
+                notes: Vec::new(),
+                sheet: Vec::new(),
+                measures: spans.clone(),
+            }],
+            measures: spans,
+            staves_per_system: 1,
+        };
+        let warped = build_strip(&score, 1).expect("warped builds");
+
+        // measure 0 prints two boxes; both land a full cell wide,
+        // equal to measures 1 and 2's single cells.
+        assert_eq!(warped.measures.len(), 4, "two boxes for measure 0, one each");
+        assert_eq!(warped.measures[0].measure, 0);
+        assert_eq!(warped.measures[1].measure, 0);
+        assert_eq!(warped.measures[2].measure, 1);
+        assert_eq!(warped.measures[3].measure, 2);
+        let cells: Vec<f32> = warped
+            .measures
+            .iter()
+            .map(|box_| box_.x1 - box_.x0)
+            .collect();
+        for (index, width) in cells.iter().enumerate() {
+            assert!(
+                (width - cells[2]).abs() < 1.0,
+                "box {index} is one uniform cell, not half of one: {width}"
+            );
+        }
+        // The boxes stay contiguous at their barlines.
+        for pair in warped.measures.windows(2) {
+            assert_eq!(pair[1].x0, pair[0].x1, "boxes meet at their barline");
         }
     }
 }
