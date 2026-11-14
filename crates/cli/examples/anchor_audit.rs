@@ -105,6 +105,115 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  knot t={:.3}s x={:.1}", knot.time, knot.x);
         }
     }
+
+    // Replay the candidate merge so a crawl-burst window can be read
+    // against the raw inputs: box edges vs note anchors, which groups
+    // merged, and which were dropped as non-advancing.
+    let bids = from - 1.0;
+    let ties = to + 1.0;
+    let note_anchors: Vec<(f64, f32)> = layer
+        .scroll_anchor_inputs()
+        .iter()
+        .filter(|k| k.time >= bids && k.time <= ties)
+        .map(|k| (k.time, k.x))
+        .collect();
+    println!("\nmerge replay (window {bids}..{ties}):");
+    println!("  raw anchors in window: {}", note_anchors.len());
+    for (t, x) in &note_anchors {
+        println!("    anchor t={t:.3} x={x:.1}");
+    }
+    let mut candidates: Vec<(f64, f32, bool)> = Vec::new();
+    candidates.extend(
+        layer
+            .measure_boxes()
+            .iter()
+            .filter(|b| {
+                let t = aligned.timeline.audio_at_score(b.score_start);
+                t.map(|t| t >= bids && t <= ties).unwrap_or(false)
+            })
+            .map(|b| {
+                let t = aligned
+                    .timeline
+                    .audio_at_score(b.score_start)
+                    .unwrap_or(b.score_start);
+                (t, b.x0, true)
+            }),
+    );
+    candidates.extend(note_anchors.iter().map(|&(t, x)| (t, x, false)));
+    candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut last_x = f32::NEG_INFINITY;
+    let mut last_x_t = f64::NEG_INFINITY;
+    let mut index = 0;
+    while index < candidates.len() {
+        let window_end = candidates[index].0 + 0.025;
+        let mut last_in_group = index;
+        while last_in_group + 1 < candidates.len()
+            && candidates[last_in_group + 1].0 < window_end
+        {
+            last_in_group += 1;
+        }
+        let group = &candidates[index..=last_in_group];
+        let advancing: Vec<&(f64, f32, bool)> = group
+            .iter()
+            .filter(|(_, x, _)| *x > last_x + 0.5)
+            .collect();
+        let detail: Vec<String> = advancing
+            .iter()
+            .map(|(t, x, edge)| {
+                format!(
+                    "{}{x:.1}@{t:.3}",
+                    if *edge { "edge " } else { "note " }
+                )
+            })
+            .collect();
+        if advancing.is_empty() {
+            println!(
+                "  group t~{:.3} ({} cands): dropped ({})",
+                group[0].0,
+                group.len(),
+                group
+                    .iter()
+                    .map(|(t, x, e)| format!(
+                        "{}:{x:.0}@{t:.3}",
+                        if *e { "e" } else { "n" }
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            index = last_in_group + 1;
+            continue;
+        }
+        let note_xs: Vec<f32> = advancing
+            .iter()
+            .filter(|(_, _, edge)| !*edge)
+            .map(|(_, x, _)| *x)
+            .collect();
+        let x = if note_xs.len() >= 2 {
+            let mut sorted = note_xs.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let middle = sorted.len() / 2;
+            if sorted.len() % 2 == 1 {
+                sorted[middle]
+            } else {
+                (sorted[middle - 1] + sorted[middle]) * 0.5
+            }
+        } else {
+            advancing.iter().map(|(_, x, _)| *x).fold(f32::NEG_INFINITY, f32::max)
+        };
+        let time = advancing
+            .iter()
+            .map(|(t, _, _)| *t)
+            .fold(f64::NEG_INFINITY, f64::max)
+            .max(last_x_t);
+        println!(
+            "  group t~{:.3}: {} -> knot ({x:.1} @ {time:.3})",
+            group[0].0,
+            detail.join(" ")
+        );
+        last_x = x;
+        last_x_t = time;
+        index = last_in_group + 1;
+    }
     Ok(())
 }
 

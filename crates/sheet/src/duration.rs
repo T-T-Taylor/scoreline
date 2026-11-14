@@ -514,11 +514,13 @@ mod tests {
             heads_matched: 0,
             chord_completed: 0,
             self_proved: 0,
+            rescued: 0,
             unmatched_heads: 0,
             rejected_cores: Vec::new(),
             objects: Vec::new(),
             heads: Vec::new(),
             staff_rows: vec![vec![10.0, 20.0, 30.0, 40.0, 50.0]],
+            note_space: Vec::new(),
         }
     }
 

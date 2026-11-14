@@ -191,6 +191,12 @@ pub struct SheetStrip {
     /// ([`NoteSpotOrigin::ProvenInk`]): nobody vouched for them, but
     /// the ink at the prediction passed the head-shape gate.
     pub self_proved: usize,
+    /// Prediction spots the post-warp rescue found ink for: the
+    /// uniform-measure warp moved the canvas out from under a
+    /// beat-fraction prediction, and the local sweep re-gathered the
+    /// head it had been passing by. Same [`NoteSpotOrigin::ProvenInk`]
+    /// mint as self-proof, tracked separately for the coverage audit.
+    pub rescued: usize,
     /// Detected heads no note claimed (false positives — extra clef
     /// ink, undetected fused heads' partners). The monotone matcher
     /// leaves them unlit; they only matter if the count grows.
@@ -210,6 +216,85 @@ pub struct SheetStrip {
     /// (top→bottom, five per staff). Line-row exclusion for ink
     /// sampling off the canvas (augmentation dots, fill classification).
     pub staff_rows: Vec<Vec<f32>>,
+    /// Per sheet index (1:1 with `notes`): the staff space the strip
+    /// builder's prediction used for that note, px — the scale the
+    /// ink-minting passes gathered at. Diagnostic: the coverage audit
+    /// re-probes a dark note with the exact space the build used.
+    pub note_space: Vec<Option<f32>>,
+}
+
+/// What the strip's ink-minting passes would produce at one strip
+/// position — the gather probe's answer. The coverage audit calls it to
+/// learn why a note's prediction never gathered proven ink (which pass
+/// would fire there, and on what distance or shape criterion it failed).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GatherProbe {
+    /// Staff space assumed for the gather.
+    pub space: f32,
+    /// The force gather ([`chord_force_ink`]) at the position.
+    pub force: ProbeForce,
+    /// The nearest detection-grade head inside the snap window of the
+    /// position, if any.
+    pub snap: Option<ProbeSnap>,
+}
+
+/// The force gather's raw outcome at one position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeForce {
+    /// Gathered ink pixels before the shape gate decided.
+    pub pixels: usize,
+    /// The shape-gate numbers over those pixels. `None` when the gate
+    /// refused on bounding-box or fill bounds before the centre split.
+    pub shape: Option<HeadShape>,
+}
+
+/// A detection-grade head the probe found near a position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeSnap {
+    /// Head centre, strip x/y.
+    pub cx: f32,
+    pub cy: f32,
+    /// Distance from the probed position, px.
+    pub dist_px: f32,
+    /// Head ink pixels.
+    pub pixels: usize,
+}
+
+impl SheetStrip {
+    /// Diagnostic probe, no mutation: applies the strip's ink-minting
+    /// passes to one position on the stored canvas. `space` is the
+    /// staff space of the note whose prediction is being probed. The
+    /// coverage audit uses it to turn a "note never lights" report
+    /// into the exact pass verdict at the prediction (and at candidate
+    /// rescue positions, like a lit chord-mate's column).
+    pub fn probe_gather(&self, x: f32, y: f32, space: f32) -> GatherProbe {
+        let canvas = RgbaImage::from_raw(self.width, self.height, self.rgba.clone())
+            .expect("strip canvas is a valid RgbaImage");
+        let raw = chord_force_ink_raw(&canvas, x, y, space);
+        let shape = head_ink_shape_stats(&raw, space);
+        let band = self
+            .measures
+            .iter()
+            .find(|b| x >= b.x0 && x < b.x1)
+            .map(|b| b.band)
+            .unwrap_or(0);
+        let rows = self.staff_rows.get(band).map(Vec::as_slice).unwrap_or(&[]);
+        let snap = snap_spot_to_ink(&canvas, x, y, space, rows, f32::NEG_INFINITY, SNAP_WINDOW)
+            .map(|spot| ProbeSnap {
+                cx: spot.x,
+                cy: spot.y,
+                dist_px: ((spot.x - x).powi(2) + (spot.y - y).powi(2)).sqrt(),
+                pixels: spot.pixels.len(),
+            });
+        GatherProbe {
+            space,
+            force: ProbeForce {
+                pixels: raw.len(),
+                shape: (shape.width_sp > 0.0).then_some(shape),
+            },
+            snap,
+        }
+    }
 }
 
 /// Where one system's band landed on the strip. Systems are indexed
@@ -356,6 +441,16 @@ const CHORD_FORCE_ERASE_PAD_SPACES: f32 = 1.2;
 /// head, stacked with its mates at the column, never lights. The
 /// column ink near the member's pitch row is where its head prints.
 const CHORD_OFF_COLUMN_SPACES: f32 = 4.0;
+
+/// Post-warp rescue reach, in staff spaces each way of the warped
+/// prediction. Passes 6 and 7 gather ink at the *pre-warp* prediction
+/// column, but the uniform-measure warp re-interpolates the canvas so a
+/// Prediction's head can sit up to a couple of spaces off the
+/// beat-fraction column it landed on; the rescue sweeps a small grid
+/// around the final spot for the real head.
+const RESCUE_RADIUS_SPACES: f32 = 2.0;
+/// Grid resolution of the rescue search, in staff spaces.
+const RESCUE_STEP_SPACES: f32 = 0.2;
 
 /// Options for the strip builder — structural choices the render
 /// pipeline may want to flip without touching detection.
@@ -1578,6 +1673,15 @@ pub fn build_strip_with(
         canvas.width()
     };
 
+    // Pass 9: post-warp rescue. Once the canvas is final, a Prediction
+    // still holding its beaten prediction has nowhere left to go but
+    // this sweep: the notes that matched heads, snapped, completed, or
+    // self-proved are done — only predictions passed every earlier gate
+    // by *missing* the ink (or gathering it a hair under the proof
+    // floor) while the engraving sits a fraction of a space left of the
+    // beat-fraction column the warp left them on.
+    let rescued = rescue_dark_predictions(&canvas, &mut notes, &predictions, score);
+
     Ok(SheetStrip {
         rgba: canvas.into_raw(),
         width,
@@ -1591,11 +1695,16 @@ pub fn build_strip_with(
         heads_matched,
         chord_completed,
         self_proved,
+        rescued,
         unmatched_heads,
         rejected_cores,
         objects,
         heads,
         staff_rows: placement_staff_rows,
+        note_space: predictions
+            .into_iter()
+            .map(|place| place.map(|(_, _, space)| space))
+            .collect(),
     })
 }
 
@@ -1960,6 +2069,103 @@ fn warp_uniform_measures(
     new_w
 }
 
+/// Post-warp rescue for predictions the earlier ink-minting passes
+/// passed by. Passes 6 and 7 gathered — and failed — at the *pre-warp*
+/// beat-fraction column; Pass 8 then re-interpolated the canvas, so a
+/// leftover Prediction's head can sit a fraction of a space left or
+/// right of where its spot landed (the shape gate in the pre-warp
+/// gather can even pass the very head at the warped position, as the
+/// medley's p30 did — the build simply never re-ran the gather after
+/// the warp). Sweep a small grid around the warped spot with the force
+/// gather; accept the fullest cell whose ink has a notehead's shape
+/// and whose pixels no other note already owns. Minting
+/// [`NoteSpotOrigin::ProvenInk`]: nobody vouched for it, but the head
+/// is there and the shape gate proved it.
+fn rescue_dark_predictions(
+    canvas: &RgbaImage,
+    notes: &mut [Option<NoteSpot>],
+    predictions: &[Option<(f32, f32, f32)>],
+    score: &TranscribedScore,
+) -> usize {
+    // Ownership: every ink pixel an existing lit note recolors. The
+    // rescue must not light a head another note already claimed — that
+    // is the double-lighting defect, and at its worst the "rescue"
+    // would steal a lit chord-mate's head (the exact steal-cases that
+    // keep the pass local and gated).
+    let mut claimed: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+    for spot in notes.iter().flatten().filter(|spot| !spot.pixels.is_empty()) {
+        claimed.extend(spot.pixels.iter().copied());
+    }
+    let steps = (RESCUE_RADIUS_SPACES / RESCUE_STEP_SPACES).round() as i32;
+    let mut rescued = 0_usize;
+    for index in 0..score.sheet.len() {
+        if notes[index]
+            .as_ref()
+            .is_none_or(|spot| spot.origin != NoteSpotOrigin::Prediction)
+        {
+            continue;
+        }
+        let Some((_, _, space)) = predictions[index] else {
+            continue;
+        };
+        let (x, y) = {
+            let spot = notes[index].as_ref().expect("origin checked above");
+            (spot.x, spot.y)
+        };
+        let mut best: Option<SnappedSpot> = None;
+        let mut best_len = 0_usize;
+        for dy in -steps..=steps {
+            for dx in -steps..=steps {
+                let gx = x + dx as f32 * space * RESCUE_STEP_SPACES;
+                let gy = y + dy as f32 * space * RESCUE_STEP_SPACES;
+                let mut pixels = chord_force_ink_raw(canvas, gx, gy, space);
+                if pixels.is_empty() || !head_ink_shape(&pixels, space) {
+                    continue;
+                }
+                if pixels.iter().any(|p| claimed.contains(p)) {
+                    continue;
+                }
+                if pixels.len() > best_len {
+                    best_len = pixels.len();
+                    let half_w = space * CHORD_HALF_WIDTH_SPACES;
+                    let half_h = space * CHORD_HALF_HEIGHT_SPACES;
+                    pixels.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                    best = Some(SnappedSpot {
+                        x: gx,
+                        y: gy,
+                        half_w,
+                        half_h,
+                        pixels,
+                    });
+                }
+            }
+        }
+        let Some(found) = best else {
+            continue;
+        };
+        let track = score.notes.get(index).map_or(0, |note| note.track);
+        notes[index] = Some(NoteSpot {
+            x: found.x,
+            y: found.y,
+            half_w: found.half_w,
+            half_h: found.half_h,
+            pixels: found.pixels,
+            origin: NoteSpotOrigin::ProvenInk,
+            track,
+        });
+        claimed.extend(
+            notes[index]
+                .as_ref()
+                .expect("just written")
+                .pixels
+                .iter()
+                .copied(),
+        );
+        rescued += 1;
+    }
+    rescued
+}
+
 /// Resolves one note's strip pixels: its measure's run gives x (beat
 /// fraction across the run — merged measures span several boxes), the
 /// band of the box its x falls in gives y (a long measure's run can
@@ -2229,6 +2435,33 @@ fn snap_spot_to_ink(
 fn chord_force_ink(canvas: &RgbaImage, x: f32, y: f32, space: f32) -> SnappedSpot {
     let half_w = space * CHORD_HALF_WIDTH_SPACES;
     let half_h = space * CHORD_HALF_HEIGHT_SPACES;
+    let pixels = chord_force_ink_raw(canvas, x, y, space);
+    if !head_ink_shape(&pixels, space) {
+        return SnappedSpot {
+            x,
+            y,
+            half_w,
+            half_h,
+            pixels: Vec::new(),
+        };
+    }
+    SnappedSpot {
+        x,
+        y,
+        half_w,
+        half_h,
+        pixels,
+    }
+}
+
+/// The force step's ink gather without the shape gate: the canvas ink
+/// inside a head-scale ellipse at `(x, y)` after long ink runs are
+/// erased. [`chord_force_ink`] wraps this with [`head_ink_shape`]; the
+/// gather probe (and unit tests) use the raw set to see *why* a gate
+/// verdict went one way.
+fn chord_force_ink_raw(canvas: &RgbaImage, x: f32, y: f32, space: f32) -> Vec<(i32, i32)> {
+    let half_w = space * CHORD_HALF_WIDTH_SPACES;
+    let half_h = space * CHORD_HALF_HEIGHT_SPACES;
     let width = i64::from(canvas.width());
     let height = i64::from(canvas.height());
     let pad = space * CHORD_FORCE_ERASE_PAD_SPACES;
@@ -2268,22 +2501,7 @@ fn chord_force_ink(canvas: &RgbaImage, x: f32, y: f32, space: f32) -> SnappedSpo
             }
         }
     }
-    if !head_ink_shape(&pixels, space) {
-        return SnappedSpot {
-            x,
-            y,
-            half_w,
-            half_h,
-            pixels: Vec::new(),
-        };
-    }
-    SnappedSpot {
-        x,
-        y,
-        half_w,
-        half_h,
-        pixels,
-    }
+    pixels
 }
 
 /// Shape gate for forced recolor ink: does the gathered ink have a
@@ -2295,8 +2513,35 @@ fn chord_force_ink(canvas: &RgbaImage, x: f32, y: f32, space: f32) -> SnappedSpo
 /// that are not notes" defect. Chord completion vouches for a
 /// position, not for whatever ink happens to sit there.
 fn head_ink_shape(pixels: &[(i32, i32)], space: f32) -> bool {
+    head_ink_shape_stats(pixels, space).passed
+}
+
+/// The per-bound numbers [`head_ink_shape`] decides on, exposed so the
+/// strip's gather probe (and tests) can see which bound rejected a
+/// spot's ink and by how much.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeadShape {
+    /// Bounding-box width, in staff spaces.
+    pub width_sp: f32,
+    /// Bounding-box height, in staff spaces.
+    pub height_sp: f32,
+    /// Ink bulk within the bounding box.
+    pub fill: f32,
+    /// Ink bulk within the box's inner quarter-by-quarter centre.
+    pub centre_fill: f32,
+    /// Whether the three accept branches admit this ink.
+    pub passed: bool,
+}
+
+fn head_ink_shape_stats(pixels: &[(i32, i32)], space: f32) -> HeadShape {
     if pixels.is_empty() {
-        return false;
+        return HeadShape {
+            width_sp: 0.0,
+            height_sp: 0.0,
+            fill: 0.0,
+            centre_fill: 0.0,
+            passed: false,
+        };
     }
     let (mut min_x, mut min_y) = (i32::MAX, i32::MAX);
     let (mut max_x, mut max_y) = (i32::MIN, i32::MIN);
@@ -2309,7 +2554,13 @@ fn head_ink_shape(pixels: &[(i32, i32)], space: f32) -> bool {
     let width = (max_x - min_x + 1) as f32 / space;
     let height = (max_y - min_y + 1) as f32 / space;
     if width < 0.55 || width > 1.9 || height < 0.45 || height > 1.5 {
-        return false;
+        return HeadShape {
+            width_sp: width,
+            height_sp: height,
+            fill: 0.0,
+            centre_fill: 0.0,
+            passed: false,
+        };
     }
     // Ink bulk within the bounding box: heads are solid blobs, thin
     // strokes (beams, lines, stems) fill little of theirs — but a
@@ -2318,7 +2569,13 @@ fn head_ink_shape(pixels: &[(i32, i32)], space: f32) -> bool {
     let fill = pixels.len() as f32
         / ((max_x - min_x + 1) as f32 * (max_y - min_y + 1) as f32);
     if fill < 0.22 || fill > 0.95 {
-        return false;
+        return HeadShape {
+            width_sp: width,
+            height_sp: height,
+            fill,
+            centre_fill: 0.0,
+            passed: false,
+        };
     }
     // Where does the ink sit? A filled head carries most of it across
     // the box's middle; a ring carries almost none there, its walls
@@ -2351,9 +2608,16 @@ fn head_ink_shape(pixels: &[(i32, i32)], space: f32) -> bool {
     // are exactly the heads whose counters never seal detection (a
     // ring bisected by a staff line, fused with a stem), so chord
     // completion needs this third band to light them.
-    (fill >= 0.42 && centre_fill >= 0.5)
+    let passed = (fill >= 0.42 && centre_fill >= 0.5)
         || (fill <= 0.62 && centre_fill <= 0.2)
-        || ((0.38..=0.62).contains(&fill) && (0.2..=0.45).contains(&centre_fill))
+        || ((0.38..=0.62).contains(&fill) && (0.2..=0.45).contains(&centre_fill));
+    HeadShape {
+        width_sp: width,
+        height_sp: height,
+        fill,
+        centre_fill,
+        passed,
+    }
 }
 
 /// Crops a horizontal band of rows out of a page image.

@@ -15,7 +15,7 @@ use scoreline_core::{AlignedTimeline, Color, Rect, RenderConfig};
 use scoreline_pdf_input::TranscribedScore;
 
 use crate::scroll::{ScrollKnot, ScrollMap};
-use crate::strip::{build_strip, NoteSpot, NoteSpotOrigin, SheetError, SheetStrip};
+use crate::strip::{build_strip, MeasureBox, NoteSpot, NoteSpotOrigin, SheetError, SheetStrip};
 
 /// Fraction of the band's width the playhead sits at. One third from
 /// the left: two thirds of the band ahead of the music, one third
@@ -88,6 +88,9 @@ pub struct SheetLayer {
     /// Per strip row: does it sit on a staff line? The line-color
     /// override (theme `line_color`) paints exactly these rows.
     line_rows: Vec<bool>,
+    /// The detection-proven scroll anchors fed to the map — diagnostic
+    /// exposure for the anchor audit's merge replay.
+    anchors: Vec<ScrollKnot>,
 }
 
 impl SheetLayer {
@@ -216,6 +219,7 @@ impl SheetLayer {
             highlights,
             max_window,
             line_rows,
+            anchors,
         })
     }
 
@@ -456,6 +460,20 @@ impl SheetLayer {
     /// notes must be mint at a given time, and where on screen).
     pub fn highlights(&self) -> &[Highlight] {
         &self.highlights
+    }
+
+    /// The strip's measure boxes — the box-edge scroll candidates the
+    /// map merges with the note anchors. Diagnostic: the anchor audit
+    /// re-plays the merge to read crawl-burst windows against the raw
+    /// candidates.
+    pub fn measure_boxes(&self) -> &[MeasureBox] {
+        &self.strip.measures
+    }
+
+    /// The raw detection-proven anchors the scroll map merged with the
+    /// box edges — the map's knot inputs, before any windowing.
+    pub fn scroll_anchor_inputs(&self) -> &[ScrollKnot] {
+        &self.anchors
     }
 
     /// Draws the sheet band over `frame` (RGBA8, `canvas` pixels) for
@@ -943,6 +961,7 @@ mod tests {
             heads_matched: 1,
             chord_completed: 0,
             self_proved: 0,
+            rescued: 0,
             unmatched_heads: 1,
             rejected_cores: Vec::new(),
             objects: Vec::new(),
@@ -951,6 +970,7 @@ mod tests {
                 head(250.0, 50.0, false), // the untranscribed ghost
             ],
             staff_rows: vec![vec![40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0]],
+            note_space: vec![Some(10.0)],
         };
         let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
         let mut highlights = highlights;

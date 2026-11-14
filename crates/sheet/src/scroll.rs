@@ -24,6 +24,23 @@ use scoreline_core::AlignedTimeline;
 
 use crate::strip::MeasureBox;
 
+/// A burst: the playhead leaves a segment this many times faster than
+/// it entered it. Below that, ordinary accelerando is left alone —
+/// only the crawl→run snap gets a glide ramp.
+const GLIDE_RAMP_RATIO: f64 = 3.0;
+/// Ramp time, as a fraction of the burst segment's duration. Kept
+/// small so the flat core keeps most of the segment (and the peak
+/// stays near the segment's own average, not a cartwheel).
+const GLIDE_RAMP_FRACTION: f64 = 0.10;
+/// Floor on a ramp's duration, so even a short burst gets a visible
+/// (not sub-frame) acceleration edge.
+const GLIDE_RAMP_MIN_S: f64 = 0.03;
+/// Velocity steps in each ramp. A step is one linear segment; three
+/// steps make the ramp readable without fragmenting short segments.
+const GLIDE_RAMP_STEPS: usize = 3;
+/// Below this velocity, ratios divide by noise instead of by motion.
+const GLIDE_EPS_PX_PER_S: f64 = 0.05;
+
 /// One scroll anchor: at audio time `.0` the playhead is at strip x `.1`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScrollKnot {
@@ -242,6 +259,11 @@ impl ScrollMap {
             knots.push(ScrollKnot { time, x });
             index = last_in_group + 1;
         }
+        // Crawl→burst glide: split each abrupt speed-up into stepped
+        // acceleration ramps, keeping every anchor exactly on its
+        // (time, x). Affects no knot the merge produced — it only
+        // inserts interior knots.
+        let knots = smooth_burst_glides(&knots);
         ScrollMap { knots }
     }
 
@@ -296,6 +318,112 @@ impl ScrollMap {
         let frac = f64::from(((x - left.x) / span).clamp(0.0, 1.0));
         left.time + (right.time - left.time) * frac
     }
+}
+
+/// Crawl→burst smoothing. An anchored map can hold a long, slow
+/// segment (a gap with no notes sounds leaves the playhead coasting
+/// at ~40 px/s) immediately followed by a dense run that forces
+/// 400–700 px/s the instant its first note sounds. That single
+/// velocity discontinuity reads as a pause and then a jump.
+///
+/// The burst segment's average speed is pinned by its two end anchors
+/// — the run really does sound that fast — so its peak cannot drop.
+/// What *can* go is the hard edge: split the burst into a stepped
+/// S-curve that accelerates in from the crawl's own speed and brakes
+/// out toward the following segment's, keeping every anchor exactly
+/// on its (time, x). The map stays piecewise-linear with strictly
+/// advancing knots, so all three of `x_at`, `t_at`, and their
+/// inversion keep holding. Each ramp keeps its trapezoid area exactly
+/// (midpoint velocities over equal steps).
+fn smooth_burst_glides(knots: &[ScrollKnot]) -> Vec<ScrollKnot> {
+    if knots.len() < 3 {
+        return knots.to_vec();
+    }
+    let seg_vel = |a: &ScrollKnot, b: &ScrollKnot| -> f64 {
+        let dt = b.time - a.time;
+        if dt <= 0.0 {
+            0.0
+        } else {
+            (b.x - a.x) as f64 / dt
+        }
+    };
+    let mut out: Vec<ScrollKnot> = Vec::with_capacity(knots.len() + 8);
+    out.push(knots[0]);
+    for i in 1..knots.len() - 1 {
+        let prev = &knots[i - 1];
+        let cur = &knots[i];
+        let next = &knots[i + 1];
+        let v_in = seg_vel(prev, cur);
+        let v_out = seg_vel(cur, next);
+        let dt = next.time - cur.time;
+        let burst = dt > 0.0
+            && v_out >= GLIDE_RAMP_RATIO * v_in.max(GLIDE_EPS_PX_PER_S)
+            && next.x > cur.x;
+        if !burst {
+            out.push(*cur);
+            continue;
+        }
+        // A true spike also brakes out the far side of the run; a run
+        // that keeps its speed into the next segment only accelerates.
+        let v_after = if i + 2 < knots.len() {
+            seg_vel(next, &knots[i + 2])
+        } else {
+            v_out
+        };
+        let spike = v_out >= GLIDE_RAMP_RATIO * v_after.max(GLIDE_EPS_PX_PER_S);
+        let x_total = f64::from(next.x - cur.x);
+        let t_e = (GLIDE_RAMP_FRACTION * dt)
+            .max(GLIDE_RAMP_MIN_S)
+            .min(dt / 3.0);
+        let t_x = if spike { t_e } else { 0.0 };
+        let t_f = dt - t_e - t_x;
+        if t_f <= 0.0 {
+            out.push(*cur);
+            continue;
+        }
+        // The flat core that covers the distance the two ramps do not.
+        let v_flat =
+            (x_total - v_in * t_e / 2.0 - v_after * t_x / 2.0) / (t_e / 2.0 + t_f + t_x / 2.0);
+        if !v_flat.is_finite() || v_flat <= GLIDE_EPS_PX_PER_S {
+            out.push(*cur);
+            continue;
+        }
+        out.push(*cur);
+        let steps = GLIDE_RAMP_STEPS;
+        let dt_e = t_e / steps as f64;
+        let mut t = cur.time;
+        let mut x = f64::from(cur.x);
+        // Ramp in: step velocities climb from the crawl's to the core.
+        for k in 1..=steps {
+            let vel = v_in + (v_flat - v_in) * (k as f64 - 0.5) / steps as f64;
+            t += dt_e;
+            x += vel * dt_e;
+            out.push(ScrollKnot { time: t, x: x as f32 });
+        }
+        // The run itself at its (slightly raised) average speed. Only
+        // keep this knot when an exit ramp follows; without one the
+        // flat segment ends exactly on the original ``next`` anchor
+        // (duplicating its time).
+        t += t_f;
+        x += v_flat * t_f;
+        if t_x > 0.0 {
+            out.push(ScrollKnot { time: t, x: x as f32 });
+        }
+        // Ramp out: brake toward the next segment's speed. The final
+        // step's endpoint is the original ``next`` knot, pushed after
+        // the loop so its (time, x) is bit-exact.
+        if t_x > 0.0 {
+            let dt_x = t_x / steps as f64;
+            for k in 1..steps {
+                let vel = v_flat - (v_flat - v_after) * (k as f64 - 0.5) / steps as f64;
+                t += dt_x;
+                x += vel * dt_x;
+                out.push(ScrollKnot { time: t, x: x as f32 });
+            }
+        }
+    }
+    out.push(*knots.last().expect("len > 0"));
+    out
 }
 
 #[cfg(test)]
@@ -643,5 +771,98 @@ mod tests {
         let timeline = AlignedTimeline::new(notes, 10.0, 44_100, vec![]);
         assert_eq!(timeline.active_at(1.5).len(), 1);
         assert!(timeline.active_at(2.5).is_empty());
+    }
+
+    #[test]
+    fn crawl_into_run_gets_a_glide_ramp_with_anchors_intact() {
+        // A crawl (40px over 2s = 20 px/s) snaps into a dense run
+        // (480px over 0.5s = 960 px/s). The anchors cannot move — but
+        // the single 48× velocity discontinuity must dissolve into a
+        // stepped ramp.
+        let measures = vec![box_at(0, 0.0, 1000.0, 0.0, 10.0)];
+        let timeline = identity_timeline(10);
+        let anchors = vec![
+            ScrollKnot { time: 2.0, x: 100.0 },
+            ScrollKnot { time: 4.0, x: 140.0 }, // crawl exit
+            ScrollKnot { time: 4.5, x: 620.0 }, // run start (burst entry)
+        ];
+        let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
+        let knots = map.knots();
+
+        // Both anchors survive bit-exact.
+        assert!(knots.contains(&ScrollKnot { time: 4.0, x: 140.0 }));
+        assert!(knots.contains(&ScrollKnot { time: 4.5, x: 620.0 }));
+        assert_eq!(map.x_at(4.0), 140.0, "anchor hit at its own moment");
+        assert_eq!(map.x_at(4.5), 620.0, "run edge hit at its own moment");
+
+        // The burst segment was subdivided into a ramp.
+        let interior = knots
+            .iter()
+            .filter(|knot| knot.time > 4.0 && knot.time < 4.5)
+            .count();
+        assert!(interior >= 4, "burst should be subdivided: {knots:?}");
+
+        // Monotone in both axes, and total travel unchanged.
+        assert!(knots
+            .windows(2)
+            .all(|pair| pair[0].x < pair[1].x && pair[0].time < pair[1].time));
+        let (t0, t1) = (4.0, 4.5);
+        let walked = map.x_at(t1) - map.x_at(t0);
+        assert!((walked - 480.0).abs() < 1e-2, "traversed span preserved: {walked}");
+    }
+
+    #[test]
+    fn even_scroll_is_not_subdivided() {
+        // Identical segment speeds are not a burst: no glide knots.
+        let measures = vec![box_at(0, 0.0, 1000.0, 0.0, 10.0)];
+        let timeline = identity_timeline(10);
+        let anchors = vec![
+            ScrollKnot { time: 2.0, x: 200.0 },
+            ScrollKnot { time: 4.0, x: 400.0 },
+            ScrollKnot { time: 6.0, x: 600.0 },
+        ];
+        let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
+        assert_eq!(
+            map.knots().len(),
+            5,
+            "no interior glide knots for a steady scroll: {:?}",
+            map.knots()
+        );
+        for knot in map.knots() {
+            assert!(
+                (knot.time == 0.0
+                    || knot.time == 2.0
+                    || knot.time == 4.0
+                    || knot.time == 6.0
+                    || knot.time == 9.0),
+                "unexpected knot: {knot:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn glided_map_still_inverts_and_stays_monotone() {
+        // The glide inserts knots; the map must keep piecewise-linear
+        // inversion on the *whole* domain, exactly as before.
+        let measures = vec![box_at(0, 0.0, 1000.0, 0.0, 10.0)];
+        let timeline = identity_timeline(10);
+        let anchors = vec![
+            ScrollKnot { time: 2.0, x: 90.0 },
+            ScrollKnot { time: 4.0, x: 130.0 },
+            ScrollKnot { time: 4.5, x: 610.0 },
+            ScrollKnot { time: 8.0, x: 900.0 },
+        ];
+        let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
+        let knots = map.knots();
+        assert!(knots.len() >= 8, "ramps added interior knots: {knots:?}");
+
+        let (t0, t1) = (knots[0].time, knots.last().unwrap().time);
+        for t in (0..=200).map(|s| t0 + (t1 - t0) * s as f64 / 200.0) {
+            let round = map.t_at(map.x_at(t));
+            assert!(
+                (round - t).abs() < 1e-2,
+                "t_at(x_at({t})) = {round}, not near {t}"
+            );
+        }
     }
 }
