@@ -955,8 +955,12 @@ pub fn audio_attacks(audio_frames: &[[f32; 12]], hop: f64) -> Vec<f64> {
 /// each group matches at most one attack, attacks are never shared,
 /// order is preserved, and a group skips (keeps its stage-1 position,
 /// riding the neighbors' curve) unless the fit at some attack clears
-/// the match floor. Matched groups become correction knots so notes
-/// and the exported map ride the same clock.
+/// the match floor. A multi-note chord only matches an attack that
+/// sounds every printed member, and one with no such attack in reach
+/// gets a wider rescue scan — a chord pinned where one of its pitches
+/// is silent is provably misplaced, not merely unproven. Matched
+/// groups become correction knots so notes and the exported map ride
+/// the same clock.
 fn assign_onsets_to_attacks(
     aligned: &[AlignedNoteEvent],
     audio_frames: &[[f32; 12]],
@@ -970,6 +974,25 @@ fn assign_onsets_to_attacks(
     /// collapse: three onsets at 8.51 instead of 8.91/9.07/9.32).
     const SHIFT_STEP: usize = 4;
     const SHIFT_REACH: i32 = 12;
+    /// A chord member whose pitch class sits below this presence at an
+    /// attack is not sounding there. On unit-normalized chroma,
+    /// genuinely absent bins read 0.00–0.05 while masked-but-present
+    /// ones read 0.1+; a chord with a member this absent is a
+    /// *different* chord, however well its other members fit.
+    const ABSENT_FLOOR: f64 = 0.08;
+    /// Rescue reach: a multi-note chord with no voiced attack inside
+    /// the base reach is provably misplaced, so look farther for the
+    /// attack it actually sounds on. The medley's E+F# at 1:15 sat
+    /// 0.57 s past its printed attack — just outside ±0.51 s.
+    const RESCUE_REACH: i32 = 18;
+    /// A rescue match must be this well voiced to earn the long move.
+    const RESCUE_FIT_FLOOR: f64 = 0.50;
+    /// Per second of deviation for a rescue match. The ordinary
+    /// deviation price doubles as "staying is probably right"; here
+    /// staying is *provably* wrong (no attack in reach voices the
+    /// chord), so the move is priced only enough to prefer the
+    /// nearest voiced attack among several.
+    const RESCUE_DEVIATION_COST: f64 = 0.2;
     /// Per second of deviation from the current position: moving onto
     /// the "wrong" nearby attack must cost more than staying.
     const DEVIATION_COST: f64 = 0.6;
@@ -1006,6 +1029,17 @@ fn assign_onsets_to_attacks(
         }
     }
 
+    // Per-pitch-class presence at a candidate attack: the bin's
+    // maximum over ±2 frames (starts quantize, and a chord's leading
+    // edge spans several).
+    let pc_presence = |pc: usize, attack_frame: usize| -> f64 {
+        let lo = attack_frame.saturating_sub(2);
+        let hi = (attack_frame + 2).min(total - 1);
+        (lo..=hi)
+            .map(|f| f64::from(audio[f][pc]))
+            .fold(f64::MIN, f64::max)
+    };
+
     // Per-note presence fit: how much of the group's pitch content is
     // actually audible at the candidate attack (each member's pitch
     // class, max over ±2 frames — starts quantize). The mix-cosine
@@ -1021,12 +1055,8 @@ fn assign_onsets_to_attacks(
         let mut sum = 0.0;
         let mut weight = 0.0;
         for &m in members {
-            let pc = aligned[m].pitch % 12;
-            let lo = attack_frame.saturating_sub(2);
-            let hi = (attack_frame + 2).min(total - 1);
-            let presence = (lo..=hi)
-                .map(|f| f64::from(audio[f][pc as usize]))
-                .fold(f64::MIN, f64::max);
+            let pc = usize::from(aligned[m].pitch % 12);
+            let presence = pc_presence(pc, attack_frame);
             let w = f64::from(aligned[m].confidence).max(0.1);
             sum += w * presence;
             weight += w;
@@ -1037,6 +1067,22 @@ fn assign_onsets_to_attacks(
             0.0
         }
     };
+
+    // Each group's distinct pitch classes, for the member-absence gate
+    // below: a chord cannot be sounding where one of its printed
+    // pitches is absent, however well the others fit.
+    let group_pcs: Vec<Vec<usize>> = groups
+        .iter()
+        .map(|(_, members)| {
+            let mut pcs: Vec<usize> = members
+                .iter()
+                .map(|&m| usize::from(aligned[m].pitch % 12))
+                .collect();
+            pcs.sort_unstable();
+            pcs.dedup();
+            pcs
+        })
+        .collect();
 
     // DP over groups. State: for each attack index k, the best cost
     // covering groups 0..=g with the last USED attack ≤ k — plus the
@@ -1064,18 +1110,56 @@ fn assign_onsets_to_attacks(
     let mut back: Vec<Vec<Cell>> = Vec::with_capacity(groups.len());
     for g in 0..groups.len() {
         let start = aligned[groups[g].1[0]].audio_start;
+        let pcs = &group_pcs[g];
+        let voiced = |attack_frame: usize| -> bool {
+            pcs.iter()
+                .all(|&pc| pc_presence(pc, attack_frame) >= ABSENT_FLOOR)
+        };
         // Matches: candidate attacks within reach, keeping order
         // (attack ceiling ≥ previous usage — the prefix lookup by
-        // index handles that).
+        // index handles that). A multi-note chord only considers
+        // attacks where every printed member is actually sounding:
+        // without that gate the medley's E+F# locks onto the F#+G
+        // tremolo (its E literally absent), splitting the hold and
+        // landing the printed eighth 0.57 s early.
         let mut matches: Vec<(usize, f64)> = Vec::new(); // (attack index, cost)
+        let mut voiced_in_reach = false;
         for (j, &attack_t) in attacks.iter().enumerate() {
             let dt = attack_t - start;
             if dt.abs() > reach {
                 continue;
             }
             let af = frame_of(attack_t);
+            if pcs.len() >= 2 && !voiced(af) {
+                continue;
+            }
+            voiced_in_reach = true;
             let fit = presence_at(g, af);
             matches.push((j, -fit + DEVIATION_COST * dt.abs()));
+        }
+        // Nothing in the ordinary reach sounds every member: the
+        // group's current position is provably silent for at least
+        // one of its pitches, so it is misplaced rather than merely
+        // unproven. Widen the search to the nearest attack that
+        // really voices the chord, demanding a strong fit so masked
+        // or invented notes stay on their stage-1 position.
+        if pcs.len() >= 2 && !voiced_in_reach {
+            let rescue = RESCUE_REACH as f64 * SHIFT_STEP as f64 * hop;
+            for (j, &attack_t) in attacks.iter().enumerate() {
+                let dt = attack_t - start;
+                if dt.abs() <= reach || dt.abs() > rescue {
+                    continue;
+                }
+                let af = frame_of(attack_t);
+                if !voiced(af) {
+                    continue;
+                }
+                let fit = presence_at(g, af);
+                if fit < RESCUE_FIT_FLOOR {
+                    continue;
+                }
+                matches.push((j, -fit + RESCUE_DEVIATION_COST * dt.abs()));
+            }
         }
         let mut next: Vec<Cell> = Vec::with_capacity(a_count);
         let mut running = Cell {
@@ -2152,5 +2236,106 @@ mod tests {
             .expect("the kept note");
         assert!((merged.audio_end - merged.audio_start - 1.0).abs() < 0.2,
             "merged note keeps the longest duration: {:.3}", merged.duration());
+    }
+
+    #[test]
+    fn a_chord_moves_off_an_attack_missing_its_member_to_one_that_sounds_it() {
+        // The medley's 1:15 in miniature: the score prints an E+F#
+        // eighth, the pianist holds an F#+G tremolo for a second, then
+        // attacks E+F#. Stage 1 left E+F# 0.565 s early — inside the
+        // tremolo, where E is literally absent but F# rings loudly, so
+        // the weighted presence fit still scored the match (F# alone).
+        // The member-absence gate must reject every tremolo attack, and
+        // the rescue reach must find the E+F# attack just beyond the
+        // ordinary ±0.51 s window.
+        const HOP: f64 = 0.01;
+        let total = 220_usize;
+        let mut frames = vec![[0.0_f32; 12]; total];
+        let paint = |frames: &mut [[f32; 12]],
+                     range: std::ops::RangeInclusive<usize>,
+                     bins: &[(usize, f32)]| {
+            for f in range {
+                // A tiny per-frame loudness wobble keeps the flux
+                // median above zero, so `audio_attacks` selects real
+                // attacks rather than every flat frame.
+                let wobble = 1.0 + 0.01 * (f % 3) as f32;
+                for &(pc, amp) in bins {
+                    frames[f][pc] = amp * wobble;
+                }
+            }
+        };
+        // F#+G tremolo (E absent throughout) with re-articulations.
+        paint(&mut frames, 30..=119, &[(6, 1.0), (7, 1.0)]);
+        for f in [45, 60, 75, 90, 105] {
+            frames[f] = [0.0; 12];
+            frames[f][6] = 0.3;
+            frames[f][7] = 0.3;
+        }
+        paint(&mut frames, 120..=140, &[(4, 1.0), (6, 1.0)]); // E+F#
+        paint(&mut frames, 141..=161, &[(9, 1.0), (0, 1.0)]); // A+C
+        paint(&mut frames, 162..=179, &[(4, 1.0)]); // E
+        paint(&mut frames, 180..=194, &[(7, 1.0), (11, 1.0), (2, 1.0)]); // G+B+D
+        paint(&mut frames, 210..=219, &[(2, 1.0)]); // D
+
+        let note = |pitch: u8, score: f64, audio: f64| AlignedNoteEvent {
+            pitch,
+            audio_start: audio,
+            audio_end: audio + 0.25,
+            score_start: score,
+            score_end: score + 0.25,
+            velocity: 90,
+            track: 0,
+            confidence: 1.0,
+        };
+        // Stage-1 positions: E+F# sits 0.565 s inside the tremolo;
+        // every other group is already on its attack.
+        let aligned = vec![
+            note(66, 1.00, 0.300),
+            note(79, 1.00, 0.300),
+            note(76, 1.25, 0.635), // E+F#: inside the tremolo
+            note(78, 1.25, 0.635),
+            note(69, 1.50, 1.410),
+            note(72, 1.50, 1.410),
+            note(76, 1.75, 1.620),
+            note(55, 2.00, 1.800),
+            note(71, 2.00, 1.800),
+            note(74, 2.00, 1.800),
+            note(62, 2.10, 2.100),
+        ];
+
+        let knots = assign_onsets_to_attacks(&aligned, &frames, HOP);
+        let target = |score: f64| -> f64 {
+            let (_, delta) = knots
+                .iter()
+                .find(|(s, _)| (s - score).abs() < 1e-9)
+                .unwrap_or_else(|| panic!("group at {score} should pin: {knots:?}"));
+            let current = aligned
+                .iter()
+                .find(|n| (n.score_start - score).abs() < 1e-9)
+                .expect("group member")
+                .audio_start;
+            current + delta
+        };
+
+        assert!(
+            (target(1.25) - 1.20).abs() < 0.06,
+            "E+F# should rescue to the attack that sounds it (1.20): {:.3}",
+            target(1.25)
+        );
+        // Groups with a voiced attack in the ordinary reach stay on
+        // it — the rescue never fires speculatively.
+        assert!((target(1.00) - 0.30).abs() < 0.03, "F#+G at {:.3}", target(1.00));
+        assert!((target(1.50) - 1.41).abs() < 0.03, "A+C at {:.3}", target(1.50));
+        assert!((target(1.75) - 1.62).abs() < 0.03, "E at {:.3}", target(1.75));
+        assert!((target(2.00) - 1.80).abs() < 0.03, "G+B+D at {:.3}", target(2.00));
+        assert!((target(2.10) - 2.10).abs() < 0.03, "D at {:.3}", target(2.10));
+
+        // Every group pins, and targets stay ordered in score time.
+        let mut previous = f64::NEG_INFINITY;
+        for (score, _) in &knots {
+            let t = target(*score);
+            assert!(t >= previous, "knots must stay ordered: {knots:?}");
+            previous = t;
+        }
     }
 }
