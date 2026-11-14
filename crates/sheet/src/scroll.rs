@@ -28,18 +28,30 @@ use crate::strip::MeasureBox;
 /// it entered it. Below that, ordinary accelerando is left alone —
 /// only the crawl→run snap gets a glide ramp.
 const GLIDE_RAMP_RATIO: f64 = 3.0;
-/// Ramp time, as a fraction of the burst segment's duration. Kept
-/// small so the flat core keeps most of the segment (and the peak
-/// stays near the segment's own average, not a cartwheel).
-const GLIDE_RAMP_FRACTION: f64 = 0.10;
-/// Floor on a ramp's duration, so even a short burst gets a visible
-/// (not sub-frame) acceleration edge.
-const GLIDE_RAMP_MIN_S: f64 = 0.03;
-/// Velocity steps in each ramp. A step is one linear segment; three
-/// steps make the ramp readable without fragmenting short segments.
-const GLIDE_RAMP_STEPS: usize = 3;
+/// Ramp time, as a fraction of the burst segment's duration. Large
+/// enough that the acceleration edge spans several rendered frames:
+/// a ramp the eye cannot see is no ramp at all, and the pinned
+/// segment average sets the core speed either way.
+const GLIDE_RAMP_FRACTION: f64 = 0.35;
+/// Floor on a ramp's duration. At 30 fps anything under ~0.1 s
+/// collapses back into a single-frame jump — exactly the defect this
+/// smoothing exists to remove.
+const GLIDE_RAMP_MIN_S: f64 = 0.12;
+/// Velocity steps in each ramp. A step is one linear segment; six
+/// steps shape a readable S-curve without fragmenting the segment.
+const GLIDE_RAMP_STEPS: usize = 6;
 /// Below this velocity, ratios divide by noise instead of by motion.
 const GLIDE_EPS_PX_PER_S: f64 = 0.05;
+/// The crawl feeding a burst lifts early: the last part of the crawl
+/// (this fraction of it, at least) accelerates toward the run instead
+/// of holding crawl speed until the burst's first frame.
+const GLIDE_PRE_TAIL_FRACTION: f64 = 0.20;
+/// Floor on the pre-tail's duration, same reasoning as the ramp floor.
+const GLIDE_PRE_TAIL_MIN_S: f64 = 0.10;
+/// The pre-tail climbs to this multiple of the crawl's speed (capped
+/// at half the run's speed), so the seam into the entry ramp is a
+/// continuation, not a second discontinuity.
+const GLIDE_PRE_TAIL_LIFT: f64 = 2.5;
 
 /// One scroll anchor: at audio time `.0` the playhead is at strip x `.1`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -347,8 +359,11 @@ fn smooth_burst_glides(knots: &[ScrollKnot]) -> Vec<ScrollKnot> {
             (b.x - a.x) as f64 / dt
         }
     };
-    let mut out: Vec<ScrollKnot> = Vec::with_capacity(knots.len() + 8);
+    let mut out: Vec<ScrollKnot> = Vec::with_capacity(knots.len() + 16);
     out.push(knots[0]);
+    // Seam velocity handed to the burst's entry ramp when the crawl
+    // before it already began lifting (set by the pre-tail below).
+    let mut lifted: Option<f64> = None;
     for i in 1..knots.len() - 1 {
         let prev = &knots[i - 1];
         let cur = &knots[i];
@@ -359,8 +374,45 @@ fn smooth_burst_glides(knots: &[ScrollKnot]) -> Vec<ScrollKnot> {
         let burst = dt > 0.0
             && v_out >= GLIDE_RAMP_RATIO * v_in.max(GLIDE_EPS_PX_PER_S)
             && next.x > cur.x;
+        let v_start = lifted.take().unwrap_or(v_in);
         if !burst {
             out.push(*cur);
+            // A crawl whose next segment is a burst lifts early: lay
+            // an accelerating tail into the crawl so the pickup starts
+            // while the held note still sounds, not on the burst's
+            // first frame. The tail climbs to ``v_lift`` and hands it
+            // to the entry ramp as its starting speed.
+            if i + 2 < knots.len() && dt > 0.0 && next.x > cur.x {
+                let after = seg_vel(next, &knots[i + 2]);
+                let crawl = v_out.max(GLIDE_EPS_PX_PER_S);
+                if after >= GLIDE_RAMP_RATIO * crawl && knots[i + 2].x > next.x {
+                    let t_p = (GLIDE_PRE_TAIL_FRACTION * dt)
+                        .max(GLIDE_PRE_TAIL_MIN_S)
+                        .min(dt / 2.0);
+                    let v_lift = (GLIDE_PRE_TAIL_LIFT * crawl).min(after / 2.0).max(crawl);
+                    let tail_px = (crawl + v_lift) / 2.0 * t_p;
+                    let span = f64::from(next.x - cur.x);
+                    // The crawl's front must keep positive headroom, or
+                    // the lift would stall it into a freeze.
+                    if t_p > 0.0 && span > tail_px * 1.5 {
+                        let v_front = (span - tail_px) / (dt - t_p);
+                        let steps = GLIDE_RAMP_STEPS;
+                        let dt_p = t_p / steps as f64;
+                        let mut t = cur.time + (dt - t_p);
+                        let mut x = f64::from(cur.x) + v_front * (dt - t_p);
+                        // The final half-step is implied by the straight
+                        // line into the exact ``next`` anchor (pushed at
+                        // the next iteration), keeping it bit-exact.
+                        for k in 1..steps {
+                            let vel = crawl + (v_lift - crawl) * (k as f64 - 0.5) / steps as f64;
+                            t += dt_p;
+                            x += vel * dt_p;
+                            out.push(ScrollKnot { time: t, x: x as f32 });
+                        }
+                        lifted = Some(v_lift);
+                    }
+                }
+            }
             continue;
         }
         // A true spike also brakes out the far side of the run; a run
@@ -374,17 +426,18 @@ fn smooth_burst_glides(knots: &[ScrollKnot]) -> Vec<ScrollKnot> {
         let x_total = f64::from(next.x - cur.x);
         let t_e = (GLIDE_RAMP_FRACTION * dt)
             .max(GLIDE_RAMP_MIN_S)
-            .min(dt / 3.0);
+            .min(dt / 2.0);
         let t_x = if spike { t_e } else { 0.0 };
-        let t_f = dt - t_e - t_x;
-        if t_f <= 0.0 {
+        let mut t_f = dt - t_e - t_x;
+        if t_f < -1e-6 {
             out.push(*cur);
             continue;
         }
+        t_f = t_f.max(0.0);
         // The flat core that covers the distance the two ramps do not.
         let v_flat =
-            (x_total - v_in * t_e / 2.0 - v_after * t_x / 2.0) / (t_e / 2.0 + t_f + t_x / 2.0);
-        if !v_flat.is_finite() || v_flat <= GLIDE_EPS_PX_PER_S {
+            (x_total - v_start * t_e / 2.0 - v_after * t_x / 2.0) / (t_e / 2.0 + t_f + t_x / 2.0);
+        if !v_flat.is_finite() || v_flat <= v_start + GLIDE_EPS_PX_PER_S {
             out.push(*cur);
             continue;
         }
@@ -393,20 +446,21 @@ fn smooth_burst_glides(knots: &[ScrollKnot]) -> Vec<ScrollKnot> {
         let dt_e = t_e / steps as f64;
         let mut t = cur.time;
         let mut x = f64::from(cur.x);
-        // Ramp in: step velocities climb from the crawl's to the core.
+        // Ramp in: step velocities climb from the seam the crawl left
+        // off at (crawl speed when no pre-tail ran) to the core.
         for k in 1..=steps {
-            let vel = v_in + (v_flat - v_in) * (k as f64 - 0.5) / steps as f64;
+            let vel = v_start + (v_flat - v_start) * (k as f64 - 0.5) / steps as f64;
             t += dt_e;
             x += vel * dt_e;
             out.push(ScrollKnot { time: t, x: x as f32 });
         }
         // The run itself at its (slightly raised) average speed. Only
-        // keep this knot when an exit ramp follows; without one the
-        // flat segment ends exactly on the original ``next`` anchor
-        // (duplicating its time).
+        // keep this knot when a positive-length core separates it from
+        // the entry ramp; without one the flat segment ends exactly on
+        // the original ``next`` anchor (duplicating its time).
         t += t_f;
         x += v_flat * t_f;
-        if t_x > 0.0 {
+        if t_x > 0.0 && t_f > 0.0 {
             out.push(ScrollKnot { time: t, x: x as f32 });
         }
         // Ramp out: brake toward the next segment's speed. The final
@@ -801,6 +855,13 @@ mod tests {
             .filter(|knot| knot.time > 4.0 && knot.time < 4.5)
             .count();
         assert!(interior >= 4, "burst should be subdivided: {knots:?}");
+
+        // The crawl feeding the burst lifts before the run: its front
+        // stays at crawl speed while its tail accelerates toward it.
+        let early = f64::from(map.x_at(3.5) - map.x_at(2.5));
+        let late = f64::from(map.x_at(4.0) - map.x_at(3.6)) / 0.4;
+        assert!(early < 20.0, "crawl front stays at crawl speed: {early}");
+        assert!(late > 25.0, "crawl tail lifts toward the run: {late}");
 
         // Monotone in both axes, and total travel unchanged.
         assert!(knots
