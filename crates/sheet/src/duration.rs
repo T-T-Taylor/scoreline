@@ -396,6 +396,7 @@ mod tests {
             }],
             sheet: vec![meta],
             pages: vec![PageTranscription {
+                glyphs: Vec::new(),
                 image: Some(PageImage {
                     width: 300,
                     height: 60,

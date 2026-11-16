@@ -3395,6 +3395,7 @@ name = "scoreline-cli"
 version = "0.1.0"
 dependencies = [
  "image",
+ "pdfium-render",
  "scoreline-alignment",
  "scoreline-audio-features",
  "scoreline-core",

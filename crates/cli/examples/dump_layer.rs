@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use scoreline_alignment::align;
-use scoreline_pdf_input::{TranscribeOptions, transcribe_score};
+use scoreline_pdf_input::{transcribe_score, TranscribeOptions};
 use scoreline_sheet::SheetLayer;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -123,13 +123,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     std::fs::write(out.with_extension("measures.csv"), measures)?;
 
+    // The *lighting* windows — `audio_start` is the recording onset
+    // (or a stranded note's column reading instant), plus every ghost
+    // head adopted from the strip. Order of rows is the order the
+    // drawing pass evaluates them.
+    let mut highlight_rows = String::from("audio_start,audio_end,x,y,track,origin\n");
+    for highlight in layer.highlights() {
+        highlight_rows.push_str(&format!(
+            "{:.3},{:.3},{:.1},{:.1},{},{:?}\n",
+            highlight.audio_start,
+            highlight.audio_end,
+            highlight.spot.x,
+            highlight.spot.y,
+            highlight.spot.track,
+            highlight.spot.origin,
+        ));
+    }
+    std::fs::write(out.with_extension("highlights.csv"), highlight_rows)?;
+
+    let glyph_count: usize = score.pages.iter().map(|page| page.glyphs.len()).sum();
     println!(
-        "{} notes ({} with lit spots), {} highlights ({} adopted), {} measure boxes → {}.*",
+        "{} notes ({} with lit spots), {} highlights ({} adopted), {} measure boxes, {} vector glyphs → {}.*",
         aligned.timeline.notes.len(),
         matched,
         layer.highlights().len(),
         layer.highlights().len() - matched,
         strip.measures.len(),
+        glyph_count,
         out.display(),
     );
     Ok(())

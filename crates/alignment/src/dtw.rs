@@ -222,6 +222,12 @@ pub fn align(
     // `heal_collapsed_windows`) — honest durations, starts untouched.
     heal_collapsed_windows(&mut aligned_notes, &score_to_audio, hop, audio.audio_duration);
 
+    // The recording's own onset list. The score can only place notes it
+    // transcribed; a printed head the OMR dropped has no aligned row,
+    // and the sheet times that ghost from these attacks instead of
+    // interpolating a scroll position that may be a beat wrong.
+    let attack_times = audio_attacks(&audio.frames, hop);
+
     Ok(AlignmentResult {
         timeline: AlignedTimeline::new(
             aligned_notes,
@@ -229,7 +235,8 @@ pub fn align(
             audio.sample_rate,
             warp_path,
         )
-        .with_score_map(score_to_audio, hop),
+        .with_score_map(score_to_audio, hop)
+        .with_audio_attacks(attack_times),
         mean_path_cost: dtw.mean_cost,
     })
 }

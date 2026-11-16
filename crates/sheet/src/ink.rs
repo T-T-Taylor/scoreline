@@ -319,12 +319,7 @@ pub(crate) fn dark_mask(
 /// object's bounds across the band. Returns which pixels it cleared
 /// — [`bridge_erased`] may only restore those, so a ring's hole (the
 /// eraser never touched it) cannot be re-inked by a wall flanking it.
-pub(crate) fn erase_line_runs(
-    ink: &mut [bool],
-    w: usize,
-    h: usize,
-    space: f32,
-) -> Vec<bool> {
+pub(crate) fn erase_line_runs(ink: &mut [bool], w: usize, h: usize, space: f32) -> Vec<bool> {
     let mut erased = vec![false; w * h];
     let width_run = (space * LINE_RUN_WIDTH_SPACES).max(1.0) as usize;
     let height_run = (space * LINE_RUN_HEIGHT_SPACES).max(1.0) as usize;
@@ -381,13 +376,7 @@ pub(crate) fn erase_line_runs(
 /// One pass leaves a thick band's rows referencing each other's
 /// erasure — a 2-row band deadlocks, each row's both-sides check
 /// wanting the other restored first — so iterate to a fixed point.
-pub(crate) fn bridge_erased(
-    ink: &mut [bool],
-    erased: &[bool],
-    w: usize,
-    h: usize,
-    space: f32,
-) {
+pub(crate) fn bridge_erased(ink: &mut [bool], erased: &[bool], w: usize, h: usize, space: f32) {
     // How far the scan may skip consecutive erased pixels, in px: a
     // printed line's thickness with headroom.
     let max_skip = ((space * 0.25).ceil() as usize).max(1);
@@ -904,6 +893,74 @@ fn head_window(object: &InkObject, cx: f32, cy: f32, space: f32) -> Vec<(i32, i3
         .collect()
 }
 
+/// Builds a head from a known notehead centre — the vector-PDF path.
+///
+/// A born-digital score already knows where every notehead is; this
+/// finds the ink object hosting that point and returns the same head
+/// window the raster detector would have produced, so matching,
+/// recolor and chord completion all see one uniform head type. Only
+/// the *placement* is vector-proven here; the pixels are still real
+/// ink.
+pub(crate) fn head_from_center(
+    objects: &[InkObject],
+    cx: f32,
+    cy: f32,
+    space: f32,
+) -> Option<Head> {
+    let reach = (space * 0.6).max(2.0);
+    let mut best: Option<(usize, f32)> = None;
+    for (index, object) in objects.iter().enumerate() {
+        // Cheap bbox reject first: the centre must be near the object.
+        if cx < object.x0 as f32 - reach
+            || cx > object.x1 as f32 + reach
+            || cy < object.y0 as f32 - reach
+            || cy > object.y1 as f32 + reach
+        {
+            continue;
+        }
+        let distance = object
+            .pixels
+            .iter()
+            .map(|&(x, y)| {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                dx * dx + dy * dy
+            })
+            .fold(f32::INFINITY, f32::min);
+        if distance <= reach * reach && best.is_none_or(|(_, best)| distance < best) {
+            best = Some((index, distance));
+        }
+    }
+    let (object_index, _) = best?;
+    let pixels = head_window(&objects[object_index], cx, cy, space);
+    if pixels.is_empty() {
+        return None;
+    }
+    let (min_x, min_y) = pixels
+        .iter()
+        .copied()
+        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))?;
+    let (max_x, max_y) = pixels
+        .iter()
+        .copied()
+        .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))?;
+    let area = ((max_x - min_x + 1) * (max_y - min_y + 1)).max(1) as f32;
+    let fill = pixels.len() as f32 / area;
+    let kind = if fill >= 0.5 {
+        HeadKind::Filled
+    } else {
+        HeadKind::Hollow
+    };
+    Some(Head {
+        object_index,
+        pixels,
+        cx,
+        cy,
+        kind,
+        matched: false,
+    })
+}
+
 /// Rejects heads whose ink window is markedly taller than wide — the
 /// pixel signature of glyphs that pose as noteheads in every system's
 /// header, where beat-1 notes live and a false match would highlight
@@ -1244,11 +1301,9 @@ fn merge_line_split_holes(
         let mut pixels = a.pixels;
         pixels.extend(b.pixels);
         let n = pixels.len() as f32;
-        let (sum_x, sum_y) = pixels
-            .iter()
-            .fold((0.0_f32, 0.0_f32), |(sx, sy), &(x, y)| {
-                (sx + x as f32, sy + y as f32)
-            });
+        let (sum_x, sum_y) = pixels.iter().fold((0.0_f32, 0.0_f32), |(sx, sy), &(x, y)| {
+            (sx + x as f32, sy + y as f32)
+        });
         holes.push(Hole {
             cx: sum_x / n,
             cy: sum_y / n,
@@ -1327,7 +1382,12 @@ mod tests {
 
         let (_, heads) = extract_objects(
             &canvas,
-            Region { x: 0, y: 0, w: 240, h: 60 },
+            Region {
+                x: 0,
+                y: 0,
+                w: 240,
+                h: 60,
+            },
             8.0,
             &[],
             32.0,
@@ -1342,7 +1402,12 @@ mod tests {
         // band-wide chain.
         let (objects, _) = extract_objects(
             &canvas,
-            Region { x: 0, y: 0, w: 240, h: 60 },
+            Region {
+                x: 0,
+                y: 0,
+                w: 240,
+                h: 60,
+            },
             8.0,
             &[],
             32.0,
@@ -1371,7 +1436,18 @@ mod tests {
         fill_rect(&mut canvas, 200, 2, 200, 50); // barline
         fill_ellipse(&mut canvas, 80.0, 10.0, 1.2, 1.2); // staccato dot
 
-        let (objects, _heads) = extract_objects(&canvas, Region { x: 0, y: 0, w: 240, h: 60 }, 8.0, &[], 32.0);
+        let (objects, _heads) = extract_objects(
+            &canvas,
+            Region {
+                x: 0,
+                y: 0,
+                w: 240,
+                h: 60,
+            },
+            8.0,
+            &[],
+            32.0,
+        );
         assert_eq!(
             objects.len(),
             3,
@@ -1412,7 +1488,18 @@ mod tests {
         // the whole symbol, never past it.
         let mut canvas = RgbaImage::from_pixel(60, 40, PAPER);
         fill_ellipse(&mut canvas, 30.0, 20.0, 5.0, 3.5);
-        let (objects, _heads) = extract_objects(&canvas, Region { x: 0, y: 0, w: 60, h: 40 }, 8.0, &[], 32.0);
+        let (objects, _heads) = extract_objects(
+            &canvas,
+            Region {
+                x: 0,
+                y: 0,
+                w: 60,
+                h: 40,
+            },
+            8.0,
+            &[],
+            32.0,
+        );
         assert_eq!(objects.len(), 1);
         let object = &objects[0];
         let mut dark = 0_usize;
@@ -1441,7 +1528,18 @@ mod tests {
         // must come back in canvas space, not band-local.
         let mut canvas = RgbaImage::from_pixel(100, 40, PAPER);
         fill_ellipse(&mut canvas, 70.0, 20.0, 5.0, 3.5);
-        let (objects, _heads) = extract_objects(&canvas, Region { x: 40, y: 0, w: 60, h: 40 }, 8.0, &[], 32.0);
+        let (objects, _heads) = extract_objects(
+            &canvas,
+            Region {
+                x: 40,
+                y: 0,
+                w: 60,
+                h: 40,
+            },
+            8.0,
+            &[],
+            32.0,
+        );
         assert_eq!(objects.len(), 1);
         let (cx, cy) = objects[0].centroid();
         assert!((cx - 70.0).abs() < 1.5, "centroid x {cx} in canvas space");
@@ -1467,8 +1565,22 @@ mod tests {
         // crossing, as an engraving that runs lines through hollow
         // heads leaves it.
         fill_rect(&mut canvas, 118, 34, 122, 34);
-        let (_objects, heads) = extract_objects(&canvas, Region { x: 0, y: 0, w: 240, h: 60 }, 8.0, &[], 32.0);
-        let hollows: Vec<_> = heads.iter().filter(|h| h.kind == HeadKind::Hollow).collect();
+        let (_objects, heads) = extract_objects(
+            &canvas,
+            Region {
+                x: 0,
+                y: 0,
+                w: 240,
+                h: 60,
+            },
+            8.0,
+            &[],
+            32.0,
+        );
+        let hollows: Vec<_> = heads
+            .iter()
+            .filter(|h| h.kind == HeadKind::Hollow)
+            .collect();
         assert_eq!(hollows.len(), 1, "one merged head, got {heads:?}");
         assert!(
             (hollows[0].cy - 34.0).abs() < 1.5,
@@ -1490,13 +1602,30 @@ mod tests {
         fill_ellipse(&mut canvas, 50.0, 18.0, 5.0, 3.5);
         fill_ellipse(&mut canvas, 120.0, 34.0, 5.0, 3.5);
         clear_ellipse(&mut canvas, 120.0, 34.0, 2.5, 1.2);
-        let (objects, heads) = extract_objects(&canvas, Region { x: 0, y: 0, w: 240, h: 60 }, 8.0, &[], 32.0);
+        let (objects, heads) = extract_objects(
+            &canvas,
+            Region {
+                x: 0,
+                y: 0,
+                w: 240,
+                h: 60,
+            },
+            8.0,
+            &[],
+            32.0,
+        );
         assert_eq!(heads.len(), 2, "both heads detected: {heads:?}");
 
-        let filled = heads.iter().find(|h| h.kind == HeadKind::Filled).expect("filled");
+        let filled = heads
+            .iter()
+            .find(|h| h.kind == HeadKind::Filled)
+            .expect("filled");
         assert!((filled.cx - 50.0).abs() < 2.0, "filled cx {}", filled.cx);
         assert!((filled.cy - 18.0).abs() < 2.0, "filled cy {}", filled.cy);
-        let hollow = heads.iter().find(|h| h.kind == HeadKind::Hollow).expect("hollow");
+        let hollow = heads
+            .iter()
+            .find(|h| h.kind == HeadKind::Hollow)
+            .expect("hollow");
         assert!((hollow.cx - 120.0).abs() < 2.0, "hollow cx {}", hollow.cx);
         assert!((hollow.cy - 34.0).abs() < 2.0, "hollow cy {}", hollow.cy);
         assert!(
@@ -1515,7 +1644,18 @@ mod tests {
         fill_rect(&mut canvas, 60, 4, 60, 40); // stem, 36px tall
         fill_ellipse(&mut canvas, 90.0, 10.0, 1.2, 1.2); // staccato dot
         fill_rect(&mut canvas, 100, 6, 160, 8); // beam
-        let (_objects, heads) = extract_objects(&canvas, Region { x: 0, y: 0, w: 240, h: 60 }, 8.0, &[], 32.0);
+        let (_objects, heads) = extract_objects(
+            &canvas,
+            Region {
+                x: 0,
+                y: 0,
+                w: 240,
+                h: 60,
+            },
+            8.0,
+            &[],
+            32.0,
+        );
         assert!(heads.is_empty(), "no heads in stem/dot/beam ink: {heads:?}");
     }
 
@@ -1530,7 +1670,18 @@ mod tests {
         fill_rect(&mut canvas, 80, 12, 82, 30);
         fill_ellipse(&mut canvas, 84.0, 32.0, 4.0, 3.0);
         clear_ellipse(&mut canvas, 84.0, 32.0, 2.0, 1.0);
-        let (_objects, heads) = extract_objects(&canvas, Region { x: 0, y: 0, w: 240, h: 60 }, 8.0, &[], 32.0);
+        let (_objects, heads) = extract_objects(
+            &canvas,
+            Region {
+                x: 0,
+                y: 0,
+                w: 240,
+                h: 60,
+            },
+            8.0,
+            &[],
+            32.0,
+        );
         assert!(
             !heads.iter().any(|h| h.kind == HeadKind::Hollow),
             "a flat's bowl must not claim a hollow head: {heads:?}"
@@ -1552,13 +1703,35 @@ mod tests {
         fill_ellipse(&mut canvas, 70.0, 4.0, 4.0, 3.5); // a bold glyph blob
 
         let staff_rows = [40.0, 48.0, 56.0, 64.0, 72.0];
-        let (_objects, heads) = extract_objects(&canvas, Region { x: 0, y: 0, w: 240, h: 100 }, 8.0, &staff_rows, 32.0);
+        let (_objects, heads) = extract_objects(
+            &canvas,
+            Region {
+                x: 0,
+                y: 0,
+                w: 240,
+                h: 100,
+            },
+            8.0,
+            &staff_rows,
+            32.0,
+        );
         assert!(
             heads.is_empty(),
             "ink four spaces above the top line must not be a head: {heads:?}"
         );
 
-        let (_objects, ungated) = extract_objects(&canvas, Region { x: 0, y: 0, w: 240, h: 100 }, 8.0, &[], 32.0);
+        let (_objects, ungated) = extract_objects(
+            &canvas,
+            Region {
+                x: 0,
+                y: 0,
+                w: 240,
+                h: 100,
+            },
+            8.0,
+            &[],
+            32.0,
+        );
         assert_eq!(
             ungated.len(),
             1,

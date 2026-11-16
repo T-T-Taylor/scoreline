@@ -430,6 +430,7 @@ fn tiny_score() -> TranscribedScore {
         notes: vec![note(60, 0.0, 0), note(64, 4.0, 0)],
         sheet: vec![meta(0, 0, 4), meta(1, 2, 4)],
         pages: vec![PageTranscription {
+            glyphs: Vec::new(),
             image: Some(tiny_page()),
             notes: Vec::new(),
             sheet: Vec::new(),

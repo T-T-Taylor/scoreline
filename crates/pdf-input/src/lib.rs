@@ -125,6 +125,11 @@ pub struct PageTranscription {
     pub sheet: Vec<SheetNoteMeta>,
     /// This page's measures, on the page's local clock.
     pub measures: Vec<MeasureSpan>,
+    /// Notation-font glyphs on this page, in page-image pixels. Empty
+    /// for a scanned PDF or a PDF without a notation text layer; the
+    /// strip then falls back to raster head detection. See
+    /// [`pdf::page_glyphs`].
+    pub glyphs: Vec<crate::pdf::PageGlyph>,
 }
 
 /// A fully transcribed PDF: merged notes for alignment, plus everything
@@ -156,8 +161,7 @@ pub fn pdf_to_notes(
 ) -> Result<Vec<NoteEvent>, PdfInputError> {
     let pdf_path = pdf_path.as_ref();
 
-    let scratch = std::env::temp_dir()
-        .join(format!("scoreline-omr-{}", std::process::id()));
+    let scratch = std::env::temp_dir().join(format!("scoreline-omr-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).map_err(|error| {
         PdfInputError::OmerUnavailable(format!("can't create scratch dir: {error}"))
     })?;
@@ -181,8 +185,7 @@ pub fn transcribe_score(
 ) -> Result<TranscribedScore, PdfInputError> {
     let pdf_path = pdf_path.as_ref();
 
-    let scratch = std::env::temp_dir()
-        .join(format!("scoreline-omr-{}", std::process::id()));
+    let scratch = std::env::temp_dir().join(format!("scoreline-omr-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).map_err(|error| {
         PdfInputError::OmerUnavailable(format!("can't create scratch dir: {error}"))
     })?;
@@ -203,6 +206,14 @@ fn transcribe_with_scratch(
     collect_images: bool,
 ) -> Result<TranscribedScore, PdfInputError> {
     let images = pdf::render_pages(pdf_path, options.dpi, scratch)?;
+    // Born-digital scores carry their noteheads as positioned glyphs;
+    // a scanned PDF returns empty lists and the strip uses raster
+    // detection. Never fatal: this is an optimization with a fallback.
+    let glyphs: Vec<Vec<pdf::PageGlyph>> = if collect_images {
+        pdf::page_glyphs(pdf_path, options.dpi).unwrap_or_else(|_| vec![Vec::new(); images.len()])
+    } else {
+        Vec::new()
+    };
 
     // The per-page cache directory for this exact PDF at this exact DPI.
     let cache_dir = options
@@ -233,12 +244,11 @@ fn transcribe_with_scratch(
                 xml_path
             }
         };
-        let xml = std::fs::read_to_string(&xml_path).map_err(|error| {
-            PdfInputError::OmerFailed {
+        let xml =
+            std::fs::read_to_string(&xml_path).map_err(|error| PdfInputError::OmerFailed {
                 page,
                 message: format!("can't read oemer output {}: {error}", xml_path.display()),
-            }
-        })?;
+            })?;
 
         let parsed = musicxml::parse_musicxml(&xml)?;
 
@@ -292,6 +302,7 @@ fn transcribe_with_scratch(
             notes: page_notes,
             sheet: page_sheet,
             measures: page_measures,
+            glyphs: glyphs.get(page).cloned().unwrap_or_default(),
         });
 
         page_offset += page_length;
@@ -358,7 +369,10 @@ fn cached_xml(cache_dir: &Path, page: usize) -> Option<PathBuf> {
 /// be written costs a re-transcription next run, nothing worse.
 fn store_xml(cache_dir: &Path, page: usize, xml_path: &Path) {
     if std::fs::create_dir_all(cache_dir).is_ok() {
-        let _ = std::fs::copy(xml_path, cache_dir.join(format!("page-{:03}.xml", page + 1)));
+        let _ = std::fs::copy(
+            xml_path,
+            cache_dir.join(format!("page-{:03}.xml", page + 1)),
+        );
     }
 }
 
@@ -384,7 +398,11 @@ mod tests {
         let a = cache_key(&pdf, 300);
         assert_eq!(a, cache_key(&pdf, 300), "same content + dpi → same key");
 
-        assert_ne!(a, cache_key(&other, 300), "different content → different key");
+        assert_ne!(
+            a,
+            cache_key(&other, 300),
+            "different content → different key"
+        );
         assert_ne!(a, cache_key(&pdf, 200), "different dpi → different key");
 
         let _ = std::fs::remove_file(&pdf);
@@ -393,8 +411,8 @@ mod tests {
 
     #[test]
     fn cache_round_trip_per_page() {
-        let dir = std::env::temp_dir()
-            .join(format!("scoreline-cache-roundtrip-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("scoreline-cache-roundtrip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("cache dir");
 

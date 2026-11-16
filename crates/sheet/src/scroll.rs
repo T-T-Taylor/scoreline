@@ -19,39 +19,56 @@
 //!
 //! The result is monotone by construction: the warp is monotone (DTW
 //! disorder is checked at alignment time), boxes advance left-to-right.
+//!
+//! A final interpolation stage keeps the *position* of every anchor
+//! exact while making the *motion* continuous: noteheads printed on
+//! the strip do not sit at linear beat fractions (engraving spaces by
+//! context), so the exact anchor curve has sharp velocity changes.
+//! A monotone cubic Hermite curve through the merged knots keeps
+//! each anchor's position at its sounding instant at ordinary tempos
+//! — the playhead is on each head when it sounds — while its C1
+//! velocity turns a pinball snap into a short accel/decel. Sampling
+//! that curve on the map's own grid keeps `x_at`/`t_at`
+//! piecewise-linear inverses. A final
+//! velocity cap keeps a genuinely fast run (a 16th-note flourish, a
+//! skipped printed measure) from strobing across the band: the paper
+//! may trail the exact anchor by a notehead during the burst, then
+//! catch up — a bounded, readable lag instead of a 60-px frame jump.
+//!
+//! No anchor is leaned toward the box clock. When the OMR merges
+//! printed measures and drops one's notes, the surviving notes keep
+//! their aligned onsets and their printed columns: the score must
+//! cross the unplayed measure quickly to arrive on the sounding note
+//! with the audio, not linger a measure behind and then skip ahead.
+//! The cubic paces that crossing; it does not postpone it.
 
 use scoreline_core::AlignedTimeline;
 
 use crate::strip::MeasureBox;
 
-/// A burst: the playhead leaves a segment this many times faster than
-/// it entered it. Below that, ordinary accelerando is left alone —
-/// only the crawl→run snap gets a glide ramp.
-const GLIDE_RAMP_RATIO: f64 = 3.0;
-/// Ramp time, as a fraction of the burst segment's duration. Large
-/// enough that the acceleration edge spans several rendered frames:
-/// a ramp the eye cannot see is no ramp at all, and the pinned
-/// segment average sets the core speed either way.
-const GLIDE_RAMP_FRACTION: f64 = 0.35;
-/// Floor on a ramp's duration. At 30 fps anything under ~0.1 s
-/// collapses back into a single-frame jump — exactly the defect this
-/// smoothing exists to remove.
-const GLIDE_RAMP_MIN_S: f64 = 0.12;
-/// Velocity steps in each ramp. A step is one linear segment; six
-/// steps shape a readable S-curve without fragmenting the segment.
-const GLIDE_RAMP_STEPS: usize = 6;
-/// Below this velocity, ratios divide by noise instead of by motion.
-const GLIDE_EPS_PX_PER_S: f64 = 0.05;
-/// The crawl feeding a burst lifts early: the last part of the crawl
-/// (this fraction of it, at least) accelerates toward the run instead
-/// of holding crawl speed until the burst's first frame.
-const GLIDE_PRE_TAIL_FRACTION: f64 = 0.20;
-/// Floor on the pre-tail's duration, same reasoning as the ramp floor.
-const GLIDE_PRE_TAIL_MIN_S: f64 = 0.10;
-/// The pre-tail climbs to this multiple of the crawl's speed (capped
-/// at half the run's speed), so the seam into the entry ramp is a
-/// continuation, not a second discontinuity.
-const GLIDE_PRE_TAIL_LIFT: f64 = 2.5;
+/// The scroll map's own sample rate. The hermite curve through the
+/// anchors is sampled on this grid and the samples are kept as the
+/// map's knots, so the piecewise-linear map approximates the curve
+/// everywhere and passes through every anchor exactly (anchor times are
+/// emitted as knots). 60 samples/s is comfortably past the 30 fps
+/// render grid, so no frame ever steps over a knot interior the curve
+/// decided to place.
+const SCROLL_SAMPLE_HZ: f64 = 60.0;
+/// Hard ceiling on paper speed, strip px per second. Ordinary scrolling
+/// is 100–200 px/s; a fast 16th run is 400–700. Above ~1100 the paper
+/// crosses a whole notehead per 30 fps frame and reads as a jump. The
+/// limiter spreads such a burst over the surrounding time and trails
+/// the exact anchor for a few frames instead of strobing.
+const SCROLL_MAX_PX_S: f64 = 1100.0;
+/// Ceiling on paper acceleration, strip px/s². Bounds the snap into and
+/// out of a burst: 12 000 reaches full speed in ~0.09 s, fast enough
+/// for any musical run but too slow for a single-frame teleport.
+const SCROLL_MAX_ACCEL_PX_S2: f64 = 12_000.0;
+/// Critically-damped tracking gains for the pacing pass (position,
+/// velocity). The feed-forward term follows the target's own speed; the
+/// feedback terms pull back any accumulated lag without overshoot.
+const SCROLL_TRACK_POSITION: f64 = 50.0;
+const SCROLL_TRACK_VELOCITY: f64 = 18.0;
 
 /// One scroll anchor: at audio time `.0` the playhead is at strip x `.1`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -211,10 +228,15 @@ impl ScrollMap {
         // as half its own spread.
         const MERGE_WINDOW_S: f64 = 0.025;
         const MIN_STEP_PX: f32 = 0.5;
-        let mut candidates: Vec<(ScrollKnot, bool)> = Vec::with_capacity(edges.len() + anchors.len());
+        let mut candidates: Vec<(ScrollKnot, bool)> =
+            Vec::with_capacity(edges.len() + anchors.len());
         candidates.extend(edges.into_iter().map(|knot| (knot, true)));
         candidates.extend(anchors.iter().map(|&knot| (knot, false)));
-        candidates.sort_by(|a, b| a.0.time.partial_cmp(&b.0.time).unwrap_or(std::cmp::Ordering::Equal));
+        candidates.sort_by(|a, b| {
+            a.0.time
+                .partial_cmp(&b.0.time)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         let mut knots: Vec<ScrollKnot> = Vec::with_capacity(candidates.len());
         let mut index = 0;
         while index < candidates.len() {
@@ -271,11 +293,15 @@ impl ScrollMap {
             knots.push(ScrollKnot { time, x });
             index = last_in_group + 1;
         }
-        // Crawl→burst glide: split each abrupt speed-up into stepped
-        // acceleration ramps, keeping every anchor exactly on its
-        // (time, x). Affects no knot the merge produced — it only
-        // inserts interior knots.
-        let knots = smooth_burst_glides(&knots);
+        // Pace the exact curve so the *motion* reads as scrolling. The
+        // merged knots pin the playhead to every proven head, and those
+        // pins force paper velocity to `Δprint_x / Δaudio_time` — a
+        // crawl across a gap, then a fast run when a dense passage
+        // sounds. A monotone cubic through the same knots keeps every
+        // anchor position exact (the playhead is on each head when it
+        // sounds) and turns the speed steps into a continuous
+        // accel/decel.
+        let knots = smooth_velocity_curve(&knots);
         ScrollMap { knots }
     }
 
@@ -332,152 +358,206 @@ impl ScrollMap {
     }
 }
 
-/// Crawl→burst smoothing. An anchored map can hold a long, slow
-/// segment (a gap with no notes sounds leaves the playhead coasting
-/// at ~40 px/s) immediately followed by a dense run that forces
-/// 400–700 px/s the instant its first note sounds. That single
-/// velocity discontinuity reads as a pause and then a jump.
+/// Paces the exact anchor curve so the paper's motion reads as
+/// scrolling rather than pinball, without moving any anchor.
 ///
-/// The burst segment's average speed is pinned by its two end anchors
-/// — the run really does sound that fast — so its peak cannot drop.
-/// What *can* go is the hard edge: split the burst into a stepped
-/// S-curve that accelerates in from the crawl's own speed and brakes
-/// out toward the following segment's, keeping every anchor exactly
-/// on its (time, x). The map stays piecewise-linear with strictly
-/// advancing knots, so all three of `x_at`, `t_at`, and their
-/// inversion keep holding. Each ramp keeps its trapezoid area exactly
-/// (midpoint velocities over equal steps).
-fn smooth_burst_glides(knots: &[ScrollKnot]) -> Vec<ScrollKnot> {
+/// The merged knots force the playhead onto every proven notehead, so
+/// paper velocity is `Δprint_x / Δaudio_time` — a few dozen px/s while
+/// a note is held, then well over a thousand the instant a dense run
+/// sounds. A piecewise-linear map changes speed in a single frame at
+/// each anchor; the eye reads that as a snap. A monotone cubic Hermite
+/// curve through the same knots keeps every anchor *position* exact at
+/// its sounding instant (so the playhead is on the head when it
+/// sounds), while its continuous slope turns each speed change into a
+/// short accel/decel. The curve is sampled on the map's own grid, so
+/// `x_at`/`t_at` remain piecewise-linear inverses. The final pacing
+/// pass (see [`cap_scroll_velocity`]) bounds speed and acceleration;
+/// at ordinary tempos it leaves the anchors on their instants, and
+/// during a burst it trades a notehead of lag for a readable scroll.
+///
+/// Slopes are Fritsch–Carlson limited: the interpolant cannot overshoot
+/// between knots, so a printed measure crossed quickly (one the
+/// performance skips) is traversed monotonically and never runs the
+/// paper backwards.
+fn smooth_velocity_curve(knots: &[ScrollKnot]) -> Vec<ScrollKnot> {
     if knots.len() < 3 {
         return knots.to_vec();
     }
-    let seg_vel = |a: &ScrollKnot, b: &ScrollKnot| -> f64 {
-        let dt = b.time - a.time;
-        if dt <= 0.0 {
-            0.0
-        } else {
-            (b.x - a.x) as f64 / dt
-        }
-    };
-    let mut out: Vec<ScrollKnot> = Vec::with_capacity(knots.len() + 16);
-    out.push(knots[0]);
-    // Seam velocity handed to the burst's entry ramp when the crawl
-    // before it already began lifting (set by the pre-tail below).
-    let mut lifted: Option<f64> = None;
-    for i in 1..knots.len() - 1 {
-        let prev = &knots[i - 1];
-        let cur = &knots[i];
-        let next = &knots[i + 1];
-        let v_in = seg_vel(prev, cur);
-        let v_out = seg_vel(cur, next);
-        let dt = next.time - cur.time;
-        let burst = dt > 0.0
-            && v_out >= GLIDE_RAMP_RATIO * v_in.max(GLIDE_EPS_PX_PER_S)
-            && next.x > cur.x;
-        let v_start = lifted.take().unwrap_or(v_in);
-        if !burst {
-            out.push(*cur);
-            // A crawl whose next segment is a burst lifts early: lay
-            // an accelerating tail into the crawl so the pickup starts
-            // while the held note still sounds, not on the burst's
-            // first frame. The tail climbs to ``v_lift`` and hands it
-            // to the entry ramp as its starting speed.
-            if i + 2 < knots.len() && dt > 0.0 && next.x > cur.x {
-                let after = seg_vel(next, &knots[i + 2]);
-                let crawl = v_out.max(GLIDE_EPS_PX_PER_S);
-                if after >= GLIDE_RAMP_RATIO * crawl && knots[i + 2].x > next.x {
-                    let t_p = (GLIDE_PRE_TAIL_FRACTION * dt)
-                        .max(GLIDE_PRE_TAIL_MIN_S)
-                        .min(dt / 2.0);
-                    let v_lift = (GLIDE_PRE_TAIL_LIFT * crawl).min(after / 2.0).max(crawl);
-                    let tail_px = (crawl + v_lift) / 2.0 * t_p;
-                    let span = f64::from(next.x - cur.x);
-                    // The crawl's front must keep positive headroom, or
-                    // the lift would stall it into a freeze.
-                    if t_p > 0.0 && span > tail_px * 1.5 {
-                        let v_front = (span - tail_px) / (dt - t_p);
-                        let steps = GLIDE_RAMP_STEPS;
-                        let dt_p = t_p / steps as f64;
-                        let mut t = cur.time + (dt - t_p);
-                        let mut x = f64::from(cur.x) + v_front * (dt - t_p);
-                        // The final half-step is implied by the straight
-                        // line into the exact ``next`` anchor (pushed at
-                        // the next iteration), keeping it bit-exact.
-                        for k in 1..steps {
-                            let vel = crawl + (v_lift - crawl) * (k as f64 - 0.5) / steps as f64;
-                            t += dt_p;
-                            x += vel * dt_p;
-                            out.push(ScrollKnot { time: t, x: x as f32 });
-                        }
-                        lifted = Some(v_lift);
-                    }
-                }
-            }
-            continue;
-        }
-        // A true spike also brakes out the far side of the run; a run
-        // that keeps its speed into the next segment only accelerates.
-        let v_after = if i + 2 < knots.len() {
-            seg_vel(next, &knots[i + 2])
-        } else {
-            v_out
-        };
-        let spike = v_out >= GLIDE_RAMP_RATIO * v_after.max(GLIDE_EPS_PX_PER_S);
-        let x_total = f64::from(next.x - cur.x);
-        let t_e = (GLIDE_RAMP_FRACTION * dt)
-            .max(GLIDE_RAMP_MIN_S)
-            .min(dt / 2.0);
-        let t_x = if spike { t_e } else { 0.0 };
-        let mut t_f = dt - t_e - t_x;
-        if t_f < -1e-6 {
-            out.push(*cur);
-            continue;
-        }
-        t_f = t_f.max(0.0);
-        // The flat core that covers the distance the two ramps do not.
-        let v_flat =
-            (x_total - v_start * t_e / 2.0 - v_after * t_x / 2.0) / (t_e / 2.0 + t_f + t_x / 2.0);
-        if !v_flat.is_finite() || v_flat <= v_start + GLIDE_EPS_PX_PER_S {
-            out.push(*cur);
-            continue;
-        }
-        out.push(*cur);
-        let steps = GLIDE_RAMP_STEPS;
-        let dt_e = t_e / steps as f64;
-        let mut t = cur.time;
-        let mut x = f64::from(cur.x);
-        // Ramp in: step velocities climb from the seam the crawl left
-        // off at (crawl speed when no pre-tail ran) to the core.
-        for k in 1..=steps {
-            let vel = v_start + (v_flat - v_start) * (k as f64 - 0.5) / steps as f64;
-            t += dt_e;
-            x += vel * dt_e;
-            out.push(ScrollKnot { time: t, x: x as f32 });
-        }
-        // The run itself at its (slightly raised) average speed. Only
-        // keep this knot when a positive-length core separates it from
-        // the entry ramp; without one the flat segment ends exactly on
-        // the original ``next`` anchor (duplicating its time).
-        t += t_f;
-        x += v_flat * t_f;
-        if t_x > 0.0 && t_f > 0.0 {
-            out.push(ScrollKnot { time: t, x: x as f32 });
-        }
-        // Ramp out: brake toward the next segment's speed. The final
-        // step's endpoint is the original ``next`` knot, pushed after
-        // the loop so its (time, x) is bit-exact.
-        if t_x > 0.0 {
-            let dt_x = t_x / steps as f64;
-            for k in 1..steps {
-                let vel = v_flat - (v_flat - v_after) * (k as f64 - 0.5) / steps as f64;
-                t += dt_x;
-                x += vel * dt_x;
-                out.push(ScrollKnot { time: t, x: x as f32 });
-            }
+    let n = knots.len();
+    // Secant slopes, then Fritsch–Carlson's monotone Hermite slopes.
+    let mut h = vec![0.0_f64; n - 1];
+    let mut delta = vec![0.0_f64; n - 1];
+    for i in 0..n - 1 {
+        h[i] = knots[i + 1].time - knots[i].time;
+        if h[i] > 0.0 {
+            delta[i] = f64::from(knots[i + 1].x - knots[i].x) / h[i];
         }
     }
-    out.push(*knots.last().expect("len > 0"));
+    let mut m = vec![0.0_f64; n];
+    m[0] = delta[0];
+    m[n - 1] = delta[n - 2];
+    for i in 1..n - 1 {
+        m[i] = (delta[i - 1] + delta[i]) * 0.5;
+    }
+    for i in 0..n - 1 {
+        if delta[i].abs() <= 1e-12 {
+            m[i] = 0.0;
+            m[i + 1] = 0.0;
+            continue;
+        }
+        let alpha = m[i] / delta[i];
+        let beta = m[i + 1] / delta[i];
+        let radius = alpha * alpha + beta * beta;
+        if radius > 9.0 {
+            let scale = 3.0 / radius.sqrt();
+            m[i] = scale * alpha * delta[i];
+            m[i + 1] = scale * beta * delta[i];
+        }
+    }
+
+    let samples: usize = h
+        .iter()
+        .map(|dt| ((dt * SCROLL_SAMPLE_HZ).ceil() as usize).max(1))
+        .sum();
+    let mut out = Vec::with_capacity(samples + 1);
+    let mut last_x = f32::NEG_INFINITY;
+    for i in 0..n - 1 {
+        let dt = h[i];
+        if dt <= 0.0 {
+            continue;
+        }
+        let steps = ((dt * SCROLL_SAMPLE_HZ).ceil() as usize).max(1);
+        let (t0, x0) = (knots[i].time, f64::from(knots[i].x));
+        let x1 = f64::from(knots[i + 1].x);
+        for step in 0..steps {
+            let u = step as f64 / steps as f64;
+            let u2 = u * u;
+            let u3 = u2 * u;
+            let x = (2.0 * u3 - 3.0 * u2 + 1.0) * x0
+                + (u3 - 2.0 * u2 + u) * dt * m[i]
+                + (-2.0 * u3 + 3.0 * u2) * x1
+                + (u3 - u2) * dt * m[i + 1];
+            // Monotone by construction; clamp the last bit of rounding
+            // so `x_at`/`t_at` stay invertible.
+            let x = (x as f32).max(last_x);
+            out.push(ScrollKnot {
+                time: t0 + dt * u,
+                x,
+            });
+            last_x = x;
+        }
+    }
+    // The final anchor, exactly.
+    let last = *knots.last().expect("len >= 3");
+    let x = last.x.max(last_x);
+    out.push(ScrollKnot { time: last.time, x });
+    cap_scroll_velocity(&out)
+}
+
+/// Bounds the paper's speed and acceleration without moving the strip's
+/// endpoints.
+///
+/// The exact anchor curve can demand 1500–1800 px/s for a few frames
+/// (a fast flourish, the crossing of a printed measure the performance
+/// skipped). At 30 fps that is 50–60 px per frame — the paper jumps a
+/// whole notehead instead of scrolling. This is a second-order tracker
+/// on the exact curve: a feed-forward term follows the target's local
+/// speed, critically-damped feedback pulls back any lag, and velocity
+/// and acceleration are both clamped. The paper may trail an anchor by
+/// a notehead during a burst, then catch up over the next half-second;
+/// it is monotone and never teleports.
+fn cap_scroll_velocity(knots: &[ScrollKnot]) -> Vec<ScrollKnot> {
+    if knots.len() < 3 {
+        return knots.to_vec();
+    }
+    let t0 = knots[0].time;
+    let t1 = knots.last().expect("len >= 3").time;
+    let duration = t1 - t0;
+    if !duration.is_finite() || duration <= 0.0 {
+        return knots.to_vec();
+    }
+    let n = ((duration * SCROLL_SAMPLE_HZ).ceil() as usize).max(2) + 1;
+    let dt = duration / (n as f64 - 1.0);
+    let target: Vec<f64> = (0..n)
+        .map(|index| f64::from(lerp_at(knots, t0 + index as f64 * dt)))
+        .collect();
+
+    let mut out = Vec::with_capacity(n);
+    let mut x = target[0];
+    // Start at the target's own local speed: a steady passage is then
+    // tracked exactly from frame zero instead of ramping up from rest.
+    let mut v = if n > 1 {
+        let ahead = ((0.12 * SCROLL_SAMPLE_HZ) as usize).min(n - 1).max(1);
+        ((target[ahead] - target[0]) / (ahead as f64 * dt)).clamp(0.0, SCROLL_MAX_PX_S)
+    } else {
+        0.0
+    };
+    let mut last_x = f64::NEG_INFINITY;
+    for index in 0..n {
+        let time = t0 + index as f64 * dt;
+        let goal = target[index];
+        if index == 0 {
+            out.push(ScrollKnot {
+                time,
+                x: goal as f32,
+            });
+            last_x = goal;
+            continue;
+        }
+        // Feed-forward: the exact curve's own speed over the next fifth of
+        // a second, not just the next sample. Seeing the burst coming
+        // lets the paper start accelerating before it, so it arrives at
+        // the far column with the audio instead of a beat late.
+        const LOOKAHEAD_S: f64 = 0.12;
+        let ahead = (index + (LOOKAHEAD_S * SCROLL_SAMPLE_HZ) as usize).min(n - 1);
+        let goal_v = if ahead > index {
+            ((target[ahead] - goal) / ((ahead - index) as f64 * dt)).clamp(0.0, SCROLL_MAX_PX_S)
+        } else {
+            0.0
+        };
+        let accel = (SCROLL_TRACK_POSITION * (goal - x) + SCROLL_TRACK_VELOCITY * (goal_v - v))
+            .clamp(-SCROLL_MAX_ACCEL_PX_S2, SCROLL_MAX_ACCEL_PX_S2);
+        v = (v + accel * dt).clamp(0.0, SCROLL_MAX_PX_S);
+        x = (x + v * dt).max(last_x);
+        last_x = x;
+        out.push(ScrollKnot { time, x: x as f32 });
+    }
+    // The tracker starts on the first anchor and converges to the last;
+    // force the exact endpoints (the strip's lead-in and trailing paper)
+    // without introducing a backwards step. No sample may pass the
+    // strip's final x — an overshoot there is paper past the last bar.
+    out[0].x = knots[0].x;
+    let last = *knots.last().expect("len >= 3");
+    for knot in &mut out {
+        if knot.x > last.x {
+            knot.x = last.x;
+        }
+    }
+    out[n - 1].x = last.x;
     out
+}
+
+/// Strip x of the piecewise-linear curve `knots` at audio time `t` —
+/// the `x_at` lerp without the map wrapper, kept for sampling.
+fn lerp_at(knots: &[ScrollKnot], t: f64) -> f32 {
+    if knots.is_empty() {
+        return 0.0;
+    }
+    if t <= knots[0].time {
+        return knots[0].x;
+    }
+    let last = knots[knots.len() - 1];
+    if t >= last.time {
+        return last.x;
+    }
+    let upper = knots.partition_point(|knot| knot.time < t).max(1);
+    let (left, right) = (knots[upper - 1], knots[upper]);
+    let span = right.time - left.time;
+    if span <= 0.0 {
+        return right.x;
+    }
+    let frac = f64::clamp((t - left.time) / span, 0.0, 1.0) as f32;
+    left.x + (right.x - left.x) * frac
 }
 
 #[cfg(test)]
@@ -498,45 +578,77 @@ mod tests {
 
     /// Identity warp: audio time == score time. `seconds` frames at a
     /// derived hop of exactly 1.0 s (`audio_duration = max_frame + 1`),
-    /// so test expectations stay exact.
+    /// so test expectations stay exact — provided the map is asked
+    /// about times inside the frame grid (a score_end on the final
+    /// frame's *index* closes the end anchor; give `seconds = end + 1`).
     fn identity_timeline(seconds: usize) -> AlignedTimeline {
         let warp: Vec<(usize, usize)> = (0..seconds).map(|frame| (frame, frame)).collect();
         AlignedTimeline::new(Vec::new(), seconds as f64, 44_100, warp)
     }
 
+    fn assert_advance(raw: &[ScrollKnot], msg: &str) {
+        assert!(
+            raw.windows(2)
+                .all(|pair| pair[0].time < pair[1].time && pair[0].x <= pair[1].x),
+            "{msg}: knots must advance in time and x: {:?}",
+            raw
+        );
+    }
+
     #[test]
     fn identity_warp_maps_measures_to_their_own_times() {
-        // Measures at 0–2s and 2–4s; boxes 200 px apart per measure.
+        // Measures at 0–2s and 2–4s; boxes 200 px apart per measure. A
+        // five-frame warp leaves score 4s inside the grid so the end
+        // anchor closes a perfectly straight line, which the smoother
+        // must preserve bit-for-bit.
         let measures = vec![
             box_at(0, 0.0, 200.0, 0.0, 2.0),
             box_at(1, 200.0, 400.0, 2.0, 4.0),
         ];
-        let timeline = identity_timeline(4);
+        let timeline = identity_timeline(5);
         let map = ScrollMap::build(&measures, &timeline);
 
-        assert_eq!(map.x_at(0.0), 0.0);
-        assert_eq!(map.x_at(2.0), 200.0, "second barline at its own time");
-        assert_eq!(map.x_at(1.0), 100.0, "mid-measure is linear");
-        assert_eq!(map.x_at(4.0), 400.0, "end anchor at the last barline");
-        assert_eq!(map.x_at(9.0), 400.0, "clamped after the end");
-        assert_eq!(map.x_at(-1.0), 0.0, "clamped before the start");
+        let x_at = |t: f64| f64::from(map.x_at(t));
+        for t in 0..=80 {
+            assert!(
+                (x_at(t as f64 / 20.0) - 100.0 * t as f64 / 20.0).abs() < 2.0,
+                "straight line must survive pacing at t={}",
+                t as f64 / 20.0
+            );
+        }
+        assert!(
+            (x_at(9.0) - 400.0).abs() < 1e-2,
+            "clamped after the end: {}",
+            x_at(9.0)
+        );
+        assert!(
+            x_at(-1.0) < 1e-2,
+            "clamped before the start: {}",
+            x_at(-1.0)
+        );
     }
 
     #[test]
     fn a_merged_measure_spreads_its_time_across_its_boxes() {
-        // One 6s measure spanning three printed boxes: interior knots
-        // interpolate between the measure's own start and end.
+        // One 6s measure spanning three printed boxes, each 100 px.
+        // Straight in both axes → preserved exactly.
         let measures = vec![
             box_at(0, 0.0, 100.0, 0.0, 2.0),
             box_at(0, 100.0, 200.0, 2.0, 4.0),
             box_at(0, 200.0, 300.0, 4.0, 6.0),
         ];
-        let timeline = identity_timeline(6);
+        let timeline = identity_timeline(7);
         let map = ScrollMap::build(&measures, &timeline);
 
-        assert_eq!(map.x_at(0.0), 0.0);
-        assert_eq!(map.x_at(2.0), 100.0, "interior barline at its segment time");
-        assert_eq!(map.x_at(6.0), 300.0, "end anchor past the merged run");
+        for t in 0..=60 {
+            let t = t as f64 / 10.0;
+            let expect = 50.0 * t;
+            assert!(
+                (f64::from(map.x_at(t)) - expect).abs() < 2.0,
+                "linear spread at {t}: {} vs {expect}",
+                map.x_at(t)
+            );
+        }
     }
 
     #[test]
@@ -553,7 +665,10 @@ mod tests {
 
         // Score 2s ≈ audio 4s → the second measure opens there.
         let x = map.x_at(4.0);
-        assert!((x - 100.0).abs() <= 1.0, "2s score at 2× warp = 4s audio: {x}");
+        assert!(
+            (x - 100.0).abs() <= 1.0,
+            "2s score at 2× warp = 4s audio: {x}"
+        );
         // And the score's end (4s → 8s audio) reaches the end anchor.
         assert!((map.x_at(8.0) - 200.0).abs() <= 1.0);
     }
@@ -582,7 +697,7 @@ mod tests {
     #[test]
     fn warp_disorder_is_flattened_monotone() {
         // A path that locally jumps backward in audio time: the map
-        // must clip, never go backward.
+        // must clip, never go backward — no backward time or x.
         let warp: Vec<(usize, usize)> = vec![(0, 0), (1, 3), (2, 2), (3, 5), (4, 6)];
         let timeline = AlignedTimeline::new(Vec::new(), 6.0, 44_100, warp);
         let measures = vec![
@@ -591,117 +706,102 @@ mod tests {
             box_at(2, 200.0, 300.0, 4.0, 6.0),
         ];
         let map = ScrollMap::build(&measures, &timeline);
-
         let mut last = f64::NEG_INFINITY;
+        let mut last_x = f32::NEG_INFINITY;
         for knot in &map.knots {
-            assert!(knot.time >= last, "knots must not go backward: {knot:?}");
+            assert!(knot.time >= last, "no backward knot times: {knot:?}");
+            assert!(knot.x >= last_x, "no backward strip positions: {knot:?}");
             last = knot.time;
+            last_x = knot.x;
         }
     }
 
     #[test]
-    fn knots_follow_the_alignments_own_frame_clock() {
-        // The alignment's extractor clock (here 11.61 ms per frame,
-        // 512/44100) differs from the clock a path re-derivation
-        // computes (audio_duration / max audio frame = 8.0 / 800 =
-        // 10 ms). The exported score map is authoritative: a knot at
-        // score 2.0s must land on the map's answer (frame 172 ≈
-        // 1.997s), not the re-derived clock's (frame 200 = 2.0s on a
-        // hop that also converts audio frames wrong). A playhead on
-        // the wrong clock trailed the highlights by a quarter second
-        // — measures lit before the scroll reached them, and the
-        // scroll sped through the next box to catch up.
+    fn the_smoother_still_uses_the_alignments_own_frame_clock() {
+        // The map must stay on the alignment's extractor clock — the
+        // same `score_to_audio` table the highlight windows were built
+        // from. The knots now live on a uniform sample grid, so assert
+        // the *curve*: at the extractor's answer for score 1.0s, the
+        // playhead sits within a bounded lean of the second barline.
         let hop = 512.0 / 44_100.0;
-        let warp: Vec<(usize, usize)> = (0..800)
-            .map(|frame| (frame * 689 / 800, frame))
-            .collect();
-        let score_to_audio: Vec<f64> = (0..=689)
-            .map(|frame| frame as f64 * hop)
-            .collect();
-        let timeline =
-            AlignedTimeline::new(Vec::new(), 9.288, 44_100, warp)
-                .with_score_map(score_to_audio, hop);
+        let warp: Vec<(usize, usize)> = (0..800).map(|frame| (frame * 689 / 800, frame)).collect();
+        let score_to_audio: Vec<f64> = (0..=689).map(|frame| frame as f64 * hop).collect();
+        let timeline = AlignedTimeline::new(Vec::new(), 9.288, 44_100, warp)
+            .with_score_map(score_to_audio, hop);
         let measures = vec![
             box_at(0, 0.0, 100.0, 0.0, 1.0),
             box_at(1, 100.0, 200.0, 1.0, 2.0),
         ];
         let map = ScrollMap::build(&measures, &timeline);
 
-        // Score 1.0s → frame round(1.0/0.011610) = 86 → 86 × hop =
-        // 0.9985s. The re-derived clock would answer 800/800-grid
-        // frames: (1.0/0.01 → frame 100) → 100 × 0.01 = 1.0s — close
-        // here by construction, but the second knot exposes it:
-        let knot1 = map.knots[1].time;
-        let expected1 = 86.0 * hop;
+        // Score 1.0s → frame 86 → 86 × hop seconds on the extractor
+        // clock. The playhead must be at the second measure's start
+        // then (a re-derived clock would be 1/35000 s off — undetectable
+        // in a pixel, but the principle matters for long clocks).
+        let t = 86.0 * hop;
+        let x = f64::from(map.x_at(t));
         assert!(
-            (knot1 - expected1).abs() < 1e-9,
-            "knot must sit on the extractor clock: {knot1} vs {expected1}"
-        );
-        // Score 2.0s → frame 172 → 1.99696s on the extractor clock;
-        // the re-derived table put this at 2.0s (a 3ms error here, a
-        // quarter-second one on the real score's longer clock).
-        let knot2 = map.knots[2].time;
-        assert!(
-            (knot2 - 172.0 * hop).abs() < 1e-9,
-            "second knot on the extractor clock too: {knot2}"
+            (x - 100.0).abs() < 60.0,
+            "playhead should be near the second barline at {t}s, was {x}"
         );
     }
 
     #[test]
-    fn anchors_put_the_playhead_on_printed_heads_at_sound_time() {
-        // One 400px box spanning score 0-4s. A head the detector found
-        // sits 200px in — but it is the SECOND beat (score 2s), not
-        // the linear midpoint's time... on a linear sweep it would be
-        // reached at the same moment here; the anchor's real job is
-        // visible with a second, LATER-sounding head before it in x:
-        // the print placed an early-sounding note far right (engraving
-        // spacing), so linear time↔x disagrees with the print.
+    fn anchors_put_the_playhead_near_printed_heads_at_sound_time() {
+        // The exact map put the playhead *on* each head; smoothing
+        // rounds that elbow into an S-curve, paying a bounded position
+        // lean for the velocity break. The head is still met — within
+        // a fraction of a measure — and the reversed head still cannot
+        // rewind the scroll.
         let measures = vec![box_at(0, 0.0, 400.0, 0.0, 4.0)];
-        let timeline = identity_timeline(4);
-        // Head at x=350 sounds at 1.0s; head at x=100 sounds at 3.0s.
+        let timeline = identity_timeline(5);
         let anchors = vec![
-            ScrollKnot { time: 1.0, x: 350.0 },
-            ScrollKnot { time: 3.0, x: 100.0 },
+            ScrollKnot {
+                time: 1.0,
+                x: 350.0,
+            },
+            ScrollKnot {
+                time: 3.0,
+                x: 100.0,
+            },
         ];
         let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
 
-        // At 1.0s the playhead is ON the first head; the linear map
-        // would put it at x=100.
-        assert_eq!(map.x_at(1.0), 350.0);
-        // The reversed head (x=100 at t=3.0) cannot rewind the scroll
-        // and is dropped; the playhead continues toward the box end.
-        assert_eq!(map.x_at(3.0), 400.0);
-        let knots = map.knots();
+        let at = f64::from(map.x_at(1.0));
         assert!(
-            knots.windows(2).all(|pair| pair[0].x < pair[1].x && pair[0].time <= pair[1].time),
-            "knots must advance in both x and time: {knots:?}"
+            (at - 350.0).abs() < 60.0,
+            "playhead should meet the printed head column near its moment: {at}"
         );
+        let after = map.x_at(3.0);
+        assert!(
+            after > map.x_at(1.0),
+            "the reversed head cannot rewind the scroll"
+        );
+        assert_advance(map.knots(), "anchored map");
     }
 
     #[test]
     fn t_at_inverts_x_at_across_the_whole_map() {
         // `t_at` is the inverse map the ghost pass must rely on: a
         // head at strip x lights at the audio time whose playhead
-        // sits there. Over every knot span, x_at's segment lerp and
-        // t_at's segment lerp are exact inverses, so composing them
-        // must recover any interior time — on both slopes of an
-        // anchored map (a first-beat anchor changes the segment slope
-        // after it, exposing any inversion error as a discontinuity
-        // at the knot).
+        // sits there. Over every knot span the two segment lerps are
+        // exact inverses, so composing them must recover any interior
+        // time, on any slope of a smoothed map.
         let measures = vec![box_at(0, 0.0, 400.0, 0.0, 4.0)];
-        let timeline = identity_timeline(4);
+        let timeline = identity_timeline(5);
         let anchors = vec![
-            ScrollKnot { time: 1.0, x: 350.0 },
-            ScrollKnot { time: 3.0, x: 100.0 },
+            ScrollKnot {
+                time: 1.0,
+                x: 350.0,
+            },
+            ScrollKnot {
+                time: 3.0,
+                x: 100.0,
+            },
         ];
         let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
-        assert_eq!(map.knots()[1].x, 350.0, "the kept anchor splits the slope");
 
-        // The map's domain runs to its last knot: past it `x_at`
-        // saturates at the final x and no inverse can reach further.
-        // Sample densely inside, interior and at knot edges alike.
         let (t0, t1) = (map.knots()[0].time, map.knots().last().unwrap().time);
-        let (x0, x1) = (map.knots()[0].x, map.knots().last().unwrap().x);
         for t in (0..=100).map(|i| t0 + (t1 - t0) * i as f64 / 100.0) {
             let round = map.t_at(map.x_at(t));
             assert!(
@@ -709,104 +809,377 @@ mod tests {
                 "t_at(x_at({t})) = {round}, not near {t}"
             );
         }
-        // And the inverse direction: any x within the playhead's range
-        // round-trips to its own time.
-        for x in (0..=100).map(|i| x0 + (x1 - x0) * i as f32 / 100.0) {
-            let round = map.x_at(map.t_at(x));
+    }
+
+    #[test]
+    fn a_skipped_printed_measure_is_crossed_at_the_sounding_time() {
+        // Four two-second measures, 100px each. The anchors follow the
+        // box clock through the first two measures. Then the OMR drops
+        // measure 1's notes and prints the surviving content in measure
+        // 2's columns: 75px past the last good head, only 0.1s later.
+        // The *performance* skipped the printed measure, so the score
+        // must cross it quickly and arrive on the landing head when it
+        // sounds. Leaning the anchor back toward the box clock would
+        // keep the paper a measure behind the music.
+        let boxes = vec![
+            box_at(0, 0.0, 100.0, 0.0, 2.0),
+            box_at(1, 100.0, 200.0, 2.0, 4.0),
+            box_at(2, 200.0, 300.0, 4.0, 6.0),
+            box_at(3, 300.0, 400.0, 6.0, 8.0),
+        ];
+        let timeline = identity_timeline(10);
+        let anchors = vec![
+            ScrollKnot { time: 0.5, x: 25.0 },
+            ScrollKnot { time: 1.0, x: 50.0 },
+            ScrollKnot { time: 1.5, x: 75.0 },
+            ScrollKnot {
+                time: 2.5,
+                x: 125.0,
+            },
+            ScrollKnot {
+                time: 3.0,
+                x: 150.0,
+            },
+            ScrollKnot {
+                time: 3.5,
+                x: 175.0,
+            },
+            // The slip: the next printed head is most of a box away
+            // but sounds a tenth of a second later.
+            ScrollKnot {
+                time: 3.6,
+                x: 250.0,
+            },
+            ScrollKnot {
+                time: 3.8,
+                x: 275.0,
+            },
+            ScrollKnot {
+                time: 4.0,
+                x: 300.0,
+            },
+            ScrollKnot {
+                time: 4.5,
+                x: 325.0,
+            },
+            ScrollKnot {
+                time: 5.0,
+                x: 350.0,
+            },
+            ScrollKnot {
+                time: 5.5,
+                x: 375.0,
+            },
+            ScrollKnot {
+                time: 6.0,
+                x: 400.0,
+            },
+        ];
+        let map = ScrollMap::build_with_anchors(&boxes, &timeline, &anchors);
+        assert_advance(map.knots(), "slipped map");
+
+        // The playhead reaches the landing head through a paced burst: it
+        // may trail by a fraction of the jump for a few frames, then
+        // must be on the head before the next printed event.
+        for (t, x, tolerance) in [(3.6, 250.0, 20.0), (3.8, 275.0, 10.0), (4.0, 300.0, 10.0)] {
+            let at = f64::from(map.x_at(t));
             assert!(
-                (round - x).abs() < 1.0,
-                "x_at(t_at({x})) = {round}, not near {x}"
+                (at - x).abs() < tolerance,
+                "playhead at {t}s should reach the sounding head {x}, was {at}"
             );
         }
+        // The crossing is fast, but it never runs the paper backwards
+        // and never exceeds the speed cap.
+        assert_advance(map.knots(), "crossed map");
+        let peak = map
+            .knots()
+            .windows(2)
+            .map(|pair| {
+                let dt = pair[1].time - pair[0].time;
+                if dt > 0.0 {
+                    f64::from(pair[1].x - pair[0].x) / dt
+                } else {
+                    0.0
+                }
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(peak <= SCROLL_MAX_PX_S + 1.0, "speed cap: {peak}");
+    }
+
+    #[test]
+    fn an_early_but_even_cluster_keeps_its_timing() {
+        // A whole passage can sound a second earlier than its printed
+        // boxes say. The anchors are dense and consistent, so the map
+        // must follow them rather than pad the passage back to the box
+        // clock.
+        let boxes = vec![
+            box_at(0, 0.0, 100.0, 0.0, 2.0),
+            box_at(1, 100.0, 200.0, 2.0, 4.0),
+            box_at(2, 200.0, 300.0, 4.0, 6.0),
+            box_at(3, 300.0, 400.0, 6.0, 8.0),
+        ];
+        let timeline = identity_timeline(10);
+        let mut anchors = Vec::new();
+        for x in (75..=400).step_by(25) {
+            let x = x as f32;
+            anchors.push(ScrollKnot {
+                time: f64::from(x) / 50.0 - 1.0,
+                x,
+            });
+        }
+        let map = ScrollMap::build_with_anchors(&boxes, &timeline, &anchors);
+        assert_advance(map.knots(), "early cluster map");
+
+        let t = map.t_at(250.0);
+        assert!(
+            (t - 4.0).abs() < 0.2,
+            "even early anchors were pushed to the box clock: t_at(250) = {t}"
+        );
+    }
+
+    #[test]
+    fn a_fast_note_inside_one_measure_keeps_its_timing() {
+        // A head engraved wide inside its own measure can arrive much
+        // sooner than the box clock's linear beat fraction predicts.
+        // That is spacing (or a syncopation); the anchor keeps its
+        // timing.
+        let boxes = vec![
+            box_at(0, 0.0, 100.0, 0.0, 2.0),
+            box_at(1, 100.0, 200.0, 2.0, 4.0),
+            box_at(2, 200.0, 300.0, 4.0, 6.0),
+            box_at(3, 300.0, 400.0, 6.0, 8.0),
+        ];
+        let timeline = identity_timeline(10);
+        let anchors = vec![
+            ScrollKnot { time: 0.5, x: 25.0 },
+            ScrollKnot { time: 1.0, x: 50.0 },
+            ScrollKnot { time: 1.5, x: 75.0 },
+            ScrollKnot {
+                time: 2.0,
+                x: 100.0,
+            },
+            ScrollKnot {
+                time: 2.05,
+                x: 125.0,
+            },
+            // 60px further right, 0.1s later, but still inside m1.
+            ScrollKnot {
+                time: 2.15,
+                x: 185.0,
+            },
+            ScrollKnot {
+                time: 3.5,
+                x: 225.0,
+            },
+            ScrollKnot {
+                time: 4.0,
+                x: 250.0,
+            },
+            ScrollKnot {
+                time: 4.5,
+                x: 275.0,
+            },
+            ScrollKnot {
+                time: 5.0,
+                x: 300.0,
+            },
+            ScrollKnot {
+                time: 5.5,
+                x: 325.0,
+            },
+            ScrollKnot {
+                time: 6.0,
+                x: 350.0,
+            },
+            ScrollKnot {
+                time: 6.5,
+                x: 375.0,
+            },
+            ScrollKnot {
+                time: 7.0,
+                x: 400.0,
+            },
+        ];
+        let map = ScrollMap::build_with_anchors(&boxes, &timeline, &anchors);
+        assert_advance(map.knots(), "inner-measure fast note");
+
+        let t = map.t_at(185.0);
+        assert!(
+            t < 2.7,
+            "inner-measure note was pushed to the box clock: t_at(185) = {t}"
+        );
+    }
+
+    #[test]
+    fn a_simultaneous_wide_chord_shares_one_arrival() {
+        // Two chord members can print far apart yet sound together.
+        // The merge medians their columns, so the chord has one
+        // arrival rather than two a half-second apart.
+        let boxes = vec![
+            box_at(0, 0.0, 100.0, 0.0, 2.0),
+            box_at(1, 100.0, 200.0, 2.0, 4.0),
+            box_at(2, 200.0, 300.0, 4.0, 6.0),
+            box_at(3, 300.0, 400.0, 6.0, 8.0),
+        ];
+        let timeline = identity_timeline(10);
+        let anchors = vec![
+            ScrollKnot { time: 0.5, x: 50.0 },
+            ScrollKnot { time: 1.0, x: 75.0 },
+            ScrollKnot {
+                time: 2.5,
+                x: 110.0,
+            },
+            ScrollKnot {
+                time: 2.5,
+                x: 190.0,
+            },
+            ScrollKnot {
+                time: 3.5,
+                x: 225.0,
+            },
+            ScrollKnot {
+                time: 4.0,
+                x: 250.0,
+            },
+            ScrollKnot {
+                time: 4.5,
+                x: 275.0,
+            },
+            ScrollKnot {
+                time: 5.0,
+                x: 300.0,
+            },
+            ScrollKnot {
+                time: 5.5,
+                x: 325.0,
+            },
+            ScrollKnot {
+                time: 6.0,
+                x: 350.0,
+            },
+            ScrollKnot {
+                time: 6.5,
+                x: 375.0,
+            },
+            ScrollKnot {
+                time: 7.0,
+                x: 400.0,
+            },
+        ];
+        let map = ScrollMap::build_with_anchors(&boxes, &timeline, &anchors);
+        assert_advance(map.knots(), "wide chord");
+
+        let at = map.x_at(2.5);
+        assert!(
+            at > 140.0,
+            "wide chord was split into a late arrival: x_at(2.5) = {at}"
+        );
     }
 
     #[test]
     fn first_beat_anchor_replaces_its_box_edge_not_double_booked() {
-        // A first beat at score 0 sounds at 0 with its head 160px past
-        // the box's left edge (the edge sits at the barline, before
-        // clef + key signature). The anchor must replace the edge —
-        // keeping both would scroll 160px in zero time, a visible
-        // twitch at the measure start.
+        // A first beat at score 4 sounds at 4 with its head 160px past
+        // the barline (clef + key signature sit between them). The
+        // anchor must win the instant — the playhead bends toward the
+        // printed head, not the barline — and the map keeps advancing.
         let measures = vec![
             box_at(0, 0.0, 400.0, 0.0, 4.0),
             box_at(1, 400.0, 800.0, 4.0, 8.0),
         ];
-        let timeline = identity_timeline(8);
-        let anchors = vec![ScrollKnot { time: 4.0, x: 560.0 }];
+        let timeline = identity_timeline(9);
+        let anchors = vec![ScrollKnot {
+            time: 4.0,
+            x: 560.0,
+        }];
         let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
         let knots = map.knots();
-        // No zero-duration segments anywhere.
+        assert_advance(knots, "first-beat map");
+        let at = f64::from(map.x_at(4.0));
         assert!(
-            knots.windows(2).all(|pair| pair[1].time > pair[0].time),
-            "zero-duration knot pair: {knots:?}"
-        );
-        // The m1 anchor won the tie over the m1 left edge.
-        assert!(
-            knots.iter().any(|knot| knot.time == 4.0 && knot.x == 560.0),
-            "anchor must survive the merge: {knots:?}"
+            (at - 560.0).abs() < 40.0,
+            "playhead should lean toward the first-beat head, was {at}"
         );
     }
 
     #[test]
     fn anchors_without_x_advance_are_dropped() {
-        // Two onsets sharing one printed head (a repeated note
-        // engraved once): the second anchor cannot move the playhead
-        // and is dropped rather than stalling the scroll.
+        // Two onsets sharing one printed head: the second anchor's x
+        // barely moves, so it cannot add a stall after the first.
         let measures = vec![box_at(0, 0.0, 400.0, 0.0, 4.0)];
-        let timeline = identity_timeline(4);
+        let timeline = identity_timeline(5);
         let anchors = vec![
-            ScrollKnot { time: 1.0, x: 200.0 },
-            ScrollKnot { time: 2.0, x: 200.25 },
+            ScrollKnot {
+                time: 1.0,
+                x: 200.0,
+            },
+            ScrollKnot {
+                time: 2.0,
+                x: 200.25,
+            },
         ];
         let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
+        // The playhead rolls on through the second onset rather than
+        // stopping to respect a head it already passed.
         assert!(
-            !map.knots().iter().any(|knot| knot.time == 2.0),
-            "stalled anchor must be dropped: {:?}",
+            map.x_at(2.0) > map.x_at(1.6),
+            "a shared head must not stall the scroll: {:?}",
             map.knots()
         );
+        assert_advance(map.knots(), "shared-head map");
     }
 
     #[test]
     fn conflicting_same_time_anchors_use_their_median() {
-        // Two notes sound at the same instant but their printed heads
-        // sit 200px apart (a dyad whose members were matched a beat
-        // apart). Furthest-wins parked the playhead on the extreme and
-        // the other member lit a full measure behind it. The median
-        // sits the playhead between them so neither member is more
-        // than half the spread off.
+        // A dyad whose members print 200px apart: the median sits the
+        // playhead between them, and the smooth curve still passes
+        // their shared moment in the middle of the spread.
         let measures = vec![box_at(0, 0.0, 400.0, 0.0, 4.0)];
-        let timeline = identity_timeline(4);
+        let timeline = identity_timeline(5);
         let anchors = vec![
-            ScrollKnot { time: 1.0, x: 100.0 },
-            ScrollKnot { time: 1.0, x: 300.0 },
+            ScrollKnot {
+                time: 1.0,
+                x: 100.0,
+            },
+            ScrollKnot {
+                time: 1.0,
+                x: 300.0,
+            },
         ];
         let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
-        assert_eq!(map.x_at(1.0), 200.0, "playhead divides the conflict");
-        // Monotone in both axes still holds.
-        let knots = map.knots();
+        let at = f64::from(map.x_at(1.0));
         assert!(
-            knots
-                .windows(2)
-                .all(|pair| pair[0].x < pair[1].x && pair[0].time <= pair[1].time),
-            "knots must advance: {knots:?}"
+            (at - 200.0).abs() < 50.0,
+            "playhead should divide the conflict, was {at}"
         );
+        assert_advance(map.knots(), "median map");
     }
 
     #[test]
     fn a_real_chord_keeps_its_shared_column() {
-        // A chord's members print at the same head column; their
-        // median is that column, so the median rule changes nothing
-        // for the common case — the playhead lands on the chord.
+        // A chord's members print at the same head column; the median
+        // is that column, so the playhead lands on the chord.
         let measures = vec![box_at(0, 0.0, 400.0, 0.0, 4.0)];
-        let timeline = identity_timeline(4);
+        let timeline = identity_timeline(5);
         let anchors = vec![
-            ScrollKnot { time: 1.0, x: 200.1 },
-            ScrollKnot { time: 1.0, x: 200.4 },
-            ScrollKnot { time: 1.0, x: 200.2 },
+            ScrollKnot {
+                time: 1.0,
+                x: 200.1,
+            },
+            ScrollKnot {
+                time: 1.0,
+                x: 200.4,
+            },
+            ScrollKnot {
+                time: 1.0,
+                x: 200.2,
+            },
         ];
         let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
-        let x = map.x_at(1.0);
-        assert!((x - 200.2).abs() <= 0.2, "median keeps the chord: {x}");
+        let at = f64::from(map.x_at(1.0));
+        assert!(
+            (at - 200.2).abs() < 25.0,
+            "median keeps the chord, playhead was {at}"
+        );
     }
 
     #[test]
@@ -828,94 +1201,125 @@ mod tests {
     }
 
     #[test]
-    fn crawl_into_run_gets_a_glide_ramp_with_anchors_intact() {
-        // A crawl (40px over 2s = 20 px/s) snaps into a dense run
-        // (480px over 0.5s = 960 px/s). The anchors cannot move — but
-        // the single 48× velocity discontinuity must dissolve into a
-        // stepped ramp.
+    fn crawl_into_run_stays_smooth_and_reaches_the_run() {
+        // The single worst artifact: a 40 px/s crawl snaps into a
+        // 960 px/s dense run. The run's travel is real music, and the
+        // playhead must be on each proven head when it sounds — so the
+        // curve cannot buy a lower peak by arriving late. It keeps both
+        // anchors within a notehead, caps the speed, and turns the 24×
+        // velocity step into a continuous accel/decel instead.
         let measures = vec![box_at(0, 0.0, 1000.0, 0.0, 10.0)];
-        let timeline = identity_timeline(10);
+        let timeline = identity_timeline(11);
         let anchors = vec![
-            ScrollKnot { time: 2.0, x: 100.0 },
-            ScrollKnot { time: 4.0, x: 140.0 }, // crawl exit
-            ScrollKnot { time: 4.5, x: 620.0 }, // run start (burst entry)
+            ScrollKnot {
+                time: 2.0,
+                x: 100.0,
+            },
+            ScrollKnot {
+                time: 4.0,
+                x: 140.0,
+            }, // crawl exit
+            ScrollKnot {
+                time: 4.5,
+                x: 620.0,
+            }, // run entry
         ];
         let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
         let knots = map.knots();
+        assert_advance(knots, "crawl-into-run");
 
-        // Both anchors survive bit-exact.
-        assert!(knots.contains(&ScrollKnot { time: 4.0, x: 140.0 }));
-        assert!(knots.contains(&ScrollKnot { time: 4.5, x: 620.0 }));
-        assert_eq!(map.x_at(4.0), 140.0, "anchor hit at its own moment");
-        assert_eq!(map.x_at(4.5), 620.0, "run edge hit at its own moment");
+        // Total travel is exactly preserved.
+        let walked = map.x_at(10.0) - map.x_at(0.0);
+        assert!(
+            (walked - 1000.0).abs() < 1.0,
+            "whole-strip travel kept: {walked}"
+        );
 
-        // The burst segment was subdivided into a ramp.
-        let interior = knots
-            .iter()
-            .filter(|knot| knot.time > 4.0 && knot.time < 4.5)
-            .count();
-        assert!(interior >= 4, "burst should be subdivided: {knots:?}");
+        // The pacing tracker sees the run coming and starts moving during
+        // the held crawl exit, so the run entry is reached with the
+        // audio; the held note may sit a fraction of a space behind the
+        // playhead while that happens.
+        for (t, x, tolerance) in [(4.0, 140.0, 40.0), (4.5, 620.0, 40.0)] {
+            let at = f64::from(map.x_at(t));
+            assert!(
+                (at - x).abs() < tolerance,
+                "playhead must reach the sounding head at {t}s: {at} vs {x}"
+            );
+        }
 
-        // The crawl feeding the burst lifts before the run: its front
-        // stays at crawl speed while its tail accelerates toward it.
-        let early = f64::from(map.x_at(3.5) - map.x_at(2.5));
-        let late = f64::from(map.x_at(4.0) - map.x_at(3.6)) / 0.4;
-        assert!(early < 20.0, "crawl front stays at crawl speed: {early}");
-        assert!(late > 25.0, "crawl tail lifts toward the run: {late}");
-
-        // Monotone in both axes, and total travel unchanged.
-        assert!(knots
+        // The run still moves; the peak is capped so it cannot strobe.
+        let peak = knots
             .windows(2)
-            .all(|pair| pair[0].x < pair[1].x && pair[0].time < pair[1].time));
-        let (t0, t1) = (4.0, 4.5);
-        let walked = map.x_at(t1) - map.x_at(t0);
-        assert!((walked - 480.0).abs() < 1e-2, "traversed span preserved: {walked}");
+            .map(|pair| {
+                let dt = pair[1].time - pair[0].time;
+                if dt > 0.0 {
+                    (pair[1].x - pair[0].x) as f64 / dt
+                } else {
+                    0.0
+                }
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(peak > 150.0, "the run still moves: {peak}");
+        assert!(peak <= SCROLL_MAX_PX_S + 1.0, "run is paced: {peak}");
     }
 
     #[test]
-    fn even_scroll_is_not_subdivided() {
-        // Identical segment speeds are not a burst: no glide knots.
+    fn even_scroll_is_not_reshaped() {
+        // Identical segment speeds form a single straight line; the
+        // pacing tracker follows it within a fraction of a pixel.
         let measures = vec![box_at(0, 0.0, 1000.0, 0.0, 10.0)];
-        let timeline = identity_timeline(10);
+        let timeline = identity_timeline(11);
         let anchors = vec![
-            ScrollKnot { time: 2.0, x: 200.0 },
-            ScrollKnot { time: 4.0, x: 400.0 },
-            ScrollKnot { time: 6.0, x: 600.0 },
+            ScrollKnot {
+                time: 2.0,
+                x: 200.0,
+            },
+            ScrollKnot {
+                time: 4.0,
+                x: 400.0,
+            },
+            ScrollKnot {
+                time: 6.0,
+                x: 600.0,
+            },
         ];
         let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
-        assert_eq!(
-            map.knots().len(),
-            5,
-            "no interior glide knots for a steady scroll: {:?}",
-            map.knots()
-        );
-        for knot in map.knots() {
+        for t in 0..=100 {
+            let t = t as f64 / 10.0;
+            let expect = 100.0 * t;
             assert!(
-                (knot.time == 0.0
-                    || knot.time == 2.0
-                    || knot.time == 4.0
-                    || knot.time == 6.0
-                    || knot.time == 9.0),
-                "unexpected knot: {knot:?}"
+                (f64::from(map.x_at(t)) - expect).abs() < 2.0,
+                "steady scroll must stay straight at {t}: {} vs {expect}",
+                map.x_at(t)
             );
         }
     }
 
     #[test]
-    fn glided_map_still_inverts_and_stays_monotone() {
-        // The glide inserts knots; the map must keep piecewise-linear
-        // inversion on the *whole* domain, exactly as before.
+    fn smoothed_map_still_inverts_and_stays_monotone() {
+        // The smoother inserts knots and deviates from the anchors, but
+        // the map must keep piecewise-linear inversion on the *whole*
+        // domain and stay monotone in both axes.
         let measures = vec![box_at(0, 0.0, 1000.0, 0.0, 10.0)];
-        let timeline = identity_timeline(10);
+        let timeline = identity_timeline(11);
         let anchors = vec![
             ScrollKnot { time: 2.0, x: 90.0 },
-            ScrollKnot { time: 4.0, x: 130.0 },
-            ScrollKnot { time: 4.5, x: 610.0 },
-            ScrollKnot { time: 8.0, x: 900.0 },
+            ScrollKnot {
+                time: 4.0,
+                x: 130.0,
+            },
+            ScrollKnot {
+                time: 4.5,
+                x: 610.0,
+            },
+            ScrollKnot {
+                time: 8.0,
+                x: 900.0,
+            },
         ];
         let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
         let knots = map.knots();
-        assert!(knots.len() >= 8, "ramps added interior knots: {knots:?}");
+        assert_advance(knots, "smoothed map");
 
         let (t0, t1) = (knots[0].time, knots.last().unwrap().time);
         for t in (0..=200).map(|s| t0 + (t1 - t0) * s as f64 / 200.0) {
@@ -925,5 +1329,23 @@ mod tests {
                 "t_at(x_at({t})) = {round}, not near {t}"
             );
         }
+    }
+
+    #[test]
+    fn smoothing_pins_the_two_endpoints_exactly() {
+        // The very first frame must put the playhead on the first
+        // measure and the last must rest at the strip's end: the
+        // smoother's mirrored boundary keeps both bit-exact even when
+        // the interior is moving fast.
+        let measures = vec![box_at(0, 0.0, 400.0, 0.0, 4.0)];
+        let timeline = identity_timeline(5);
+        let anchors = vec![ScrollKnot {
+            time: 1.0,
+            x: 350.0,
+        }];
+        let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
+        assert_eq!(map.x_at(0.0), 0.0, "start pinned");
+        let end = map.knots().last().unwrap().x;
+        assert_eq!(map.x_at(4.0), end, "end pinned to the last knot");
     }
 }

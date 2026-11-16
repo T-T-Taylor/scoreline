@@ -42,14 +42,19 @@ const PLAYHEAD_LINE_STRENGTH: f32 = 0.35;
 /// rendered frame time lands inside.
 const MIN_VISIBLE_SECONDS: f64 = 3.0 / 30.0;
 
-/// One highlightable note: its aligned audio window plus where it sits
-/// on the strip.
+/// One highlightable note: its lighting window plus where it sits on
+/// the strip. The window is the recording's own: the note lights when
+/// it sounds. A stranded onset — one the scroll merge can only place
+/// behind the playhead — lights at its printed column's reading
+/// instant instead, so a light is never behind the reader.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Highlight {
-    /// Audio (recording) time the note starts sounding.
+    /// The moment the light comes on: the recording onset, or the
+    /// column's reading instant for a stranded onset.
     pub audio_start: f64,
-    /// Audio time the note stops sounding (window floored to
-    /// [`MIN_VISIBLE_SECONDS`] so short notes still render).
+    /// The moment the light goes out: the aligned duration after
+    /// `audio_start` (floored to [`MIN_VISIBLE_SECONDS`] so short
+    /// notes still render).
     pub audio_end: f64,
     /// Where the note sits on the strip.
     pub spot: NoteSpot,
@@ -115,15 +120,11 @@ impl SheetLayer {
         timeline: &AlignedTimeline,
         mut strip: SheetStrip,
     ) -> Result<SheetLayer, SheetError> {
-
         // (score_start, pitch, track) → sheet row.
         let mut spot_of: std::collections::HashMap<(u64, u8, u16), usize> =
             std::collections::HashMap::with_capacity(score.notes.len());
         for (index, note) in score.notes.iter().enumerate() {
-            spot_of.insert(
-                (note.start_time.to_bits(), note.pitch, note.track),
-                index,
-            );
+            spot_of.insert((note.start_time.to_bits(), note.pitch, note.track), index);
         }
 
         // Interior scroll anchors: detection-proven head positions
@@ -136,12 +137,8 @@ impl SheetLayer {
             .notes
             .iter()
             .filter_map(|aligned| {
-                let index = spot_of
-                    .get(&(
-                        aligned.score_start.to_bits(),
-                        aligned.pitch,
-                        aligned.track,
-                    ))?;
+                let index =
+                    spot_of.get(&(aligned.score_start.to_bits(), aligned.pitch, aligned.track))?;
                 let spot = strip.notes.get(*index)?.as_ref()?;
                 match spot.origin {
                     NoteSpotOrigin::HeadInk
@@ -157,45 +154,168 @@ impl SheetLayer {
             .collect();
         let scroll = ScrollMap::build_with_anchors(&strip.measures, timeline, &anchors);
 
-        let mut highlights = Vec::with_capacity(timeline.notes.len());
-        let mut max_window = 0.0_f64;
+        // Collect every matched note with ink, then light it at the
+        // *recording's* onset. The artist hears when a note sounds; the
+        // light has to land then. A chord's members share one onset, so
+        // grouping by it also keeps the chord lighting as one — the
+        // medley's 0:52 and 1:48 splices lit members a quarter-second
+        // apart only because each followed its own printed column.
+        //
+        // One exception: a *stranded* onset, whose raw time lands well
+        // past its printed column (the 2:43 head the scroll merge drops
+        // as non-advancing), would light behind a playhead that already
+        // raced past it. There the column's reading instant is the only
+        // honest time: a head printed behind the playhead lights when
+        // the print order says, never behind the reader.
+        const ONSET_GROUP_EPS_S: f64 = 0.004;
+        const STRANDED_AHEAD_PX: f32 = 48.0;
+        let mut pending: Vec<(f64, f64, NoteSpot)> = Vec::with_capacity(timeline.notes.len());
         for aligned in &timeline.notes {
             let key = (aligned.score_start.to_bits(), aligned.pitch, aligned.track);
-            if let Some(index) = spot_of.get(&key) {
-                if let Some(Some(spot)) = strip.notes.get(*index) {
-                    // Only proven notehead ink lights: a pixel-less
-                    // prediction has no ink of its own, and recoloring
-                    // by region would paint whatever notation sits at
-                    // the guessed position — key signatures, beams,
-                    // empty staff. Unproven notes stay dark (the chord
-                    // rule is served by completion minting shape-proven
-                    // ink upstream, not by lighting guesses here).
-                    if spot.pixels.is_empty() {
-                        continue;
-                    }
-                    // A window shorter than a rendered video frame can
-                    // fall between frame times and never light up.
-                    // Very short notes get a floor of three 30fps
-                    // frames — a quick blink, but a seen one.
-                    let audio_end = aligned
-                        .audio_end
-                        .max(aligned.audio_start + MIN_VISIBLE_SECONDS);
-                    highlights.push(Highlight {
-                        audio_start: aligned.audio_start,
-                        audio_end,
-                        spot: spot.clone(),
-                    });
-                    max_window = max_window.max(audio_end - aligned.audio_start);
+            let Some(index) = spot_of.get(&key) else {
+                continue;
+            };
+            let Some(Some(spot)) = strip.notes.get(*index) else {
+                continue;
+            };
+            // Only proven notehead ink lights: a pixel-less prediction
+            // has no ink of its own, and recoloring by region would
+            // paint whatever notation sits at the guessed position —
+            // key signatures, beams, empty staff. Unproven notes stay
+            // dark (the chord rule is served by completion minting
+            // shape-proven ink upstream, not by lighting guesses here).
+            if spot.pixels.is_empty() {
+                continue;
+            }
+            let duration = (aligned.audio_end - aligned.audio_start).max(MIN_VISIBLE_SECONDS);
+            pending.push((aligned.audio_start, duration, spot.clone()));
+        }
+        pending.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut highlights = Vec::with_capacity(pending.len());
+        let mut max_window = 0.0_f64;
+        let mut cursor = 0;
+        while cursor < pending.len() {
+            let onset = pending[cursor].0;
+            let mut end = cursor;
+            while end + 1 < pending.len() && pending[end + 1].0 - onset <= ONSET_GROUP_EPS_S {
+                end += 1;
+            }
+            let group = &pending[cursor..=end];
+            // One onset can carry two *printed* positions when the
+            // performance skips a printed measure: the skipped
+            // measure's notes get matched to the same attacks as the
+            // measure the player actually played, so at 1:58 a chord
+            // at x=17861 and the sounding chord at x=18208 both lit
+            // at 117.959 — one of them 347 px behind the playhead.
+            // Split a group into printed clusters (a real chord is
+            // one cluster; two voices on one beat can print a few
+            // spaces apart) and keep the cluster nearest the paper's
+            // position at that instant. A lone cluster is never
+            // dropped — a stranded note still lights.
+            let space = strip
+                .note_space
+                .iter()
+                .flatten()
+                .next()
+                .copied()
+                .unwrap_or(21.0);
+            let mut ordered: Vec<&(f64, f64, NoteSpot)> = group.iter().collect();
+            ordered.sort_by(|a, b| {
+                a.2.x
+                    .partial_cmp(&b.2.x)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let mut clusters: Vec<Vec<&(f64, f64, NoteSpot)>> = Vec::new();
+            for member in ordered {
+                let joins_last = clusters
+                    .last()
+                    .and_then(|last| last.last())
+                    .is_some_and(|last| member.2.x - last.2.x <= space * 8.0);
+                if joins_last {
+                    clusters.last_mut().expect("checked above").push(member);
+                } else {
+                    clusters.push(vec![member]);
                 }
             }
+            let playhead = scroll.x_at(onset);
+            let chosen = clusters
+                .iter()
+                .min_by(|a, b| {
+                    let mean = |cluster: &[&(f64, f64, NoteSpot)]| {
+                        cluster.iter().map(|member| member.2.x).sum::<f32>() / cluster.len() as f32
+                    };
+                    (mean(a) - playhead)
+                        .abs()
+                        .partial_cmp(&(mean(b) - playhead).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .expect("a group has at least one member");
+            // The chord's own column: the median member. Deciding the
+            // shared start from the median keeps a wide chord together
+            // even when one member's ink is engraved off its beat.
+            let mut columns: Vec<f32> = chosen.iter().map(|(_, _, spot)| spot.x).collect();
+            columns.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let column = columns[columns.len() / 2];
+            let audio_start = if scroll.x_at(onset) - column > STRANDED_AHEAD_PX {
+                scroll.t_at(column)
+            } else {
+                onset
+            };
+            for (_, duration, spot) in chosen {
+                let audio_end = audio_start + *duration;
+                highlights.push(Highlight {
+                    audio_start,
+                    audio_end,
+                    spot: spot.clone(),
+                });
+                max_window = max_window.max(*duration);
+            }
+            cursor = end + 1;
         }
         Self::adopt_orphan_heads(&mut highlights, &mut strip.heads, &mut max_window);
-        Self::adopt_untimed_ghost_heads(&mut highlights, &strip, &scroll, &mut max_window);
+        Self::adopt_untimed_ghost_heads(
+            &mut highlights,
+            &strip,
+            &scroll,
+            &timeline.audio_attack_times,
+            &mut max_window,
+        );
         highlights.sort_by(|a, b| {
             a.audio_start
                 .partial_cmp(&b.audio_start)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        // One printed head, one light. Completion and ghost adoption
+        // can hand the same ink two windows (an OMR duplicate, a tied
+        // note, a chord member adopted twice); recoloring it twice is
+        // invisible but the second window would put a phantom anchor
+        // on the scroll and can light the same head again seconds
+        // later. Merge overlapping ink, keeping the first start and
+        // extending through the last end (a tie stays lit).
+        deduplicate_highlights(&mut highlights);
+        for highlight in &highlights {
+            max_window = max_window.max(highlight.audio_end - highlight.audio_start);
+        }
+
+        // Rebuild the scroll map with every light as an anchor. The
+        // first map (note anchors only) times the ghosts; once their
+        // windows are known, the paper must reach their printed
+        // columns at those instants too — otherwise a ghost adopted at
+        // 2:27 lit 130 px ahead of the playhead. The map is the same
+        // object the renderer follows, so this is the one place the
+        // two clocks are reconciled.
+        let mut all_anchors = anchors.clone();
+        all_anchors.extend(highlights.iter().map(|highlight| ScrollKnot {
+            time: highlight.audio_start,
+            x: highlight.spot.x,
+        }));
+        all_anchors.sort_by(|a, b| {
+            a.time
+                .partial_cmp(&b.time)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let scroll = ScrollMap::build_with_anchors(&strip.measures, timeline, &all_anchors);
+        let anchors = all_anchors;
 
         // Staff-line rows: every band's detected line rows, ±1 px of
         // antialiasing. Bands are staff-anchored, so the rows agree
@@ -256,18 +376,21 @@ impl SheetLayer {
         if orphans.is_empty() {
             return;
         }
-        // Chords = highlights sharing a bit-identical audio start (one
-        // onset's members map to the same audio instant).
-        let mut chords: std::collections::BTreeMap<u64, Vec<usize>> =
+        // Chords = highlights sharing one onset. Starts are the
+        // recording's onset grouped by the shared column, so a
+        // chord's members share one; adjacent engraving — an
+        // accidental, a separate notehead stem — can push a member a
+        // pixel or two apart in x, never in time. Group within a few
+        // milliseconds instead of demanding bit-identical starts, so
+        // such a chord still reads as one.
+        const CHORD_EPS_S: f64 = 0.004;
+        let mut chords: std::collections::BTreeMap<i64, Vec<usize>> =
             std::collections::BTreeMap::new();
         for (index, highlight) in highlights.iter().enumerate() {
-            chords
-                .entry(highlight.audio_start.to_bits())
-                .or_default()
-                .push(index);
+            let chord_key = (highlight.audio_start / CHORD_EPS_S).round() as i64;
+            chords.entry(chord_key).or_default().push(index);
         }
-        let mut adopted: std::collections::HashSet<(i64, i64)> =
-            std::collections::HashSet::new();
+        let mut adopted: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
         for members in chords.values() {
             for &or_head in &orphans {
                 let hcx = heads[or_head].cx;
@@ -329,26 +452,40 @@ impl SheetLayer {
                 *max_window = (*max_window).max(audio_end - audio_start);
             }
         }
-    }    /// Detected noteheads the score never transcribed: a single-note
+    }
+    /// Detected noteheads the score never transcribed: a single-note
     /// onset — not a chord's tucked-in member, which
     /// [`Self::adopt_orphan_heads`] covers — that the OMR dropped
     /// from the sheet but the strip's head detection still found
-    /// (m4's B3, and the handful of other single notes that print
-    /// with no sheet row). The note sounds in the recording, so it
-    /// must light; there is simply no score row to ride.
+    /// (m4's B3, the medley's 2:27 beamed head and 2:56 run). The
+    /// note sounds in the recording, so it must light; there is simply
+    /// no score row to ride.
     ///
-    /// Its column inside its measure box fixes its place on the strip;
-    /// the scroll map the playhead follows — the same piecewise map the
-    /// user watches — turns that column and its value run into audio
-    /// instants, so the ghost lights exactly when the playhead reaches
-    /// it and releases when it reaches the next column. Its value runs
-    /// to the next printed column on the same staff (staves are ~6
-    /// spaces apart, so a 4.5-space y window keeps the search on the
-    /// ghost's own staff) or to the measure's end.
+    /// A ghost's onset comes from the recording's own attack times —
+    /// [`AlignedTimeline::audio_attack_times`]. With no score row, the
+    /// scroll map's interpolation is the only other guess, and it is
+    /// wrong exactly where a note was dropped: the 2:27 head prints
+    /// close to the next column but sounds right after the previous
+    /// chord. Among the attacks between the neighbouring printed
+    /// columns' onsets, the one nearest the scroll clock and not
+    /// already claimed by a transcribed note is the ghost's onset.
+    /// Without attack times (an older dump) the scroll clock is the
+    /// fallback. The light releases at the next printed event's onset,
+    /// so a beamed pair reads as two notes rather than one long light.
+    ///
+    /// A measure box with no claimed ink at all is a printed measure
+    /// the performance skips (the medley's 1:56 gap): its heads stay
+    /// dark, because lighting them would paint notes nobody played.
+    ///
+    /// Its value still runs to the next printed column on the same
+    /// staff (staves are ~6 spaces apart, so a 4.5-space y window
+    /// keeps the search on the ghost's own staff) or to the measure's
+    /// end, which is the release fallback for a strip's last lone head.
     fn adopt_untimed_ghost_heads(
         highlights: &mut Vec<Highlight>,
         strip: &SheetStrip,
         scroll: &ScrollMap,
+        attacks: &[f64],
         max_window: &mut f64,
     ) {
         // A head is claimed by the strip's own pairing — `matched`
@@ -357,7 +494,18 @@ impl SheetLayer {
         // ellipse is a head-scale reach: a fused-second head rides
         // its mate's tall window and "inside" there paints real ink
         // as taken. The matcher's pairing is the truth.
-        for head in &strip.heads {
+        //
+        // Attack times are shared by the whole chord, so a claimed
+        // attack is matched within a hair rather than exactly.
+        const ATTACK_CLAIM_EPS_S: f64 = 0.03;
+        /// How far from the scroll clock an unclaimed attack may be and
+        /// still be believed. Wider than a beat at ordinary tempos, so a
+        /// dropped note can be rescued; a whole measure of wrongness is
+        /// not a timing estimate but a guess.
+        const ATTACK_REACH_S: f64 = 0.9;
+        let mut used: Vec<f64> = highlights.iter().map(|h| h.audio_start).collect();
+        let mut candidates: Vec<(usize, f32, f32)> = Vec::new();
+        for (head_index, head) in strip.heads.iter().enumerate() {
             if head.matched {
                 continue;
             }
@@ -372,19 +520,16 @@ impl SheetLayer {
             if span <= 0.0 {
                 continue;
             }
-            // Value: the run of horizontal ink to the next head on the
-            // same staff (staves sit ~6 spaces apart, so a 4.5-space y
-            // window keeps the search on the ghost's own staff). A
-            // chord prints its members a pixel or a space apart on one
-            // column, so the next column must be past a
-            // half-space offset or the mate's itself — the chord
-            // releases at the next onset, not at its own right edge —
-            // and heads in the same cluster share that release. Real
-            // columns can print past the barline — a measure-final
-            // note releases at the next measure's onset, not at the
-            // bar edge — so the measure's end is only the fallback for
-            // a strip's last lone head. Space from the band's own
-            // staff lines.
+            // An all-ghost box is the printed measure the performance
+            // skipped: there is nothing claimed to prove it was played.
+            let played = strip
+                .notes
+                .iter()
+                .flatten()
+                .any(|spot| !spot.pixels.is_empty() && spot.x >= box_.x0 && spot.x < box_.x1);
+            if !played {
+                continue;
+            }
             let space = strip
                 .staff_rows
                 .get(box_.band)
@@ -399,9 +544,78 @@ impl SheetLayer {
                 .reduce(f32::min)
                 .unwrap_or(box_.x1);
             let value_x = (next_x - head.cx).max(space * 0.25);
-            let audio_start = scroll.t_at(head.cx);
-            let audio_end = scroll
-                .t_at(head.cx + value_x)
+            candidates.push((head_index, value_x, space));
+        }
+        // Left to right, so each ghost's neighbours include the ones
+        // already adopted.
+        candidates.sort_by(|a, b| {
+            strip.heads[a.0]
+                .cx
+                .partial_cmp(&strip.heads[b.0].cx)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let first_ghost = highlights.len();
+        // Ghosts that are a chord's printed member share the chord's
+        // onset and release, even though a transcribed member already
+        // claimed that attack. Two voices on one column are one
+        // sounded event; the old rule sent the ghost to the nearest
+        // *unclaimed* attack, which at 2:27 was half a second earlier
+        // and lit 130 px behind the playhead.
+        let mut shared_columns: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for (head_index, value_x, space) in candidates {
+            let head = &strip.heads[head_index];
+            let scroll_start = scroll.t_at(head.cx);
+            // The sounding instants of the printed events on either
+            // side bound the attacks this ghost can own. `highlights`
+            // is still in construction order, so this is a scan, not a
+            // sort — the ghost count is small.
+            let prev_start = highlights
+                .iter()
+                .filter(|h| h.spot.x < head.cx)
+                .map(|h| h.audio_start)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let next_start = highlights
+                .iter()
+                .filter(|h| h.spot.x > head.cx)
+                .map(|h| h.audio_start)
+                .fold(f64::INFINITY, f64::min);
+            // A printed chord shares one column. If a lit note already
+            // sits on this column, the ghost is its untranscribed
+            // member: take the chord's own window.
+            let chord_mate = highlights
+                .iter()
+                .filter(|h| (h.spot.x - head.cx).abs() <= space * 0.65)
+                .min_by(|a, b| {
+                    (a.audio_start - scroll_start)
+                        .abs()
+                        .partial_cmp(&(b.audio_start - scroll_start).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            let mut audio_start = scroll_start;
+            let mut chord_end = None;
+            if let Some(mate) = chord_mate {
+                audio_start = mate.audio_start;
+                chord_end = Some(mate.audio_end);
+                shared_columns.insert(highlights.len());
+            } else if let Some(&attack) = attacks
+                .iter()
+                .filter(|&&t| {
+                    t > prev_start + ATTACK_CLAIM_EPS_S && t < next_start - ATTACK_CLAIM_EPS_S
+                })
+                .filter(|&&t| !used.iter().any(|&u| (u - t).abs() <= ATTACK_CLAIM_EPS_S))
+                .filter(|&&t| (t - scroll_start).abs() <= ATTACK_REACH_S)
+                .min_by(|&&a, &&b| {
+                    (a - scroll_start)
+                        .abs()
+                        .partial_cmp(&(b - scroll_start).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            {
+                audio_start = attack;
+            }
+            used.push(audio_start);
+            let audio_end = chord_end
+                .unwrap_or_else(|| scroll.t_at(head.cx + value_x))
                 .max(audio_start + MIN_VISIBLE_SECONDS);
 
             let mut pixels = head.pixels.clone();
@@ -430,6 +644,28 @@ impl SheetLayer {
                 },
             });
             *max_window = (*max_window).max(audio_end - audio_start);
+        }
+        // Release each ghost at the next printed event's onset, so a
+        // beamed pair reads as two notes instead of one long light.
+        // (The provisional release above still bounds a lone last head.)
+        let mut order: Vec<(f32, usize)> = highlights
+            .iter()
+            .enumerate()
+            .map(|(index, highlight)| (highlight.spot.x, index))
+            .collect();
+        order.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        for pair in order.windows(2) {
+            let (_, index) = pair[0];
+            let (_, next) = pair[1];
+            if index < first_ghost || shared_columns.contains(&index) {
+                continue;
+            }
+            let start = highlights[index].audio_start;
+            let end = highlights[next]
+                .audio_start
+                .max(start + MIN_VISIBLE_SECONDS);
+            highlights[index].audio_end = end;
+            *max_window = (*max_window).max(end - start);
         }
     }
 
@@ -479,7 +715,14 @@ impl SheetLayer {
     /// Draws the sheet band over `frame` (RGBA8, `canvas` pixels) for
     /// audio time `now`. `band` is the normalized screen region the
     /// sheet occupies — everything outside it is left untouched.
-    pub fn draw(&self, frame: &mut [u8], canvas: (u32, u32), band: Rect, now: f64, config: &RenderConfig) {
+    pub fn draw(
+        &self,
+        frame: &mut [u8],
+        canvas: (u32, u32),
+        band: Rect,
+        now: f64,
+        config: &RenderConfig,
+    ) {
         let (canvas_w, canvas_h) = canvas;
         let bx = (band.x * canvas_w as f32).round().max(0.0) as u32;
         let by = (band.y * canvas_h as f32).round().max(0.0) as u32;
@@ -505,8 +748,8 @@ impl SheetLayer {
             .highlights
             .partition_point(|highlight| highlight.audio_start <= now);
         let cutoff = now - self.max_window;
-        let lower = self.highlights[..upper]
-            .partition_point(|highlight| highlight.audio_start <= cutoff);
+        let lower =
+            self.highlights[..upper].partition_point(|highlight| highlight.audio_start <= cutoff);
         for highlight in &self.highlights[lower..upper] {
             if highlight.audio_end <= now {
                 continue;
@@ -588,7 +831,8 @@ impl SheetLayer {
                 }
                 let mut coverage = 0.0_f32;
                 let mut accent: Option<Color> = None;
-                let line_row = !outside_vertically && self.line_rows[strip_row.min(strip_h - 1) as usize];
+                let line_row =
+                    !outside_vertically && self.line_rows[strip_row.min(strip_h - 1) as usize];
                 if !outside_vertically && strip_col >= 0 && strip_col < strip_w {
                     let index = ((strip_row as i64 * strip_w + strip_col) * 4) as usize;
                     let (r, g, b) = (
@@ -621,8 +865,7 @@ impl SheetLayer {
                             let mut hit = false;
                             for drow in 0..footprint {
                                 for dcol in 0..footprint {
-                                    let key = i64::from(strip_row + drow as u32)
-                                        * strip_w
+                                    let key = i64::from(strip_row + drow as u32) * strip_w
                                         + strip_col
                                         + dcol;
                                     if active_box.pixels.binary_search(&key).is_ok() {
@@ -675,6 +918,66 @@ impl SheetLayer {
             }
         }
     }
+}
+
+/// Merges highlights that light the same printed ink.
+///
+/// Completion and ghost adoption can hand one head two windows — an
+/// OMR duplicate note, a tie, a chord member adopted twice. The second
+/// window recolors ink that is already lit (invisible), but it also
+/// becomes a scroll anchor at a different instant, which is not
+/// invisible: the paper cannot be at the same head twice, so one of
+/// the two lights ends up off the playhead. Keep the first onset and
+/// extend through the last end (a tie stays continuously lit).
+fn deduplicate_highlights(highlights: &mut Vec<Highlight>) {
+    if highlights.len() < 2 {
+        return;
+    }
+    let mut kept: Vec<Highlight> = Vec::with_capacity(highlights.len());
+    for highlight in highlights.drain(..) {
+        let mut merged = false;
+        // Recent highlights only: the same head cannot recur minutes
+        // later without a new printed head, and scanning the whole
+        // list for every note would be quadratic.
+        for existing in kept.iter_mut().rev().take(24) {
+            if existing.audio_start - highlight.audio_start > 4.0 {
+                break;
+            }
+            if pixel_overlap(&existing.spot.pixels, &highlight.spot.pixels) >= 0.6 {
+                existing.audio_end = existing.audio_end.max(highlight.audio_end);
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            kept.push(highlight);
+        }
+    }
+    kept.sort_by(|a, b| {
+        a.audio_start
+            .partial_cmp(&b.audio_start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    *highlights = kept;
+}
+
+/// Fraction of the smaller pixel set that the two sets share.
+fn pixel_overlap(a: &[(i32, i32)], b: &[(i32, i32)]) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let shared = small
+        .iter()
+        .filter(|&&(x, y)| {
+            // Spot pixels are sorted by (y, x); compare with the same
+            // key or binary search misses every element.
+            large
+                .binary_search_by(|&(lx, ly)| (ly, lx).cmp(&(y, x)))
+                .is_ok()
+        })
+        .count();
+    shared as f32 / small.len() as f32
 }
 
 /// Smooth deterministic value noise in [0, 1): a hashed integer
@@ -799,17 +1102,38 @@ mod tests {
             notes: vec![note(60, 0.0, 0), note(64, 4.0, 0)],
             sheet: vec![meta(0, 0, 4), meta(1, 2, 4)],
             pages: vec![scoreline_pdf_input::PageTranscription {
+                glyphs: Vec::new(),
                 image: Some(tiny_page()),
                 notes: Vec::new(),
                 sheet: Vec::new(),
                 measures: vec![
-                    MeasureSpan { measure: 0, start_time: 0.0, duration: 4.0, length_q: 4.0 },
-                    MeasureSpan { measure: 1, start_time: 4.0, duration: 4.0, length_q: 4.0 },
+                    MeasureSpan {
+                        measure: 0,
+                        start_time: 0.0,
+                        duration: 4.0,
+                        length_q: 4.0,
+                    },
+                    MeasureSpan {
+                        measure: 1,
+                        start_time: 4.0,
+                        duration: 4.0,
+                        length_q: 4.0,
+                    },
                 ],
             }],
             measures: vec![
-                MeasureSpan { measure: 0, start_time: 0.0, duration: 4.0, length_q: 4.0 },
-                MeasureSpan { measure: 1, start_time: 4.0, duration: 4.0, length_q: 4.0 },
+                MeasureSpan {
+                    measure: 0,
+                    start_time: 0.0,
+                    duration: 4.0,
+                    length_q: 4.0,
+                },
+                MeasureSpan {
+                    measure: 1,
+                    start_time: 4.0,
+                    duration: 4.0,
+                    length_q: 4.0,
+                },
             ],
             staves_per_system: 1,
         }
@@ -834,10 +1158,72 @@ mod tests {
     #[test]
     fn build_matches_highlights_by_score_identity() {
         let score = tiny_score();
-        let timeline = AlignedTimeline::new(vec![aligned(0.0, 0), aligned(4.0, 0)], 10.0, 44_100, vec![]);
+        let timeline =
+            AlignedTimeline::new(vec![aligned(0.0, 0), aligned(4.0, 0)], 10.0, 44_100, vec![]);
         let layer = SheetLayer::build(&score, &timeline, 1).expect("builds");
         assert_eq!(layer.strip().measures.len(), 2, "two boxes");
         assert_eq!(layer.highlighted_notes(), 2, "both aligned notes matched");
+    }
+
+    #[test]
+    fn lights_use_audio_onsets_and_re_pin_a_stranded_one() {
+        // A note lights when it sounds. The one exception is a
+        // *stranded* onset — the medley's 2:43 head anchored at
+        // (164.160, 24909.8), whose printed column lags the prior
+        // knot's, so the scroll merge drops it as non-advancing and the
+        // playhead has already passed. Lighting the raw 164.160 would
+        // put the note behind the reader; its printed column's reading
+        // instant keeps it in print order.
+        //
+        // Here the strip prints two heads — left (x≈105, score 0) and
+        // right (x≈230, score 4). The timeline strands the left head:
+        // its audio window lands at 9 s while the right head sounds at
+        // 4 s.
+        let score = tiny_score();
+        let mut stranded = aligned(0.0, 0); // left head, pitch 60
+        stranded.audio_start = 9.0;
+        stranded.audio_end = 10.0;
+        let on_time = aligned(4.0, 0); // right head, pitch 64, 4.0–5.0
+        let timeline = AlignedTimeline::new(vec![stranded, on_time], 10.0, 44_100, vec![]);
+        let layer = SheetLayer::build(&score, &timeline, 1).expect("builds");
+        assert_eq!(layer.highlighted_notes(), 2, "both heads light");
+
+        let mut xs: Vec<(f32, f64)> = layer
+            .highlights()
+            .iter()
+            .map(|h| (h.spot.x, h.audio_start))
+            .collect();
+        xs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let (left_x, left_start) = xs[0];
+        let (right_x, right_start) = xs[1];
+        assert!(left_x < right_x, "printed left-to-right");
+        assert!(
+            left_start <= right_start,
+            "lights must stay in print order, got left {left_start:.3} right {right_start:.3}"
+        );
+        // The on-time head keeps its recording onset; the stranded one
+        // is re-pinned to its column, not the raw 9 s.
+        assert!(
+            (right_start - 4.0).abs() < 1e-9,
+            "on-time head lights at its onset: {right_start:.3}"
+        );
+        assert!(
+            left_start < 3.0,
+            "stranded onset is re-pinned to its column (~1.8 s), not the raw 9 s: {left_start:.3}"
+        );
+        // Each light comes on with the playhead on its own head —
+        // either the raw onset was already there, or the column
+        // reading instant put it there. The pacing pass may trail by a
+        // fraction of a space during a burst; a few pixels is the
+        // contract, not sub-pixel exactness.
+        for h in layer.highlights() {
+            let playhead = layer.playhead_x_at(h.audio_start) as f32;
+            assert!(
+                (h.spot.x - playhead).abs() < 8.0,
+                "light comes on with the playhead on the head: spot {} vs playhead {playhead:.2}",
+                h.spot.x
+            );
+        }
     }
 
     #[test]
@@ -876,22 +1262,22 @@ mod tests {
             highlight(300.0, 100.0, 5.0),  // an earlier note elsewhere
         ];
         let mut heads = vec![
-            head(100.0, 100.0, true), // claimed by the first member
+            head(100.0, 100.0, true),  // claimed by the first member
             head(119.0, 110.5, false), // the untranscribed second, tucked right
             head(150.0, 400.0, false), // far from every chord — noise
         ];
         let mut max_window = 3.0;
         SheetLayer::adopt_orphan_heads(&mut highlights, &mut heads, &mut max_window);
-        assert_eq!(
-            highlights.len(),
-            4,
-            "one orphan adopted: {highlights:?}"
-        );
+        assert_eq!(highlights.len(), 4, "one orphan adopted: {highlights:?}");
         let adopted = &highlights[3];
         assert_eq!(adopted.audio_start, 10.0, "rides the chord's window");
         assert_eq!(adopted.audio_end, 13.0);
         assert_eq!(adopted.spot.x, 119.0, "sits on the orphan head");
-        assert_eq!(adopted.spot.pixels.len(), 5, "recolors the head's exact ink");
+        assert_eq!(
+            adopted.spot.pixels.len(),
+            5,
+            "recolors the head's exact ink"
+        );
         assert!((max_window - 3.0).abs() < 1e-9, "window unchanged");
     }
 
@@ -928,13 +1314,9 @@ mod tests {
         // Identity score→audio map (score_hop 1.0 s): a measure spanning
         // score 0..4 maps linearly onto audio 0..4, so every t_at below
         // is exact.
-        let timeline = AlignedTimeline::new(
-            vec![aligned(0.0, 0), aligned(4.0, 0)],
-            10.0,
-            44_100,
-            vec![],
-        )
-        .with_score_map((0..=10).map(|f| f as f64).collect(), 1.0);
+        let timeline =
+            AlignedTimeline::new(vec![aligned(0.0, 0), aligned(4.0, 0)], 10.0, 44_100, vec![])
+                .with_score_map((0..=10).map(|f| f as f64).collect(), 1.0);
         let boxed = crate::strip::MeasureBox {
             measure: 0,
             x0: 0.0,
@@ -966,25 +1348,358 @@ mod tests {
             rejected_cores: Vec::new(),
             objects: Vec::new(),
             heads: vec![
-                head(100.0, 50.0, true), // claimed by the score note
+                head(100.0, 50.0, true),  // claimed by the score note
                 head(250.0, 50.0, false), // the untranscribed ghost
             ],
-            staff_rows: vec![vec![40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0]],
+            staff_rows: vec![vec![
+                40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0,
+            ]],
             note_space: vec![Some(10.0)],
         };
         let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
         let mut highlights = highlights;
         let mut max_window = 1.0; // the claimed note's own span
-        SheetLayer::adopt_untimed_ghost_heads(&mut highlights, &strip, &scroll, &mut max_window);
+        SheetLayer::adopt_untimed_ghost_heads(
+            &mut highlights,
+            &strip,
+            &scroll,
+            &[],
+            &mut max_window,
+        );
         assert_eq!(highlights.len(), 2, "ghost adopted: {highlights:?}");
         let ghost = &highlights[1];
         assert_eq!(ghost.spot.x, 250.0, "sits on the ghost head");
         assert_eq!(ghost.spot.pixels.len(), 5, "recolors the head's exact ink");
         // Ghost at x 250/400 of the 4-second measure, releasing at the
         // measure's end (no next head to the right).
-        assert!((ghost.audio_start - 2.5).abs() < 1e-6, "start via scroll: {}", ghost.audio_start);
-        assert!((ghost.audio_end - 4.0).abs() < 1e-6, "release via scroll: {}", ghost.audio_end);
-        assert!((max_window - 1.5).abs() < 1e-9, "max window grows to the ghost's span");
+        assert!(
+            (ghost.audio_start - 2.5).abs() < 1e-6,
+            "start via scroll: {}",
+            ghost.audio_start
+        );
+        assert!(
+            (ghost.audio_end - 4.0).abs() < 1e-6,
+            "release via scroll: {}",
+            ghost.audio_end
+        );
+        assert!(
+            (max_window - 1.5).abs() < 1e-9,
+            "max window grows to the ghost's span"
+        );
+    }
+
+    #[test]
+    fn a_ghost_lights_on_the_audio_attack_not_the_scroll_interpolation() {
+        // The medley's 2:27 beamed head interpolates to ~147.8 s on the
+        // scroll clock but the recording strikes it at 147.35 s. A head
+        // with no score row has no aligned onset; the attack list is the
+        // only truth, and the nearest unclaimed attack inside its
+        // neighbours' span is the note's.
+        let head = |cx: f32, cy: f32, matched: bool| crate::ink::Head {
+            object_index: 0,
+            pixels: vec![(0, 0), (1, 0), (2, 0), (0, 1), (1, 1)],
+            cx,
+            cy,
+            kind: crate::ink::HeadKind::Filled,
+            matched,
+        };
+        let claimed = NoteSpot {
+            x: 100.0,
+            y: 50.0,
+            half_w: 16.0,
+            half_h: 12.0,
+            pixels: vec![(5, 5), (6, 5)],
+            origin: NoteSpotOrigin::HeadInk,
+            track: 0,
+        };
+        let timeline =
+            AlignedTimeline::new(vec![aligned(0.0, 0), aligned(4.0, 0)], 10.0, 44_100, vec![])
+                .with_score_map((0..=10).map(|f| f as f64).collect(), 1.0);
+        let strip = SheetStrip {
+            rgba: Vec::new(),
+            width: 400,
+            height: 60,
+            measures: vec![crate::strip::MeasureBox {
+                measure: 0,
+                x0: 0.0,
+                x1: 400.0,
+                score_start: 0.0,
+                score_end: 4.0,
+                band: 0,
+            }],
+            measure_runs: vec![crate::strip::MeasureRun {
+                measure: 0,
+                system: 0,
+                x0: 0.0,
+                x1: 400.0,
+            }],
+            notes: vec![Some(claimed.clone())],
+            skipped_notes: 0,
+            ink_snapped: 0,
+            inkless_notes: 0,
+            heads_matched: 1,
+            chord_completed: 0,
+            self_proved: 0,
+            rescued: 0,
+            unmatched_heads: 1,
+            rejected_cores: Vec::new(),
+            objects: Vec::new(),
+            heads: vec![head(100.0, 50.0, true), head(250.0, 50.0, false)],
+            staff_rows: vec![vec![
+                40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0,
+            ]],
+            note_space: vec![Some(10.0)],
+        };
+        let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
+        let mut highlights = vec![Highlight {
+            audio_start: 0.0,
+            audio_end: 1.0,
+            spot: claimed,
+        }];
+        let mut max_window = 1.0;
+        // The scroll clock would put the ghost at 2.5 s; the recording's
+        // attack is 2.0 s.
+        SheetLayer::adopt_untimed_ghost_heads(
+            &mut highlights,
+            &strip,
+            &scroll,
+            &[0.0, 2.0, 4.0],
+            &mut max_window,
+        );
+        assert_eq!(highlights.len(), 2, "ghost adopted: {highlights:?}");
+        let ghost = &highlights[1];
+        assert!(
+            (ghost.audio_start - 2.0).abs() < 1e-6,
+            "ghost lights on the attack, not the scroll clock: {}",
+            ghost.audio_start
+        );
+        assert!(
+            (ghost.audio_end - 4.0).abs() < 1e-6,
+            "release at the measure end: {}",
+            ghost.audio_end
+        );
+    }
+
+    #[test]
+    fn a_ghost_on_a_transcribed_chord_shares_its_window() {
+        // The medley's 2:27 beamed note is a chord member the OMR
+        // dropped but the head detector found. Its column also holds a
+        // transcribed note, so its onset is the chord's — even though
+        // that attack is already "claimed". Searching only unclaimed
+        // attacks sent it to a different note half a second earlier
+        // and lit it 130 px behind the playhead.
+        let head = |cx: f32, cy: f32, matched: bool| crate::ink::Head {
+            object_index: 0,
+            pixels: vec![(0, 0), (1, 0), (2, 0), (0, 1), (1, 1)],
+            cx,
+            cy,
+            kind: crate::ink::HeadKind::Filled,
+            matched,
+        };
+        let claimed = NoteSpot {
+            x: 100.0,
+            y: 50.0,
+            half_w: 16.0,
+            half_h: 12.0,
+            pixels: vec![(5, 5), (6, 5)],
+            origin: NoteSpotOrigin::HeadInk,
+            track: 0,
+        };
+        let timeline =
+            AlignedTimeline::new(vec![aligned(0.0, 0), aligned(4.0, 0)], 10.0, 44_100, vec![])
+                .with_score_map((0..=10).map(|f| f as f64).collect(), 1.0);
+        let strip = SheetStrip {
+            rgba: Vec::new(),
+            width: 400,
+            height: 60,
+            measures: vec![crate::strip::MeasureBox {
+                measure: 0,
+                x0: 0.0,
+                x1: 400.0,
+                score_start: 0.0,
+                score_end: 4.0,
+                band: 0,
+            }],
+            measure_runs: vec![crate::strip::MeasureRun {
+                measure: 0,
+                system: 0,
+                x0: 0.0,
+                x1: 400.0,
+            }],
+            notes: vec![Some(claimed.clone())],
+            skipped_notes: 0,
+            ink_snapped: 0,
+            inkless_notes: 0,
+            heads_matched: 1,
+            chord_completed: 0,
+            self_proved: 0,
+            rescued: 0,
+            unmatched_heads: 1,
+            rejected_cores: Vec::new(),
+            objects: Vec::new(),
+            heads: vec![
+                head(100.0, 50.0, true),
+                head(100.0, 120.0, false), // same column, other member
+            ],
+            staff_rows: vec![vec![
+                40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0,
+            ]],
+            note_space: vec![Some(10.0)],
+        };
+        let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
+        let mut highlights = vec![Highlight {
+            audio_start: 2.0,
+            audio_end: 3.0,
+            spot: claimed,
+        }];
+        let mut max_window = 1.0;
+        SheetLayer::adopt_untimed_ghost_heads(
+            &mut highlights,
+            &strip,
+            &scroll,
+            &[0.0, 1.0, 2.0, 4.0],
+            &mut max_window,
+        );
+        assert_eq!(highlights.len(), 2, "ghost adopted: {highlights:?}");
+        let ghost = &highlights[1];
+        assert!(
+            (ghost.audio_start - 2.0).abs() < 1e-6,
+            "ghost shares the chord onset: {}",
+            ghost.audio_start
+        );
+        assert!(
+            (ghost.audio_end - 3.0).abs() < 1e-6,
+            "ghost shares the chord release: {}",
+            ghost.audio_end
+        );
+    }
+
+    #[test]
+    fn one_printed_head_lights_once() {
+        // The 108.6 s duplicate: an OMR duplicate note snapped to a
+        // head that was already lit, 0.9 s later. Recoloring the same
+        // ink twice is invisible, but the second window anchored the
+        // scroll to the same column at a different instant. Keep one
+        // window, spanning both (a tie stays lit).
+        let spot = NoteSpot {
+            x: 100.0,
+            y: 50.0,
+            half_w: 8.0,
+            half_h: 6.0,
+            pixels: vec![(1, 1), (2, 1), (1, 2)],
+            origin: NoteSpotOrigin::HeadInk,
+            track: 0,
+        };
+        let mut highlights = vec![
+            Highlight {
+                audio_start: 1.0,
+                audio_end: 1.5,
+                spot: spot.clone(),
+            },
+            Highlight {
+                audio_start: 1.8,
+                audio_end: 2.5,
+                spot,
+            },
+        ];
+        deduplicate_highlights(&mut highlights);
+        assert_eq!(highlights.len(), 1, "one head, one light: {highlights:?}");
+        assert!((highlights[0].audio_start - 1.0).abs() < 1e-9);
+        assert!((highlights[0].audio_end - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_ghost_in_an_unplayed_printed_measure_stays_dark() {
+        // The medley's 1:56 gap: a whole printed measure the
+        // performance skips. Its box has heads but no claimed ink, so
+        // there is nothing proving the measure was played. Lighting
+        // those heads would paint notes nobody played.
+        let head = |cx: f32, cy: f32, matched: bool| crate::ink::Head {
+            object_index: 0,
+            pixels: vec![(0, 0), (1, 0), (2, 0), (0, 1), (1, 1)],
+            cx,
+            cy,
+            kind: crate::ink::HeadKind::Filled,
+            matched,
+        };
+        let claimed = NoteSpot {
+            x: 100.0,
+            y: 50.0,
+            half_w: 16.0,
+            half_h: 12.0,
+            pixels: vec![(5, 5), (6, 5)],
+            origin: NoteSpotOrigin::HeadInk,
+            track: 0,
+        };
+        let boxed = |measure, x0, score_start| crate::strip::MeasureBox {
+            measure,
+            x0,
+            x1: x0 + 200.0,
+            score_start,
+            score_end: score_start + 2.0,
+            band: 0,
+        };
+        let timeline =
+            AlignedTimeline::new(vec![aligned(0.0, 0), aligned(4.0, 0)], 10.0, 44_100, vec![])
+                .with_score_map((0..=10).map(|f| f as f64).collect(), 1.0);
+        let strip = SheetStrip {
+            rgba: Vec::new(),
+            width: 400,
+            height: 60,
+            measures: vec![boxed(0, 0.0, 0.0), boxed(1, 200.0, 2.0)],
+            measure_runs: vec![
+                crate::strip::MeasureRun {
+                    measure: 0,
+                    system: 0,
+                    x0: 0.0,
+                    x1: 200.0,
+                },
+                crate::strip::MeasureRun {
+                    measure: 1,
+                    system: 0,
+                    x0: 200.0,
+                    x1: 400.0,
+                },
+            ],
+            notes: vec![Some(claimed.clone())],
+            skipped_notes: 0,
+            ink_snapped: 0,
+            inkless_notes: 0,
+            heads_matched: 1,
+            chord_completed: 0,
+            self_proved: 0,
+            rescued: 0,
+            unmatched_heads: 1,
+            rejected_cores: Vec::new(),
+            objects: Vec::new(),
+            heads: vec![
+                head(100.0, 50.0, true),  // claimed: measure 0 was played
+                head(300.0, 50.0, false), // in measure 1, which was skipped
+            ],
+            staff_rows: vec![vec![
+                40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0,
+            ]],
+            note_space: vec![Some(10.0)],
+        };
+        let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
+        let mut highlights = vec![Highlight {
+            audio_start: 0.0,
+            audio_end: 1.0,
+            spot: claimed,
+        }];
+        let mut max_window = 1.0;
+        SheetLayer::adopt_untimed_ghost_heads(
+            &mut highlights,
+            &strip,
+            &scroll,
+            &[0.0, 1.0],
+            &mut max_window,
+        );
+        assert_eq!(
+            highlights.len(),
+            1,
+            "a ghost in a skipped measure stays dark: {highlights:?}"
+        );
     }
 
     #[test]
@@ -1004,11 +1719,20 @@ mod tests {
         let config = RenderConfig::default();
         // One 30fps frame past the note's start — with the floor the
         // window covers it; without, `now >= audio_end` skips the note.
-        layer.draw(&mut frame, (w, h), Rect::new(0.0, 0.0, 1.0, 0.5), 1.0 / 30.0, &config);
+        layer.draw(
+            &mut frame,
+            (w, h),
+            Rect::new(0.0, 0.0, 1.0, 0.5),
+            1.0 / 30.0,
+            &config,
+        );
         let any_accent = frame[..45 * w as usize * 4]
             .chunks(4)
             .any(|px| px[0] < 120 && px[1] > 150 && px[2] > 100);
-        assert!(any_accent, "zero-length window must still highlight at its start");
+        assert!(
+            any_accent,
+            "zero-length window must still highlight at its start"
+        );
     }
 
     #[test]
@@ -1020,7 +1744,13 @@ mod tests {
         let (w, h) = (120_u32, 90_u32);
         let mut frame = vec![0_u8; (w * h * 4) as usize]; // black canvas
         let config = RenderConfig::default();
-        layer.draw(&mut frame, (w, h), Rect::new(0.0, 0.0, 1.0, 0.5), 0.5, &config);
+        layer.draw(
+            &mut frame,
+            (w, h),
+            Rect::new(0.0, 0.0, 1.0, 0.5),
+            0.5,
+            &config,
+        );
 
         // The band is 45 rows tall. Somewhere in it the note's ink is
         // now mint (track 0 #41D1A7): green high, red modest — a hue
@@ -1033,7 +1763,9 @@ mod tests {
 
         // Below the band the video shows through untouched.
         assert!(
-            frame[70 * w as usize * 4..].chunks(4).all(|px| px[..3] == [0, 0, 0]),
+            frame[70 * w as usize * 4..]
+                .chunks(4)
+                .all(|px| px[..3] == [0, 0, 0]),
             "rows below the band stay video"
         );
     }
@@ -1046,7 +1778,13 @@ mod tests {
         let (w, h) = (60_u32, 30_u32);
         let mut frame = vec![7_u8; (w * h * 4) as usize];
         let config = RenderConfig::default();
-        layer.draw(&mut frame, (w, h), Rect::new(0.0, 0.0, 1.0, 0.5), 0.0, &config);
+        layer.draw(
+            &mut frame,
+            (w, h),
+            Rect::new(0.0, 0.0, 1.0, 0.5),
+            0.0,
+            &config,
+        );
 
         // Band rows show paper (bright); rows below stay video (7).
         let band_pixels = &frame[..15 * w as usize * 4];

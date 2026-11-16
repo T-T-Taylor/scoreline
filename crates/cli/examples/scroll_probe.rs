@@ -1,0 +1,102 @@
+//! Scroll probe: rebuild the sheet layer from a dumped timeline and
+//! print the playhead's strip position and velocity per rendered frame,
+//! plus the scroll anchors and highlight windows, in a time window.
+//!
+//! ```console
+//! $ cargo run -p scoreline-cli --release --example scroll_probe -- \
+//!     score.pdf /tmp/opencode/layer.timeline.json --from 72 --to 80 \
+//!     [--cache DIR] [--fps 30]
+//! ```
+
+use std::path::{Path, PathBuf};
+
+use scoreline_core::AlignedTimeline;
+use scoreline_pdf_input::{transcribe_score, TranscribeOptions};
+use scoreline_sheet::SheetLayer;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let usage = "usage: scroll_probe <score.pdf> <timeline.json> --from S --to S \
+                 [--cache DIR] [--fps N]";
+    let mut args = std::env::args().skip(1);
+    let pdf = args.next().ok_or(usage)?;
+    let timeline_path = args.next().ok_or(usage)?;
+    let mut cache: Option<PathBuf> = None;
+    let mut from = 0.0_f64;
+    let mut to = f64::INFINITY;
+    let mut fps = 30.0_f64;
+    let mut dump_knots = false;
+    let rest: Vec<String> = args.collect();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--cache" => {
+                cache = Some(PathBuf::from(&rest[i + 1]));
+                i += 1;
+            }
+            "--from" => {
+                from = rest[i + 1].parse()?;
+                i += 1;
+            }
+            "--to" => {
+                to = rest[i + 1].parse()?;
+                i += 1;
+            }
+            "--fps" => {
+                fps = rest[i + 1].parse()?;
+                i += 1;
+            }
+            "--dump-knots" => dump_knots = true,
+            other => return Err(format!("unknown arg: {other}").into()),
+        }
+        i += 1;
+    }
+    if !fps.is_finite() || fps <= 0.0 {
+        return Err("--fps must be positive".into());
+    }
+
+    let text = std::fs::read_to_string(&timeline_path)?;
+    let timeline: AlignedTimeline = serde_json::from_str(&text)?;
+    let options = TranscribeOptions {
+        cache_dir: cache,
+        ..TranscribeOptions::default()
+    };
+    let score = transcribe_score(Path::new(&pdf), &options)?;
+    let layer = SheetLayer::build(&score, &timeline, score.staves_per_system)?;
+
+    if dump_knots {
+        for knot in layer.scroll_knots() {
+            println!("{:.6} {:.3}", knot.time, knot.x);
+        }
+        return Ok(());
+    }
+
+    println!("anchors (time, strip x) in {from}..{to}:");
+    for knot in layer.scroll_knots() {
+        if knot.time >= from - 0.5 && knot.time <= to + 0.5 {
+            println!("  {:9.3}s  x={:9.1}", knot.time, knot.x);
+        }
+    }
+
+    println!("\nhighlights (audio window, spot x, track) in {from}..{to}:");
+    for h in layer.highlights() {
+        if h.audio_end >= from && h.audio_start <= to {
+            println!(
+                "  {:9.3}..{:9.3}  x={:9.1}  trk{}",
+                h.audio_start, h.audio_end, h.spot.x, h.spot.track
+            );
+        }
+    }
+
+    println!("\nframe  time        x      velocity(px/s)");
+    let frames = ((to - from) * fps).round().max(1.0) as usize;
+    let dt = (to - from) / frames as f64;
+    let mut prev: Option<(f64, f64)> = None;
+    for frame in 0..=frames {
+        let t = from + frame as f64 * dt;
+        let x = layer.playhead_x_at(t);
+        let v = prev.map_or(0.0, |(pt, px)| (x - px) / (t - pt));
+        println!("  {frame:4}  {t:9.3}  {x:8.1}  {v:10.0}");
+        prev = Some((t, x));
+    }
+    Ok(())
+}

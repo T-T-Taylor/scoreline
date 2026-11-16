@@ -19,6 +19,7 @@ scoreline-sheet = { workspace = true }
 [dev-dependencies]
 image = { workspace = true }
 serde_json = { workspace = true }
+pdfium-render = { workspace = true }
 scoreline-alignment = { workspace = true }
 scoreline-audio-features = { workspace = true }
 scoreline-video-io = { workspace = true }

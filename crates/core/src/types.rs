@@ -165,6 +165,14 @@ pub struct AlignedTimeline {
     /// by. 0.0 when the map is absent.
     #[serde(default)]
     pub score_hop_time: f64,
+    /// Audio attack times, in seconds. The score says which notes are
+    /// printed; this says when the recording actually struck something.
+    /// The sheet uses them to time printed heads the transcription
+    /// dropped (a ghost note has no score row, so its onset is only
+    /// knowable from the audio itself). Empty when the timeline was
+    /// built without audio or from an older dump.
+    #[serde(default)]
+    pub audio_attack_times: Vec<f64>,
 }
 
 impl AlignedTimeline {
@@ -193,6 +201,7 @@ impl AlignedTimeline {
             max_note_duration,
             score_to_audio: Vec::new(),
             score_hop_time: 0.0,
+            audio_attack_times: Vec::new(),
         }
     }
 
@@ -204,6 +213,13 @@ impl AlignedTimeline {
     pub fn with_score_map(mut self, score_to_audio: Vec<f64>, score_hop_time: f64) -> Self {
         self.score_to_audio = score_to_audio;
         self.score_hop_time = score_hop_time;
+        self
+    }
+
+    /// Attaches the recording's attack times (see
+    /// [`AlignedTimeline::audio_attack_times`]).
+    pub fn with_audio_attacks(mut self, attacks: Vec<f64>) -> Self {
+        self.audio_attack_times = attacks;
         self
     }
 

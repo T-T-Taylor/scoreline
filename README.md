@@ -86,10 +86,24 @@ How the strip is built (`crates/sheet`):
    (oemer merges printed measures it couldn't see barlines for) each
    page's boxes are distributed across its measures proportionally to
    measure duration, every measure keeping at least one box.
-3. **scroll** — recording time → strip x, composed of the DTW warp
-   (audio↔score seconds) and the measure boxes' score-time windows.
-4. **layer** — per-frame band draw: paper over the video, ink
-   recolored where notes sound, playhead line.
+3. **geometry** — a born-digital PDF (Finale, Sibelius, Dorico,
+   MuseScore) already prints each notehead as a positioned notation-font
+   glyph. Those glyphs are read straight from the PDF and used as head
+   positions, so a ledger-line note the raster detector's band gate
+   misses still lights, and a printed dynamic in a text font can never
+   be mistaken for a note. Scanned PDFs fall back to raster head
+   detection; every recolor paints only proven notehead ink.
+4. **scroll** — recording time → strip x, a monotone curve through the
+   measure boxes and the proven note/ghost anchors. A second pass caps
+   paper speed and acceleration, so a fast flourish or a printed
+   measure the performance skips is crossed in a readable glide instead
+   of a one-frame teleport; the playhead may trail an anchor by a
+   notehead during the burst and catches up after it.
+5. **layer** — per-frame band draw: paper over the video, ink
+   recolored where notes sound, playhead line. Lights use the
+   recording's onsets; a note whose printed column sits far behind the
+   paper is re-pinned to the column's reading instant, and a ghost
+   printed on a chord shares that chord's window.
 
 The `audit_probe` example runs the whole sheet stage on a real PDF plus
 recording and prints per-measure lightability (how many notes in each
