@@ -101,12 +101,22 @@ Do not chase cosmetic polish until 1–3 are measurably fixed.
   at 118.688 s, paper on it. No dark measure, no catch-up.
 - Ending: final chord held on the playhead to the end (same rule as before).
 
-## Verification status
+## Verification of `medley-aud1.mp4` (Audiveris, 2026-11-16)
 
-- Oemer render `medley-fix3.mp4` verified the earlier fixes but was based on
-  the wrong score model; superseded by the Audiveris build.
-- Pending: render with `--omr audiveris`, then verify frames at 1:57,
-  the formerly dark spots, and the ending.
+- 1920×1080, 204.3 s, 6129 frames, 37.1 MB, original audio passed through.
+- **1:57 is correct.** Frames 117.3/117.7 show the last run notes lit on
+  their printed heads; 118.1 shows the fermata chord lit at the playhead
+  (onset 117.707 s); 118.7 shows the chord plus the next note lit, paper
+  on both. No dark measure, no one-measure lag, no catch-up skip.
+- The formerly dark all-ghost measure lights (108.52–108.84 s).
+- Fast runs at 68.98 s and 81.6 s show the expected speed-cap trail (max
+  174 px for a few frames); all run notes are lit on their heads.
+- Ending: 201.3 and 203.9 are the same held picture — six final-chord
+  heads green including the low bass, printed `F` black, playhead on the
+  chord; no scroll past the final note.
+- Per-measure audit: 86 boxes, **0 dark**, 595 highlights; only m16/m47
+  and the held final m85 dwell under 0.5 s, all lit. Offset median 2.6 px,
+  p95 22.8 px.
 
 ## Remaining work
 
@@ -161,17 +171,17 @@ cargo run -p scoreline-cli --release --example scroll_probe -- \
 - `d92da34` Add living plan for the medley production pass.
 - `2fb6995` Keep cut measures dark and hold the final chord (verified in
   `medley-fix3.mp4`; superseded by the Audiveris score model).
-- `f1a1a1a` (next) Add Audiveris as an OMR backend and widen the
-  all-ghost proof window.
+- `58a4fde` Use Audiveris as an optional OMR engine (verified in
+  `medley-aud1.mp4`).
+- `c8f7dae` Document the Audiveris OMR backend.
 
 ## Current state
 
 - Audiveris backend wired end-to-end (`--omr audiveris`, `AUDIVERIS_BIN`,
-  engine-aware cache key, `.mxl` unpacking); pdf-input 30 tests and sheet
-  88 tests green; workspace clippy clean.
-- Audiveris alignment artifacts: `/tmp/opencode/layer-aud.*`,
-  `/tmp/opencode/knots-aud2.txt`, `/tmp/opencode/full-aud.txt`.
-- Pending: full Audiveris render + frame verification. No commit of the
-  Audiveris changes yet.
+  engine-aware cache key, `.mxl` unpacking); pdf-input 33 tests, CLI 14
+  tests and sheet 88 tests green; workspace clippy clean.
+- Latest render: `/tmp/opencode/medley-aud1.mp4` (Audiveris score).
+- 1:57 solved; 0 dark measures; remaining known issue is brief speed-cap
+  trail in two very fast runs (max 174 px, p95 22.8 px).
 - Local Audiveris install: `/tmp/opencode/audiveris/opt/audiveris/bin/Audiveris`
   (set `AUDIVERIS_BIN` to it).
