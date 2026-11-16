@@ -30,7 +30,7 @@ Svelte + Vite frontend is scaffolded; next is the Tauri shell
 | `crates/core` | Shared types: `NoteEvent`, `AlignedNoteEvent`, `AlignedTimeline`, render config, themes |
 | `crates/midi-input` | Standard MIDI File → `Vec<NoteEvent>`, with tempo-map timing |
 | `crates/audio-features` | Chroma extraction: symphonia decode → FFT → 12-bin pitch-class frames |
-| `crates/pdf-input` | Sheet-music PDF → pdfium page renders → oemer OMR → MusicXML → `NoteEvent` |
+| `crates/pdf-input` | Sheet-music PDF → pdfium page renders → oemer/Audiveris OMR → MusicXML → `NoteEvent` |
 | `crates/alignment` | Banded DTW alignment: score chroma ↔ recording chroma → `AlignedTimeline` |
 | `crates/render` | wgpu render engine: style layout (pure CPU math) → instanced-quad GPU paint (Falling shipped) |
 | `crates/video-io` | FFmpeg decode/encode: video frames in as RGBA8, composited video out with the original audio passed through |
@@ -233,7 +233,7 @@ $ cargo run -p scoreline-pdf-input --example print_score -- path/to/score.pdf
 ```
 
 Two runtime dependencies are needed (the crate builds and its tests skip
-cleanly without them):
+cleanly without them), plus an optional stronger OMR engine:
 
 * **pdfium** — `libpdfium.so`/`pdfium.dll` from the
   [pdfium-binaries](https://github.com/paulocoutinhox/PdfiumProject)
@@ -241,6 +241,20 @@ cleanly without them):
   path or point `SCORELINE_PDFIUM_LIB` at the file.
 * **oemer** — `pip install oemer` (onnxruntime; the first run downloads
   model checkpoints, and inference takes minutes per page).
+* **Audiveris** (optional, stronger on engraved PDFs) — the 5.x Linux
+  `.deb`/installer from the [Audiveris releases](https://github.com/Audiveris/audiveris/releases)
+  runs headless via `-batch -export`. Point `AUDIVERIS_BIN` at its
+  launcher (or put `audiveris` on `PATH`) and add `--omr audiveris`:
+
+  ```console
+  $ AUDIVERIS_BIN=/opt/audiveris/bin/Audiveris \
+      scoreline score.pdf performance.mp4 --omr audiveris --out annotated.mp4
+  ```
+
+  Audiveris finds the printed measures and notes far more reliably than
+  oemer (the medley fixture: 86 uniform measures instead of merged spans
+  and dropped notes); oemer remains the portable default. OMR caches are
+  keyed by engine, so switching never serves a stale transcript.
 
 The full PDF → notes transcribe test is `#[ignore]`d for that reason:
 `cargo test -p scoreline-pdf-input -- --ignored` runs it against
