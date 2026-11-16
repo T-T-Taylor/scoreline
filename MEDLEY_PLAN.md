@@ -67,80 +67,57 @@ Do not chase cosmetic polish until 1–3 are measurably fixed.
   +1.5 s, m48→m49 +1.1 s), so scroll lag is very visible there.
 - `m16` has only 3 notes at 38.59 s — suspicious grouping worth checking.
 
-## Root causes found (2026-11-16, this pass)
+## Root causes (corrected after user review)
 
-1. **1:57 is a real performance cut of the printed second ending.** The
-   OMR merged measures 49a/49b and part of 50 into one 2.5 s span. The
-   skipped measure's only claimed head (x=17861) was matched to the next
-   measure's chord attack, while ghost heads at 17957/18054/18112 were
-   adopted with fabricated reading-time onsets and used as scroll anchors.
-   That produced the 0.37 s flash across the measure plus fake lights.
-   Fixed by (a) recording boxes whose printed cluster lost its onset to a
-   *different* measure and keeping their ghosts dark, and (b) anchoring the
-   second map only to corrected highlight windows.
-2. **The next chord sounded 0.64 s early.** The fermata chord is printed a
-   measure later than its OMR score time, so its aligned onset sat in the
-   previous sustain (117.959) instead of the real attack at 118.603. A
-   targeted “sustain rescue” now re-pins a mismeasured group to the single
-   attack before the next group. This also turns the 1:57 crossing into a
-   smooth ~1 s glide that lands on the chord as it sounds.
-3. **The 2:33 measure was falsely dark.** The OMR dropped every note in
-   printed measure 64, but the recording does strike independent attacks
-   inside it. All-ghost boxes now light when such an attack exists; the
-   same rule keeps the genuinely cut 1:57 measure dark.
-4. **A barline edge stole a lone note's instant.** When the next measure's
-   barline fell inside the merge window to the right of a measure's last
-   note, the map took the max x and then “stranded” the note, lighting it
-   up to 0.2 s early. A lone note anchor now owns its instant; the map
-   glides across the cut measure instead.
-5. **The ending scrolled past the final chord.** The map ran to the final
-   barline (x=29965), leaving the sustained chord ~286 px behind. The map
-   now holds the playhead on the final chord's column from its onset to the
-   end of the recording.
+1. **The sheet is complete: every printed note is played.** The earlier
+   “performance cut at 1:57” conclusion was wrong and has been removed.
+2. **The oemer transcription was the root cause.** It merged measures
+   (measure 49 came out as 2.5 s / 5 quarters), shifted measure 49b/50
+   content, dropped notes, and produced wrong pitches. The scroll map was
+   therefore timed to a bad score: at 1:58 the paper was one measure behind
+   and then caught up across the next measure. The “cut measure” guards
+   were treating a symptom of bad score data.
+3. **Audiveris fixes the score model.** Audiveris 5.11 (headless,
+   `-batch -export`, one run per rendered page) transcribes the same PDF
+   into 86 uniform 3/4 measures with coherent notes. Re-aligning that score
+   puts the fermata chord on its real attack at **117.707 s** (not
+   118.603 s); the paper is on the chord at 1:57 and moves smoothly through
+   the measure. The 1:58 lag/skip is gone in the layer probe.
+4. **The all-ghost proof window was too tight** for a compressed measure:
+   m47's attacks sit at its dwell edges, so the box stayed dark. Widening
+   the window by 0.10 s (still excluding neighbour onsets) lights it.
+5. **The final hold remains:** the map stops on the final chord from its
+   onset to the end instead of scrolling to the barline.
 
-## Current audited numbers (current code, same timeline)
+## Current audited numbers (Audiveris score, current code)
 
-- 586 highlights (634 in the first vector build; 626 in the previous fixed
-  build before the skipped-measure ghosts were removed).
-- Onsets >80 ms from any recording attack: 50 (was 70 in the vector build,
-  61 in the previous fixed build).
-- Playhead-to-head offset at onset: median 2.7 px, p95 28.3 px, max 128 px
-  (the max is the 2:33→2:34 attack burst; the cap trails one run note).
-- No printed measure has a dwell below 0.6 s; 1:57 now takes ~1.0 s and
-  2:33 ~0.68 s.
-- Final chord at x≈29679; playhead holds at x≈29680 from 201.067 s to the
-  end, six heads lit, printed `F` black.
+- 86 measure boxes, 590 notes, **595 highlights, 0 dark measures**.
+- Dwell under 0.5 s only at m16 (0.42 s, 5 lights), m47 (0.44 s, 6
+  lights) and the held final m85 (0.42 s, 6 lights) — all lit.
+- Playhead-to-head offset: median 2.6 px, p95 22.8 px, max 173.7 px.
+  The max is a dense run around 68.98 s (and 135 px at 81.6 s); both are
+  speed-cap lag in fast runs, not a structural skip.
+- 1:57: fermata chord at x≈18698, onset 117.707 s, paper on it; next note
+  at 118.688 s, paper on it. No dark measure, no catch-up.
+- Ending: final chord held on the playhead to the end (same rule as before).
 
-## Verification of `medley-fix3.mp4` (2026-11-16)
+## Verification status
 
-- 1920×1080, 204.3 s, 6129 frames, 37.1 MB, original audio passed through.
-- 1:57: no lights in the cut second ending; the paper glides across it for
-  ~0.66 s and reaches the fermata chord as it sounds at 118.603 (frame
-  117.6 shows only the last run note lit; 118.0/118.4 show the unplayed
-  measure moving under the playhead with no fake lights).
-- 2:33: the OMR-dropped measure's printed heads light (frame 153.5).
-- Ending: 201.2 and 203.9 are the same held picture — six final-chord heads
-  green (including the low bass at x≈29679.4, y≈545.7), printed `F` black,
-  playhead on the chord. No scroll past the final note.
-- Per-measure audit: 86 boxes; the only box with no lights is the real cut
-  at 1:57. No box dwells under 0.6 s except the pickup and the held final
-  measure (the hold truncates its nominal dwell).
-- Highlight audit: 586 lights; 50 onsets >80 ms from a recording attack
-  (down from 70); playhead-to-head offset median 2.7 px, p95 28.3 px,
-  max 128 px (a 0.03 s burst at 2:33→2:34).
+- Oemer render `medley-fix3.mp4` verified the earlier fixes but was based on
+  the wrong score model; superseded by the Audiveris build.
+- Pending: render with `--omr audiveris`, then verify frames at 1:57,
+  the formerly dark spots, and the ending.
 
-## Remaining hypotheses / next work
+## Remaining work
 
-- H2 (still possible): a few highlight onsets remain >80 ms off the attack
-  grid (50 rows); audit whether they are held notes, ornaments, or genuine
-  misplacements. The worst playhead offsets are all fast-run bursts.
-- H3: the “ends a few measures behind” report is not reproducible in
-  `medley-vec1` frames (the final measure is on screen), but the final hold
-  now makes the ending unambiguous. Verify the new render.
-- H4: the pacing cap trades pinning for smoothness; p95 is fine, max 128 px
-  during one 0.03 s burst. Decide whether to soften that burst or accept it.
-- Consider a visible “cut measure” treatment (dim/grey) for genuinely
-  skipped measures so 1:57 reads as intentional rather than an error.
+- Render and visually verify the Audiveris build.
+- Investigate the 68.98 s / 81.6 s fast-run offsets; decide whether to
+  soften the cap for those bursts.
+- Decide the product default: keep oemer as the portable default and offer
+  Audiveris via `--omr audiveris`/`AUDIVERIS_BIN`, or auto-prefer Audiveris
+  when present.
+- Keep the oemer-only cut/rescue heuristics as a fallback; they are no
+  longer needed for this score.
 
 ## Plan
 
@@ -183,15 +160,18 @@ cargo run -p scoreline-cli --release --example scroll_probe -- \
   (baseline before this round of debugging).
 - `d92da34` Add living plan for the medley production pass.
 - `2fb6995` Keep cut measures dark and hold the final chord (verified in
-  `medley-fix3.mp4`).
+  `medley-fix3.mp4`; superseded by the Audiveris score model).
+- `f1a1a1a` (next) Add Audiveris as an OMR backend and widen the
+  all-ghost proof window.
 
 ## Current state
 
-- Root causes above fixed and verified; sheet lib 88 tests green; workspace
-  clippy clean; touched files formatted.
-- Latest render: `/tmp/opencode/medley-fix3.mp4`.
-- Remaining known limitation: one 0.03 s run at 2:33→2:34 makes the paper
-  trail the lights by up to 128 px for a few frames (speed cap). Everything
-  else is within p95 28 px.
-- Untracked/local diagnostics: `/tmp/opencode/knots-now5.txt`,
-  `/tmp/opencode/full-now2.txt`, `/tmp/opencode/frames-fix3/`.
+- Audiveris backend wired end-to-end (`--omr audiveris`, `AUDIVERIS_BIN`,
+  engine-aware cache key, `.mxl` unpacking); pdf-input 30 tests and sheet
+  88 tests green; workspace clippy clean.
+- Audiveris alignment artifacts: `/tmp/opencode/layer-aud.*`,
+  `/tmp/opencode/knots-aud2.txt`, `/tmp/opencode/full-aud.txt`.
+- Pending: full Audiveris render + frame verification. No commit of the
+  Audiveris changes yet.
+- Local Audiveris install: `/tmp/opencode/audiveris/opt/audiveris/bin/Audiveris`
+  (set `AUDIVERIS_BIN` to it).

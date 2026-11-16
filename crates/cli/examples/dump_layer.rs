@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use scoreline_alignment::align;
-use scoreline_pdf_input::{transcribe_score, TranscribeOptions};
+use scoreline_pdf_input::{audiveris_command, transcribe_score, OmrBackend, TranscribeOptions};
 use scoreline_sheet::SheetLayer;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -24,6 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut cache: Option<PathBuf> = None;
     let mut out = PathBuf::from("/tmp/opencode/layer");
+    let mut omr = OmrBackend::Oemer;
     let rest = args.collect::<Vec<_>>();
     let mut index = 0;
     while index < rest.len() {
@@ -38,6 +39,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 out = PathBuf::from(rest.get(index + 1).ok_or("--out needs a value")?);
                 index += 1;
             }
+            "--omr" => {
+                omr = match rest.get(index + 1).map(String::as_str) {
+                    Some("oemer") => OmrBackend::Oemer,
+                    Some("audiveris") => OmrBackend::Audiveris(audiveris_command()),
+                    other => {
+                        return Err(format!("--omr wants oemer or audiveris, got {other:?}").into())
+                    }
+                };
+                index += 1;
+            }
             other => return Err(format!("unknown flag: {other}").into()),
         }
         index += 1;
@@ -45,6 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let options = TranscribeOptions {
         cache_dir: cache,
+        omr,
         ..TranscribeOptions::default()
     };
     let score = transcribe_score(&pdf, &options)?;

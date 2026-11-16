@@ -672,10 +672,13 @@ impl SheetLayer {
                     .map(|highlight| highlight.audio_start)
                     .fold(f64::INFINITY, f64::min);
                 attacks.iter().any(|&attack| {
-                    attack > x0t + 0.08
-                        && attack < x1t - 0.08
-                        && attack > prev_onset + 0.15
-                        && attack < next_onset - 0.15
+                    // A compressed measure can be shorter than the
+                    // pacing margins; allow a little outside its dwell
+                    // (but never a neighbour's own onset).
+                    attack > x0t - 0.10
+                        && attack < x1t + 0.10
+                        && attack > prev_onset + 0.10
+                        && attack < next_onset - 0.10
                         && !highlights
                             .iter()
                             .any(|highlight| (highlight.audio_start - attack).abs() <= 0.06)
@@ -1621,7 +1624,7 @@ mod tests {
             &strip,
             &[],
             &scroll,
-            &[0.0, 4.0],
+            &[-1.0, 5.0],
             &mut max_window,
         );
         assert!(

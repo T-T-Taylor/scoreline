@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use scoreline_pdf_input::{transcribe_score, TranscribeOptions};
+use scoreline_pdf_input::{audiveris_command, transcribe_score, OmrBackend, TranscribeOptions};
 use scoreline_sheet::notes_with_printed_durations;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -17,6 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .next()
         .ok_or("usage: probe_score <pdf> [--cache DIR] [--from S] [--to S]")?;
     let (mut cache, mut from, mut to) = (None, 0.0_f64, f64::INFINITY);
+    let mut omr = OmrBackend::Oemer;
     let rest: Vec<String> = args.collect();
     let mut i = 0;
     while i < rest.len() {
@@ -33,12 +34,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 to = rest[i + 1].parse()?;
                 i += 1;
             }
+            "--omr" => {
+                omr = match rest[i + 1].as_str() {
+                    "oemer" => OmrBackend::Oemer,
+                    "audiveris" => OmrBackend::Audiveris(audiveris_command()),
+                    other => return Err(format!("unknown OMR engine: {other}").into()),
+                };
+                i += 1;
+            }
             other => return Err(format!("unknown arg: {other}").into()),
         }
         i += 1;
     }
     let options = TranscribeOptions {
         cache_dir: cache,
+        omr,
         ..TranscribeOptions::default()
     };
     let score = transcribe_score(&pdf, &options)?;

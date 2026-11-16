@@ -5,6 +5,7 @@
 //! [`PdfInputError::OmerUnavailable`] and the tests skip, the same way GPU
 //! tests skip without an adapter.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -59,9 +60,9 @@ pub fn transcribe_page(
         command.arg("-d");
     }
 
-    let output = command.output().map_err(|error| {
-        PdfInputError::OmerUnavailable(format!("can't run `{OMER}`: {error}"))
-    })?;
+    let output = command
+        .output()
+        .map_err(|error| PdfInputError::OmerUnavailable(format!("can't run `{OMER}`: {error}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let tail = stderr
@@ -69,7 +70,10 @@ pub fn transcribe_page(
             .next_back()
             .unwrap_or("no stderr output")
             .to_string();
-        return Err(PdfInputError::OmerFailed { page, message: tail });
+        return Err(PdfInputError::OmerFailed {
+            page,
+            message: tail,
+        });
     }
 
     let mut xmls: Vec<PathBuf> = std::fs::read_dir(&out_dir)
@@ -79,14 +83,154 @@ pub fn transcribe_page(
         })?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| {
-            path.extension()
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("xml") || ext.eq_ignore_ascii_case("musicxml")
-                })
+            path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("xml") || ext.eq_ignore_ascii_case("musicxml")
+            })
         })
         .collect();
     xmls.sort();
     xmls.into_iter()
         .next()
         .ok_or(PdfInputError::OmerNoOutput { page })
+}
+
+/// Transcribes one page image with Audiveris:
+/// `Audiveris -batch -export -output <dir> <image>`.
+///
+/// Audiveris exports a compressed MusicXML (`.mxl`, a ZIP holding the
+/// score XML). We unpack the score entry to `page-NNN.xml` so the rest
+/// of the pipeline sees a plain MusicXML file, exactly as it does for
+/// oemer. Audiveris is a desktop app, but `-batch` runs headless; the
+/// bundled launcher carries its own Java runtime.
+pub fn transcribe_page_audiveris(
+    image: &Path,
+    page: usize,
+    scratch: &Path,
+    program: &Path,
+) -> Result<PathBuf, PdfInputError> {
+    let out_dir = scratch.join(format!("audiveris-page-{}", page + 1));
+    std::fs::create_dir_all(&out_dir).map_err(|error| PdfInputError::OmerFailed {
+        page,
+        message: format!("can't create Audiveris output dir: {error}"),
+    })?;
+
+    let output = Command::new(program)
+        .arg("-batch")
+        .arg("-export")
+        .arg("-output")
+        .arg(&out_dir)
+        .arg(image)
+        .output()
+        .map_err(|error| {
+            PdfInputError::OmerUnavailable(format!(
+                "can't run Audiveris at {}: {error}",
+                program.display()
+            ))
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail = stderr
+            .lines()
+            .next_back()
+            .unwrap_or("no stderr output")
+            .to_string();
+        return Err(PdfInputError::OmerFailed {
+            page,
+            message: format!("Audiveris: {tail}"),
+        });
+    }
+
+    let mut archives: Vec<PathBuf> = std::fs::read_dir(&out_dir)
+        .map_err(|error| PdfInputError::OmerFailed {
+            page,
+            message: format!("can't list Audiveris output dir: {error}"),
+        })?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mxl"))
+        })
+        .collect();
+    archives.sort();
+    let archive = archives
+        .first()
+        .ok_or(PdfInputError::OmerNoOutput { page })?;
+
+    let xml = read_score_xml(archive).map_err(|message| PdfInputError::OmerFailed {
+        page,
+        message: format!("can't unpack Audiveris MusicXML: {message}"),
+    })?;
+    let xml_path = out_dir.join(format!("page-{:03}.xml", page + 1));
+    std::fs::write(&xml_path, xml).map_err(|error| PdfInputError::OmerFailed {
+        page,
+        message: format!("can't write unpacked Audiveris MusicXML: {error}"),
+    })?;
+    Ok(xml_path)
+}
+
+/// Reads the score XML out of an Audiveris `.mxl` archive. The archive
+/// also holds `META-INF/container.xml`; the score entry is the largest
+/// XML member (container is a few hundred bytes).
+fn read_score_xml(archive: &Path) -> Result<String, String> {
+    let file = std::fs::File::open(archive).map_err(|error| error.to_string())?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
+    let mut best: Option<(usize, String)> = None;
+    for index in 0..zip.len() {
+        let mut entry = zip.by_index(index).map_err(|error| error.to_string())?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().to_string();
+        if name.eq_ignore_ascii_case("META-INF/container.xml") {
+            continue;
+        }
+        if !(name.ends_with(".xml") || name.ends_with(".musicxml")) {
+            continue;
+        }
+        let mut xml = String::new();
+        if entry.read_to_string(&mut xml).is_err() {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(size, _)| xml.len() > *size) {
+            best = Some((xml.len(), xml));
+        }
+    }
+    best.map(|(_, xml)| xml)
+        .ok_or_else(|| "no score XML in the archive".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn the_score_xml_is_unpacked_from_an_mxl() {
+        // Audiveris exports a ZIP whose container entry is tiny and
+        // whose score entry is the real MusicXML; the reader must pick
+        // the score, not the container.
+        let path = std::env::temp_dir().join(format!(
+            "scoreline-mxl-{}-{:?}.mxl",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        {
+            let file = std::fs::File::create(&path).expect("creates mxl");
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("META-INF/container.xml", options)
+                .expect("container entry");
+            zip.write_all(b"<container/>").expect("writes container");
+            zip.start_file("score.xml", options).expect("score entry");
+            zip.write_all(b"<score-partwise version=\"4.0\"><part id=\"P1\"/></score-partwise>")
+                .expect("writes score");
+            zip.finish().expect("finishes archive");
+        }
+
+        let xml = read_score_xml(&path).expect("reads score entry");
+        assert!(xml.contains("score-partwise"));
+        assert!(!xml.contains("container"), "container is skipped");
+
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -51,22 +51,58 @@ pub enum PdfInputError {
     /// A rendered page image couldn't be decoded back to pixels.
     #[error("page image: {0}")]
     Image(String),
-    /// The `oemer` command isn't installed (or isn't on `PATH`).
-    /// `pip install oemer` provides it.
-    #[error("oemer OMR tool unavailable: {0}")]
+    /// The selected OMR command isn't installed (or isn't on `PATH`).
+    /// `pip install oemer` provides the default; `AUDIVERIS_BIN` or
+    /// `audiveris` on `PATH` provides the other backend.
+    #[error("OMR tool unavailable: {0}")]
     OmerUnavailable(String),
-    /// oemer ran but exited with an error on `page`.
-    #[error("oemer failed on page {}: {}", page + 1, message)]
+    /// The selected OMR engine ran but exited with an error on `page`.
+    #[error("OMR failed on page {}: {}", page + 1, message)]
     OmerFailed { page: usize, message: String },
     /// Saving a rendered page image failed.
     #[error("rendering page {} failed: {}", page + 1, message)]
     PdfiumRender { page: usize, message: String },
-    /// oemer exited cleanly but produced no MusicXML for `page`.
-    #[error("oemer produced no MusicXML for page {}", page + 1)]
+    /// The OMR engine exited cleanly but produced no MusicXML for `page`.
+    #[error("OMR produced no MusicXML for page {}", page + 1)]
     OmerNoOutput { page: usize },
     /// oemer's MusicXML couldn't be parsed.
     #[error("transcribed MusicXML: {0}")]
     MusicXml(#[from] MusicXmlError),
+}
+
+/// Which OMR engine turns a page image into MusicXML.
+///
+/// `oemer` is the historical default (pure Python, installable with
+/// `pip install oemer`). Audiveris is a Java OMR engine whose note and
+/// measure recognition is markedly stronger on engraved PDFs; it ships
+/// as a desktop application but runs headless with `-batch -export`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum OmrBackend {
+    /// The `oemer` console script on `PATH`.
+    #[default]
+    Oemer,
+    /// The Audiveris launcher at this path (see
+    /// [`audiveris_command`] for the `AUDIVERIS_BIN`/`PATH` lookup).
+    Audiveris(PathBuf),
+}
+
+impl OmrBackend {
+    /// Stable cache-directory suffix: different engines never share a
+    /// cached transcript.
+    pub fn cache_suffix(&self) -> &'static str {
+        match self {
+            Self::Oemer => "oemer",
+            Self::Audiveris(_) => "audiveris",
+        }
+    }
+}
+
+/// The Audiveris launcher to use when the CLI asks for that backend:
+/// `AUDIVERIS_BIN` if set, otherwise `audiveris` on `PATH`.
+pub fn audiveris_command() -> PathBuf {
+    std::env::var_os("AUDIVERIS_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("audiveris"))
 }
 
 /// How a PDF is turned into page images and OMR calls.
@@ -80,12 +116,15 @@ pub struct TranscribeOptions {
     /// straight, and deskewing costs time and can misfire on clean input.
     pub deskew: bool,
     /// Optional OMR cache directory. Results are stored under a key
-    /// derived from the PDF's bytes and the DPI (see [`cache_key`]), so a
-    /// different score or rendering resolution never reads a stale entry.
-    /// A hit skips the minutes-long oemer call for that page; cache
-    /// *write* failures are silently ignored — the cache is an
-    /// optimization, not a requirement.
+    /// derived from the PDF's bytes, the DPI and the engine (see
+    /// [`cache_key`]), so a different score, rendering resolution or
+    /// OMR engine never reads a stale entry. A hit skips the
+    /// minutes-long OMR call for that page; cache *write* failures are
+    /// silently ignored — the cache is an optimization, not a
+    /// requirement.
     pub cache_dir: Option<PathBuf>,
+    /// Which OMR engine to run.
+    pub omr: OmrBackend,
 }
 
 impl Default for TranscribeOptions {
@@ -94,6 +133,7 @@ impl Default for TranscribeOptions {
             dpi: 300,
             deskew: false,
             cache_dir: None,
+            omr: OmrBackend::default(),
         }
     }
 }
@@ -219,7 +259,7 @@ fn transcribe_with_scratch(
     let cache_dir = options
         .cache_dir
         .as_ref()
-        .map(|dir| dir.join(cache_key(pdf_path, options.dpi)));
+        .map(|dir| dir.join(cache_key_for(pdf_path, options.dpi, &options.omr)));
 
     // Notes and their sheet metas move as one list — every sort below
     // must sort the pairs, or the sidecar desyncs from its notes.
@@ -237,7 +277,14 @@ fn transcribe_with_scratch(
         let xml_path = match cache_dir.as_deref().and_then(|dir| cached_xml(dir, page)) {
             Some(cached) => cached,
             None => {
-                let xml_path = omr::transcribe_page(image_path, page, scratch, options.deskew)?;
+                let xml_path = match &options.omr {
+                    OmrBackend::Oemer => {
+                        omr::transcribe_page(image_path, page, scratch, options.deskew)?
+                    }
+                    OmrBackend::Audiveris(program) => {
+                        omr::transcribe_page_audiveris(image_path, page, scratch, program)?
+                    }
+                };
                 if let Some(dir) = &cache_dir {
                     store_xml(dir, page, &xml_path);
                 }
@@ -343,6 +390,12 @@ pub fn default_cache_dir() -> Option<PathBuf> {
 /// Cache entries for a different score (or a different rasterization of
 /// the same score) can never collide by luck.
 pub fn cache_key(pdf_path: &Path, dpi: u32) -> String {
+    cache_key_for(pdf_path, dpi, &OmrBackend::Oemer)
+}
+
+/// [`cache_key`] with the OMR engine folded in: an Audiveris transcript
+/// must never be read as an oemer one (their measure models differ).
+pub fn cache_key_for(pdf_path: &Path, dpi: u32, omr: &OmrBackend) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut absorb = |byte: u8| {
         hash ^= u64::from(byte);
@@ -354,6 +407,9 @@ pub fn cache_key(pdf_path: &Path, dpi: u32) -> String {
         absorb(byte);
     }
     for byte in dpi.to_le_bytes() {
+        absorb(byte);
+    }
+    for byte in omr.cache_suffix().bytes() {
         absorb(byte);
     }
     format!("{hash:016x}")
@@ -404,6 +460,15 @@ mod tests {
             "different content → different key"
         );
         assert_ne!(a, cache_key(&pdf, 200), "different dpi → different key");
+        assert_ne!(
+            a,
+            cache_key_for(
+                &pdf,
+                300,
+                &OmrBackend::Audiveris(PathBuf::from("audiveris"))
+            ),
+            "different OMR engine → different key"
+        );
 
         let _ = std::fs::remove_file(&pdf);
         let _ = std::fs::remove_file(&other);

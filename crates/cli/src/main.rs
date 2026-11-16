@@ -20,8 +20,8 @@
 use std::path::PathBuf;
 
 use scoreline_core::{Color, Rect, StyleType, Theme};
-use scoreline_export::{CancelToken, ExportJob, Progress, run_job};
-use scoreline_pdf_input::TranscribeOptions;
+use scoreline_export::{run_job, CancelToken, ExportJob, Progress};
+use scoreline_pdf_input::{audiveris_command, OmrBackend, TranscribeOptions};
 use scoreline_sheet::DEFAULT_BAND;
 
 const USAGE: &str = "\
@@ -61,6 +61,9 @@ sheet band look (sheet style):
 
 input:
   --dpi <n>         PDF rasterization DPI (default: 300)
+  --omr <engine>    oemer (default) or audiveris; Audiveris is stronger
+                    on engraved PDFs (set AUDIVERIS_BIN or put the
+                    Audiveris launcher on PATH)
   --cache <dir>     OMR cache directory (default: per-user cache dir)
   --no-cache        don't read or write any OMR cache
   -h, --help        show this help";
@@ -94,38 +97,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         opacity: cli.opacity,
         uniform_measures: cli.uniform_measures,
     };
-    let stats = run_job(&job, &CancelToken::default(), &mut |progress| match progress {
-        // oemer's per-page inference is minutes-long on a cold cache,
-        // so say so before the quiet stretch.
-        Progress::TranscribeStarted => {
-            println!("[1/4] transcribing sheet music (cold OMR cache: minutes per page)…")
-        }
-        Progress::Transcribed {
-            notes,
-            score_seconds,
-        } => println!("      {notes} notes, score length {score_seconds:.1}s"),
-        Progress::ExtractStarted => println!("[2/4] extracting audio features…"),
-        Progress::Extracted {
-            sample_rate,
-            seconds,
-            frames,
-            hop_ms,
-        } => println!("      {sample_rate} Hz, {seconds:.1}s, {frames} frames @ {hop_ms:.1}ms"),
-        Progress::AlignStarted => println!("[3/4] aligning score to recording…"),
-        Progress::Aligned { confidence } => {
-            println!("      overall confidence {confidence:.2}");
-            if confidence < 0.5 {
-                println!("      NOTE: below 0.5 — check that the recording is a performance of this score");
+    let stats = run_job(
+        &job,
+        &CancelToken::default(),
+        &mut |progress| match progress {
+            // oemer's per-page inference is minutes-long on a cold cache,
+            // so say so before the quiet stretch.
+            Progress::TranscribeStarted => {
+                println!("[1/4] transcribing sheet music (cold OMR cache: minutes per page)…")
             }
-        }
-        Progress::ComposeStarted { sheet } => {
-            println!("[4/4] composing overlay…");
-            if sheet {
-                println!("      sheet-scroll band (strip + scroll map)…");
+            Progress::Transcribed {
+                notes,
+                score_seconds,
+            } => println!("      {notes} notes, score length {score_seconds:.1}s"),
+            Progress::ExtractStarted => println!("[2/4] extracting audio features…"),
+            Progress::Extracted {
+                sample_rate,
+                seconds,
+                frames,
+                hop_ms,
+            } => println!("      {sample_rate} Hz, {seconds:.1}s, {frames} frames @ {hop_ms:.1}ms"),
+            Progress::AlignStarted => println!("[3/4] aligning score to recording…"),
+            Progress::Aligned { confidence } => {
+                println!("      overall confidence {confidence:.2}");
+                if confidence < 0.5 {
+                    println!("      NOTE: below 0.5 — check that the recording is a performance of this score");
+                }
             }
-        }
-        Progress::Composed { .. } => {}
-    })?;
+            Progress::ComposeStarted { sheet } => {
+                println!("[4/4] composing overlay…");
+                if sheet {
+                    println!("      sheet-scroll band (strip + scroll map)…");
+                }
+            }
+            Progress::Composed { .. } => {}
+        },
+    )?;
     println!(
         "      wrote {} ({}×{}, {:.1}s span, {} frames) — original audio passed through",
         cli.out.display(),
@@ -172,9 +179,7 @@ enum ParseOutcome {
 /// that must not be mistaken for the next flag.
 fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<ParseOutcome, String> {
     let mut args = args.collect::<Vec<_>>().into_iter();
-    let pdf = args
-        .next()
-        .ok_or("missing <score.pdf>")?;
+    let pdf = args.next().ok_or("missing <score.pdf>")?;
     if pdf == "-h" || pdf == "--help" {
         return Ok(ParseOutcome::Help);
     }
@@ -242,15 +247,35 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<ParseOutcome, Strin
                 index += 1;
             }
             "--start" => {
-                start = Some(value("--start")?.parse().map_err(|_| "--start wants a number")?);
+                start = Some(
+                    value("--start")?
+                        .parse()
+                        .map_err(|_| "--start wants a number")?,
+                );
                 index += 1;
             }
             "--end" => {
-                end = Some(value("--end")?.parse().map_err(|_| "--end wants a number")?);
+                end = Some(
+                    value("--end")?
+                        .parse()
+                        .map_err(|_| "--end wants a number")?,
+                );
                 index += 1;
             }
             "--dpi" => {
-                cli.options.dpi = value("--dpi")?.parse().map_err(|_| "--dpi wants a number")?;
+                cli.options.dpi = value("--dpi")?
+                    .parse()
+                    .map_err(|_| "--dpi wants a number")?;
+                index += 1;
+            }
+            "--omr" => {
+                cli.options.omr = match value("--omr")?.as_str() {
+                    "oemer" => OmrBackend::Oemer,
+                    "audiveris" => OmrBackend::Audiveris(audiveris_command()),
+                    other => {
+                        return Err(format!("--omr wants oemer or audiveris, got {other}"));
+                    }
+                };
                 index += 1;
             }
             "--cache" => {
@@ -401,18 +426,39 @@ mod tests {
     }
 
     #[test]
+    fn omr_flag_selects_the_engine() {
+        assert_eq!(
+            parse(&["s.pdf", "r.mp4"]).options.omr,
+            OmrBackend::Oemer,
+            "oemer stays the default"
+        );
+        assert_eq!(
+            parse(&["s.pdf", "r.mp4", "--omr", "audiveris"]).options.omr,
+            OmrBackend::Audiveris(audiveris_command())
+        );
+        assert!(parse_args(
+            ["s.pdf", "r.mp4", "--omr", "mystery"]
+                .iter()
+                .map(|arg| arg.to_string())
+        )
+        .is_err());
+    }
+
+    #[test]
     fn style_defaults_to_sheet_and_falling_opts_out() {
         assert!(parse(&["s.pdf", "r.mp4"]).sheet, "sheet is the default");
         assert!(parse(&["s.pdf", "r.mp4", "--style", "sheet"]).sheet);
         assert!(!parse(&["s.pdf", "r.mp4", "--style", "falling"]).sheet);
-        let message = |args: &[&str]| {
-            parse_args(args.iter().map(|arg| arg.to_string())).expect_err("errors")
-        };
+        let message =
+            |args: &[&str]| parse_args(args.iter().map(|arg| arg.to_string())).expect_err("errors");
         assert_eq!(
             message(&["s.pdf", "r.mp4", "--style", "pulse"]),
             "--style wants sheet or falling, got pulse"
         );
-        assert_eq!(message(&["s.pdf", "r.mp4", "--style"]), "--style needs a value");
+        assert_eq!(
+            message(&["s.pdf", "r.mp4", "--style"]),
+            "--style needs a value"
+        );
     }
 
     #[test]
@@ -467,13 +513,27 @@ mod tests {
             None,
             "lines follow the ink"
         );
-        let cli = parse(&["s.pdf", "r.mp4", "--ink", "#000000", "--line-color", "#FFFFFF"]);
+        let cli = parse(&[
+            "s.pdf",
+            "r.mp4",
+            "--ink",
+            "#000000",
+            "--line-color",
+            "#FFFFFF",
+        ]);
         assert_eq!(
             cli.theme.expect("theme").line_color,
             Some(Color::from_hex("#FFFFFF").unwrap()),
             "--line-color after --ink pins the lines"
         );
-        let cli = parse(&["s.pdf", "r.mp4", "--line-color", "#FFFFFF", "--ink", "#000000"]);
+        let cli = parse(&[
+            "s.pdf",
+            "r.mp4",
+            "--line-color",
+            "#FFFFFF",
+            "--ink",
+            "#000000",
+        ]);
         assert_eq!(
             cli.theme.expect("theme").line_color,
             None,
@@ -485,7 +545,14 @@ mod tests {
     fn band_flags_build_the_rect() {
         let cli = parse(&["s.pdf", "r.mp4", "--band-y", "0.1", "--band-height", "0.3"]);
         assert_eq!(cli.band, Some(Rect::new(0.0, 0.1, 1.0, 0.3)));
-        let cli = parse(&["s.pdf", "r.mp4", "--band-height", "0.6", "--band-opacity", "0.7"]);
+        let cli = parse(&[
+            "s.pdf",
+            "r.mp4",
+            "--band-height",
+            "0.6",
+            "--band-opacity",
+            "0.7",
+        ]);
         assert_eq!(cli.band, Some(Rect::new(0.0, 0.0, 1.0, 0.6)));
         assert!((cli.opacity.expect("opacity") - 0.7).abs() < 1e-6);
     }
@@ -498,9 +565,8 @@ mod tests {
 
     #[test]
     fn look_value_errors_are_precise() {
-        let message = |args: &[&str]| {
-            parse_args(args.iter().map(|arg| arg.to_string())).expect_err("errors")
-        };
+        let message =
+            |args: &[&str]| parse_args(args.iter().map(|arg| arg.to_string())).expect_err("errors");
         assert_eq!(
             message(&["s.pdf", "r.mp4", "--paper", "white"]),
             "--paper wants a #RRGGBB color, got white"
@@ -517,9 +583,8 @@ mod tests {
 
     #[test]
     fn errors_are_precise() {
-        let message = |args: &[&str]| {
-            parse_args(args.iter().map(|arg| arg.to_string())).expect_err("errors")
-        };
+        let message =
+            |args: &[&str]| parse_args(args.iter().map(|arg| arg.to_string())).expect_err("errors");
         assert_eq!(message(&[]), "missing <score.pdf>");
         assert_eq!(message(&["s.pdf"]), "missing <recording>");
         assert_eq!(message(&["s.pdf", "r.mp4", "--wat"]), "unknown flag: --wat");

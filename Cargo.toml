@@ -28,6 +28,7 @@ ffmpeg-next = { version = "9", default-features = false, features = [
 ] }
 pdfium-render = "0.8"
 roxmltree = "0.20"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 scoreline-core = { path = "crates/core" }
 scoreline-audio-features = { path = "crates/audio-features" }

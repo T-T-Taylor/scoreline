@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use scoreline_core::AlignedTimeline;
-use scoreline_pdf_input::{transcribe_score, TranscribeOptions};
+use scoreline_pdf_input::{audiveris_command, transcribe_score, OmrBackend, TranscribeOptions};
 use scoreline_sheet::SheetLayer;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -25,6 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut to = f64::INFINITY;
     let mut fps = 30.0_f64;
     let mut dump_knots = false;
+    let mut omr = OmrBackend::Oemer;
     let rest: Vec<String> = args.collect();
     let mut i = 0;
     while i < rest.len() {
@@ -46,6 +47,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 i += 1;
             }
             "--dump-knots" => dump_knots = true,
+            "--omr" => {
+                omr = match rest[i + 1].as_str() {
+                    "oemer" => OmrBackend::Oemer,
+                    "audiveris" => OmrBackend::Audiveris(audiveris_command()),
+                    other => return Err(format!("unknown OMR engine: {other}").into()),
+                };
+                i += 1;
+            }
             other => return Err(format!("unknown arg: {other}").into()),
         }
         i += 1;
@@ -58,6 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let timeline: AlignedTimeline = serde_json::from_str(&text)?;
     let options = TranscribeOptions {
         cache_dir: cache,
+        omr,
         ..TranscribeOptions::default()
     };
     let score = transcribe_score(Path::new(&pdf), &options)?;

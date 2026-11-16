@@ -10,5 +10,6 @@ authors.workspace = true
 scoreline-core = { workspace = true }
 pdfium-render = { workspace = true }
 roxmltree = { workspace = true }
+zip = { workspace = true }
 image = { workspace = true }
 thiserror = { workspace = true }
