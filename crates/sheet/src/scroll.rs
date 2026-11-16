@@ -267,7 +267,20 @@ impl ScrollMap {
                 .filter(|(_, edge)| !*edge)
                 .map(|(knot, _)| knot.x)
                 .collect();
-            let x = if note_xs.len() >= 2 {
+            let x = if note_xs.is_empty() {
+                // Only box edges in this window: the furthest wins.
+                advancing
+                    .iter()
+                    .map(|(knot, _)| knot.x)
+                    .fold(f32::NEG_INFINITY, f32::max)
+            } else if note_xs.len() == 1 {
+                // A lone note owns its instant even when the next
+                // measure's barline falls inside the merge window and
+                // sits to its right. Taking the max there parked the
+                // playhead past the note, and the stranded re-pin then
+                // lit it early (1:57's last run note).
+                note_xs[0]
+            } else {
                 let mut sorted = note_xs;
                 sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 let middle = sorted.len() / 2;
@@ -276,12 +289,6 @@ impl ScrollMap {
                 } else {
                     (sorted[middle - 1] + sorted[middle]) * 0.5
                 }
-            } else {
-                // Regular furthest-wins: one anchor (or only edges).
-                advancing
-                    .iter()
-                    .map(|(knot, _)| knot.x)
-                    .fold(f32::NEG_INFINITY, f32::max)
             };
             // The arrival's time: the latest advancing candidate in
             // the window (groups only move forward, so this is monotone).
@@ -303,6 +310,17 @@ impl ScrollMap {
         // accel/decel.
         let knots = smooth_velocity_curve(&knots);
         ScrollMap { knots }
+    }
+
+    /// Holds the paper on the final printed event: from `time` onward
+    /// the playhead stays at `x` instead of scrolling on to the last
+    /// barline. A final chord sustains through the recording's tail;
+    /// scrolling past it leaves the last note behind the reader and
+    /// the video ends on empty paper.
+    pub fn hold_from(&mut self, time: f64, x: f32) {
+        self.knots.retain(|knot| knot.time < time - 1e-9);
+        let x = self.knots.last().map_or(x, |knot| x.max(knot.x));
+        self.knots.push(ScrollKnot { time, x });
     }
 
     /// Strip x of the playhead at audio time `t`, px.
@@ -593,6 +611,23 @@ mod tests {
             "{msg}: knots must advance in time and x: {:?}",
             raw
         );
+    }
+
+    #[test]
+    fn the_final_event_holds_the_playhead_through_the_tail() {
+        // A last chord sustains for seconds past its onset; the paper
+        // must stay on it rather than scroll on to the barline.
+        let measures = vec![box_at(0, 0.0, 400.0, 0.0, 4.0)];
+        let timeline = identity_timeline(5);
+        let mut map = ScrollMap::build(&measures, &timeline);
+        map.hold_from(3.0, 350.0);
+        for t in [3.0, 3.5, 4.0, 9.0] {
+            assert!(
+                (f64::from(map.x_at(t)) - 350.0).abs() < 1e-2,
+                "playhead holds at {t}s: {}",
+                map.x_at(t)
+            );
+        }
     }
 
     #[test]
@@ -1098,6 +1133,29 @@ mod tests {
         assert!(
             (at - 560.0).abs() < 40.0,
             "playhead should lean toward the first-beat head, was {at}"
+        );
+    }
+
+    #[test]
+    fn a_lone_note_beats_the_next_barline_edge() {
+        // The last note of a measure sounds as the next barline falls
+        // in the merge window, and that barline sits to its right.
+        // The note must own the instant; taking the furthest x parked
+        // the playhead past it and the stranded rule lit it early.
+        let measures = vec![
+            box_at(0, 0.0, 200.0, 0.0, 2.0),
+            box_at(1, 200.0, 400.0, 2.0, 4.0),
+        ];
+        let timeline = identity_timeline(5);
+        let anchors = vec![ScrollKnot {
+            time: 2.0,
+            x: 190.0,
+        }];
+        let map = ScrollMap::build_with_anchors(&measures, &timeline, &anchors);
+        let at = f64::from(map.x_at(2.0));
+        assert!(
+            at <= 195.0,
+            "the note owns its instant, not the next barline: {at}"
         );
     }
 

@@ -169,7 +169,28 @@ impl SheetLayer {
         // the print order says, never behind the reader.
         const ONSET_GROUP_EPS_S: f64 = 0.004;
         const STRANDED_AHEAD_PX: f32 = 48.0;
-        let mut pending: Vec<(f64, f64, NoteSpot)> = Vec::with_capacity(timeline.notes.len());
+        // A group the OMR timed into one printed measure but engraved
+        // in a later one is parked in the earlier measure's sustain:
+        // its aligned onset lands between two attacks. The medley's
+        // 1:58 fermata chord is the case — score time in the skipped
+        // second ending, printed a bar later, aligned 0.64 s before
+        // the attack that actually voices it. If the group is
+        // mismeasured in that direction, sits on no attack, and the
+        // gap before the next group holds exactly one attack, that
+        // attack is its true onset. Both the light and the scroll
+        // anchor move together.
+        const SUSTAIN_RESCUE_MIN_GAP_S: f64 = 0.10;
+        const SUSTAIN_RESCUE_MAX_S: f64 = 0.9;
+        fn box_at_x(strip: &SheetStrip, x: f32) -> Option<usize> {
+            strip.measures.iter().position(|b| x >= b.x0 && x < b.x1)
+        }
+        fn box_at_score(strip: &SheetStrip, score: f64) -> Option<usize> {
+            strip
+                .measures
+                .iter()
+                .position(|b| score >= b.score_start - 1e-9 && score < b.score_end - 1e-9)
+        }
+        let mut pending: Vec<(f64, f64, f64, NoteSpot)> = Vec::with_capacity(timeline.notes.len());
         for aligned in &timeline.notes {
             let key = (aligned.score_start.to_bits(), aligned.pitch, aligned.track);
             let Some(index) = spot_of.get(&key) else {
@@ -188,11 +209,23 @@ impl SheetLayer {
                 continue;
             }
             let duration = (aligned.audio_end - aligned.audio_start).max(MIN_VISIBLE_SECONDS);
-            pending.push((aligned.audio_start, duration, spot.clone()));
+            pending.push((
+                aligned.audio_start,
+                duration,
+                aligned.score_start,
+                spot.clone(),
+            ));
         }
         pending.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         let mut highlights = Vec::with_capacity(pending.len());
         let mut max_window = 0.0_f64;
+        // Measure boxes whose printed cluster lost the onset to a
+        // cluster in a *different* measure. That is the performance
+        // cutting a printed measure: the score matched its notes to
+        // the attacks of the measure actually played. Record it now,
+        // before ghost adoption, so the cut measure's unplayed heads
+        // cannot be lit by an edge attack from its neighbour.
+        let mut overlapped = vec![false; strip.measures.len()];
         let mut cursor = 0;
         while cursor < pending.len() {
             let onset = pending[cursor].0;
@@ -219,18 +252,18 @@ impl SheetLayer {
                 .next()
                 .copied()
                 .unwrap_or(21.0);
-            let mut ordered: Vec<&(f64, f64, NoteSpot)> = group.iter().collect();
+            let mut ordered: Vec<&(f64, f64, f64, NoteSpot)> = group.iter().collect();
             ordered.sort_by(|a, b| {
-                a.2.x
-                    .partial_cmp(&b.2.x)
+                a.3.x
+                    .partial_cmp(&b.3.x)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
-            let mut clusters: Vec<Vec<&(f64, f64, NoteSpot)>> = Vec::new();
+            let mut clusters: Vec<Vec<&(f64, f64, f64, NoteSpot)>> = Vec::new();
             for member in ordered {
                 let joins_last = clusters
                     .last()
                     .and_then(|last| last.last())
-                    .is_some_and(|last| member.2.x - last.2.x <= space * 8.0);
+                    .is_some_and(|last| member.3.x - last.3.x <= space * 8.0);
                 if joins_last {
                     clusters.last_mut().expect("checked above").push(member);
                 } else {
@@ -241,8 +274,8 @@ impl SheetLayer {
             let chosen = clusters
                 .iter()
                 .min_by(|a, b| {
-                    let mean = |cluster: &[&(f64, f64, NoteSpot)]| {
-                        cluster.iter().map(|member| member.2.x).sum::<f32>() / cluster.len() as f32
+                    let mean = |cluster: &[&(f64, f64, f64, NoteSpot)]| {
+                        cluster.iter().map(|member| member.3.x).sum::<f32>() / cluster.len() as f32
                     };
                     (mean(a) - playhead)
                         .abs()
@@ -253,15 +286,64 @@ impl SheetLayer {
             // The chord's own column: the median member. Deciding the
             // shared start from the median keeps a wide chord together
             // even when one member's ink is engraved off its beat.
-            let mut columns: Vec<f32> = chosen.iter().map(|(_, _, spot)| spot.x).collect();
+            let mut columns: Vec<f32> = chosen.iter().map(|(_, _, _, spot)| spot.x).collect();
             columns.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let column = columns[columns.len() / 2];
-            let audio_start = if scroll.x_at(onset) - column > STRANDED_AHEAD_PX {
+            let chosen_box = box_at_x(&strip, column);
+            for cluster in &clusters {
+                if std::ptr::eq(cluster, chosen) {
+                    continue;
+                }
+                let mean =
+                    cluster.iter().map(|member| member.3.x).sum::<f32>() / cluster.len() as f32;
+                if let Some(other) = box_at_x(&strip, mean) {
+                    if Some(other) != chosen_box {
+                        overlapped[other] = true;
+                    }
+                }
+            }
+            let mut audio_start = if scroll.x_at(onset) - column > STRANDED_AHEAD_PX {
                 scroll.t_at(column)
             } else {
                 onset
             };
-            for (_, duration, spot) in chosen {
+            // Sustain rescue (see the constants above): the group's
+            // printed column is a later measure than its score time,
+            // it sits on no attack, and exactly one attack lies before
+            // the next group. That attack is the sound the print
+            // depicts; move the light and its scroll anchor to it.
+            if (audio_start - onset).abs() < 1e-9 {
+                let score_start = group[0].2;
+                if let (Some(score_box), Some(x_box)) =
+                    (box_at_score(&strip, score_start), box_at_x(&strip, column))
+                {
+                    if x_box > score_box {
+                        let next_onset = pending.get(end + 1).map_or(f64::INFINITY, |next| next.0);
+                        let on_attack = timeline
+                            .audio_attack_times
+                            .iter()
+                            .any(|attack| (attack - audio_start).abs() <= 0.06);
+                        let mut candidates =
+                            timeline
+                                .audio_attack_times
+                                .iter()
+                                .copied()
+                                .filter(|attack| {
+                                    *attack > audio_start + SUSTAIN_RESCUE_MIN_GAP_S
+                                        && *attack < next_onset - 0.02
+                                        && *attack - audio_start <= SUSTAIN_RESCUE_MAX_S
+                                });
+                        if !on_attack {
+                            if let Some(attack) = candidates.next() {
+                                if candidates.next().is_none() {
+                                    audio_start = attack;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (_, duration, _, spot) in chosen {
                 let audio_end = audio_start + *duration;
                 highlights.push(Highlight {
                     audio_start,
@@ -276,6 +358,7 @@ impl SheetLayer {
         Self::adopt_untimed_ghost_heads(
             &mut highlights,
             &strip,
+            &overlapped,
             &scroll,
             &timeline.audio_attack_times,
             &mut max_window,
@@ -304,17 +387,44 @@ impl SheetLayer {
         // 2:27 lit 130 px ahead of the playhead. The map is the same
         // object the renderer follows, so this is the one place the
         // two clocks are reconciled.
-        let mut all_anchors = anchors.clone();
-        all_anchors.extend(highlights.iter().map(|highlight| ScrollKnot {
-            time: highlight.audio_start,
-            x: highlight.spot.x,
-        }));
+        // Every proven-ink note also produced a highlight, and the
+        // highlight may carry a repaired onset (a mismeasured group
+        // re-pinned to the attack that voices it). Anchoring to the
+        // raw note list would put the uncorrected time back on the
+        // scroll, so the second map follows the lights themselves.
+        let mut all_anchors: Vec<ScrollKnot> = highlights
+            .iter()
+            .map(|highlight| ScrollKnot {
+                time: highlight.audio_start,
+                x: highlight.spot.x,
+            })
+            .collect();
         all_anchors.sort_by(|a, b| {
             a.time
                 .partial_cmp(&b.time)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        let scroll = ScrollMap::build_with_anchors(&strip.measures, timeline, &all_anchors);
+        let mut scroll = ScrollMap::build_with_anchors(&strip.measures, timeline, &all_anchors);
+        // The final printed event owns the tail. A held chord ends the
+        // piece; scrolling to the barline would slide the last note out
+        // from under the playhead and leave the video on empty paper.
+        if let Some(last_time) = highlights
+            .iter()
+            .map(|highlight| highlight.audio_start)
+            .reduce(f64::max)
+        {
+            // Hold on the chord's own column, not its rightmost
+            // ledger head: the last printed chord can span a notehead
+            // width, and the playhead should sit on the chord.
+            let mut columns: Vec<f32> = highlights
+                .iter()
+                .filter(|highlight| (highlight.audio_start - last_time).abs() <= 0.004)
+                .map(|highlight| highlight.spot.x)
+                .collect();
+            columns.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let column = columns[columns.len() / 2];
+            scroll.hold_from(last_time, column);
+        }
         let anchors = all_anchors;
 
         // Staff-line rows: every band's detected line rows, ±1 px of
@@ -484,6 +594,7 @@ impl SheetLayer {
     fn adopt_untimed_ghost_heads(
         highlights: &mut Vec<Highlight>,
         strip: &SheetStrip,
+        overlapped: &[bool],
         scroll: &ScrollMap,
         attacks: &[f64],
         max_window: &mut f64,
@@ -509,24 +620,67 @@ impl SheetLayer {
             if head.matched {
                 continue;
             }
-            let Some(box_) = strip
+            let Some(box_index) = strip
                 .measures
                 .iter()
-                .find(|b| head.cx >= b.x0 && head.cx < b.x1)
+                .position(|b| head.cx >= b.x0 && head.cx < b.x1)
             else {
                 continue;
             };
+            // A box whose printed cluster lost its onset to a later
+            // measure is the measure the performance cut; its heads
+            // stay dark whatever edge attacks sit nearby.
+            if overlapped.get(box_index).copied().unwrap_or(false) {
+                continue;
+            }
+            let box_ = &strip.measures[box_index];
             let span = box_.x1 - box_.x0;
             if span <= 0.0 {
                 continue;
             }
-            // An all-ghost box is the printed measure the performance
-            // skipped: there is nothing claimed to prove it was played.
-            let played = strip
-                .notes
+            // A box with no *surviving* light is the printed measure the
+            // performance skipped. Claimed ink alone is not proof: when
+            // the performance cuts a measure, its notes are matched to
+            // the attacks of the measure actually played, and the
+            // cluster choice above drops the skipped measure's copy
+            // (the medley's second ending at 1:58 has one claimed head
+            // that is dropped in favour of the sounding chord a bar
+            // later). Lighting ghosts there paints notes nobody played
+            // and drags the scroll across the cut measure.
+            let played = highlights
                 .iter()
-                .flatten()
-                .any(|spot| !spot.pixels.is_empty() && spot.x >= box_.x0 && spot.x < box_.x1);
+                .any(|highlight| highlight.spot.x >= box_.x0 && highlight.spot.x < box_.x1);
+            // A surviving light proves playback. An all-ghost box may
+            // still be played: the OMR can drop every note in it (the
+            // 2:33 measure), and only the recording's attacks prove
+            // it. Those attacks must fall inside the box's dwell and
+            // stay clear of the neighbouring boxes' own onsets — the
+            // skipped second ending at 1:58 sits between a run's last
+            // attack and the next chord, and those edge attacks
+            // belong to the neighbours, not to it.
+            let played = played || {
+                let x0t = scroll.t_at(box_.x0);
+                let x1t = scroll.t_at(box_.x1);
+                let prev_onset = highlights
+                    .iter()
+                    .filter(|highlight| highlight.spot.x < box_.x0)
+                    .map(|highlight| highlight.audio_start)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let next_onset = highlights
+                    .iter()
+                    .filter(|highlight| highlight.spot.x >= box_.x1)
+                    .map(|highlight| highlight.audio_start)
+                    .fold(f64::INFINITY, f64::min);
+                attacks.iter().any(|&attack| {
+                    attack > x0t + 0.08
+                        && attack < x1t - 0.08
+                        && attack > prev_onset + 0.15
+                        && attack < next_onset - 0.15
+                        && !highlights
+                            .iter()
+                            .any(|highlight| (highlight.audio_start - attack).abs() <= 0.06)
+                })
+            };
             if !played {
                 continue;
             }
@@ -1362,6 +1516,7 @@ mod tests {
         SheetLayer::adopt_untimed_ghost_heads(
             &mut highlights,
             &strip,
+            &[],
             &scroll,
             &[],
             &mut max_window,
@@ -1385,6 +1540,164 @@ mod tests {
         assert!(
             (max_window - 1.5).abs() < 1e-9,
             "max window grows to the ghost's span"
+        );
+    }
+
+    #[test]
+    fn a_skipped_measures_ghosts_stay_dark() {
+        // The medley's 1:58 second ending: its one transcribed head is
+        // matched to the next measure's chord attack and dropped by the
+        // cluster choice, so no light survives in the box. The claimed
+        // ink is not proof the measure was played; adopting its ghosts
+        // would flash notes nobody played and anchor the scroll across
+        // the cut measure.
+        let head = |cx: f32, cy: f32, matched: bool| crate::ink::Head {
+            object_index: 0,
+            pixels: vec![(0, 0), (1, 0), (2, 0), (0, 1), (1, 1)],
+            cx,
+            cy,
+            kind: crate::ink::HeadKind::Filled,
+            matched,
+        };
+        let claimed = NoteSpot {
+            x: 100.0,
+            y: 50.0,
+            half_w: 16.0,
+            half_h: 12.0,
+            pixels: vec![(5, 5), (6, 5)],
+            origin: NoteSpotOrigin::HeadInk,
+            track: 0,
+        };
+        let timeline =
+            AlignedTimeline::new(vec![aligned(0.0, 0), aligned(4.0, 0)], 10.0, 44_100, vec![])
+                .with_score_map((0..=10).map(|f| f as f64).collect(), 1.0);
+        let strip = SheetStrip {
+            rgba: Vec::new(),
+            width: 400,
+            height: 60,
+            measures: vec![crate::strip::MeasureBox {
+                measure: 0,
+                x0: 0.0,
+                x1: 400.0,
+                score_start: 0.0,
+                score_end: 4.0,
+                band: 0,
+            }],
+            measure_runs: vec![crate::strip::MeasureRun {
+                measure: 0,
+                system: 0,
+                x0: 0.0,
+                x1: 400.0,
+            }],
+            // The claimed head exists in the strip, but its light was
+            // dropped as a duplicate of the next measure's chord.
+            notes: vec![Some(claimed)],
+            skipped_notes: 0,
+            ink_snapped: 0,
+            inkless_notes: 0,
+            heads_matched: 1,
+            chord_completed: 0,
+            self_proved: 0,
+            rescued: 0,
+            unmatched_heads: 2,
+            rejected_cores: Vec::new(),
+            objects: Vec::new(),
+            heads: vec![
+                head(100.0, 50.0, true),
+                head(250.0, 50.0, false), // unplayed ghost
+            ],
+            staff_rows: vec![vec![
+                40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0,
+            ]],
+            note_space: vec![Some(10.0)],
+        };
+        let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
+        let mut highlights: Vec<Highlight> = Vec::new();
+        let mut max_window = 0.0;
+        // Only the box's edges are attacked (they belong to the
+        // neighbouring measures); nothing independent sounds inside.
+        SheetLayer::adopt_untimed_ghost_heads(
+            &mut highlights,
+            &strip,
+            &[],
+            &scroll,
+            &[0.0, 4.0],
+            &mut max_window,
+        );
+        assert!(
+            highlights.is_empty(),
+            "a skipped measure's ghosts stay dark: {highlights:?}"
+        );
+    }
+
+    #[test]
+    fn an_all_ghost_measure_still_lights_on_its_own_attack() {
+        // The 2:33 measure: the OMR dropped every note, but the strip
+        // still sees the printed heads and the recording strikes them.
+        // No surviving light proves playback, but an independent
+        // attack inside the box does, so the ghosts must light.
+        let head = |cx: f32, cy: f32| crate::ink::Head {
+            object_index: 0,
+            pixels: vec![(0, 0), (1, 0), (2, 0), (0, 1), (1, 1)],
+            cx,
+            cy,
+            kind: crate::ink::HeadKind::Filled,
+            matched: false,
+        };
+        let timeline =
+            AlignedTimeline::new(vec![aligned(0.0, 0), aligned(4.0, 0)], 10.0, 44_100, vec![])
+                .with_score_map((0..=10).map(|f| f as f64).collect(), 1.0);
+        let strip = SheetStrip {
+            rgba: Vec::new(),
+            width: 400,
+            height: 60,
+            measures: vec![crate::strip::MeasureBox {
+                measure: 0,
+                x0: 0.0,
+                x1: 400.0,
+                score_start: 0.0,
+                score_end: 4.0,
+                band: 0,
+            }],
+            measure_runs: vec![crate::strip::MeasureRun {
+                measure: 0,
+                system: 0,
+                x0: 0.0,
+                x1: 400.0,
+            }],
+            notes: vec![None],
+            skipped_notes: 0,
+            ink_snapped: 0,
+            inkless_notes: 0,
+            heads_matched: 0,
+            chord_completed: 0,
+            self_proved: 0,
+            rescued: 0,
+            unmatched_heads: 1,
+            rejected_cores: Vec::new(),
+            objects: Vec::new(),
+            heads: vec![head(250.0, 50.0)],
+            staff_rows: vec![vec![
+                40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0,
+            ]],
+            note_space: vec![Some(10.0)],
+        };
+        let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
+        let mut highlights: Vec<Highlight> = Vec::new();
+        let mut max_window = 0.0;
+        SheetLayer::adopt_untimed_ghost_heads(
+            &mut highlights,
+            &strip,
+            &[],
+            &scroll,
+            &[0.0, 2.0, 4.0],
+            &mut max_window,
+        );
+        assert_eq!(highlights.len(), 1, "ghost adopted: {highlights:?}");
+        assert!(
+            (highlights[0].audio_start - 2.0).abs() < 1e-6,
+            "lights on its own attack: {}",
+            highlights[0].audio_start
         );
     }
 
@@ -1462,6 +1775,7 @@ mod tests {
         SheetLayer::adopt_untimed_ghost_heads(
             &mut highlights,
             &strip,
+            &[],
             &scroll,
             &[0.0, 2.0, 4.0],
             &mut max_window,
@@ -1556,6 +1870,7 @@ mod tests {
         SheetLayer::adopt_untimed_ghost_heads(
             &mut highlights,
             &strip,
+            &[],
             &scroll,
             &[0.0, 1.0, 2.0, 4.0],
             &mut max_window,
@@ -1691,6 +2006,7 @@ mod tests {
         SheetLayer::adopt_untimed_ghost_heads(
             &mut highlights,
             &strip,
+            &[],
             &scroll,
             &[0.0, 1.0],
             &mut max_window,

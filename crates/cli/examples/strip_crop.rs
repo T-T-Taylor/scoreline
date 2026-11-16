@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use scoreline_pdf_input::{TranscribeOptions, transcribe_score};
+use scoreline_pdf_input::{transcribe_score, TranscribeOptions};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let usage = "usage: strip_crop <score.pdf> <recording> [--cache DIR] [--dir DIR]";
@@ -23,7 +23,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while i < rest.len() {
         match rest[i].as_str() {
             "--cache" => {
-                cache = Some(PathBuf::from(rest.get(i + 1).ok_or("--cache needs a value")?));
+                cache = Some(PathBuf::from(
+                    rest.get(i + 1).ok_or("--cache needs a value")?,
+                ));
                 i += 1;
             }
             "--dir" => {
@@ -48,10 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Dump the whole strip (may be huge) plus windowed crops around
     // the problem ranges.
     let (w, h) = (strip.width as usize, strip.height as usize);
-    let save = |x0: i64,
-                x1: i64,
-                name: &str|
-     -> Result<(), Box<dyn std::error::Error>> {
+    let save = |x0: i64, x1: i64, name: &str| -> Result<(), Box<dyn std::error::Error>> {
         let x0 = x0.max(0) as usize;
         let x1 = (x1 as usize).min(w);
         if x0 >= x1 {
@@ -64,12 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 out.put_pixel(
                     (x - x0) as u32,
                     y as u32,
-                    image::Rgba([
-                        strip.rgba[i],
-                        strip.rgba[i + 1],
-                        strip.rgba[i + 2],
-                        255,
-                    ]),
+                    image::Rgba([strip.rgba[i], strip.rgba[i + 1], strip.rgba[i + 2], 255]),
                 );
             }
         }
@@ -110,16 +104,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!("  {count} spots");
+    let spaces: Vec<f32> = strip.note_space.iter().flatten().copied().collect();
+    println!(
+        "note space: first {:?} min {:?} max {:?} (n={})",
+        spaces.first(),
+        spaces.iter().copied().reduce(f32::min),
+        spaces.iter().copied().reduce(f32::max),
+        spaces.len()
+    );
 
     save(17400, 18900, "end-notes.png")?;
     save(16400, 19200, "m48-m52.png")?;
     save(0, w as i64, "full.png")?;
-    println!(
-        "strip {}×{}, saved crops to {}",
-        w,
-        h,
-        dir.display()
-    );
+    println!("strip {}×{}, saved crops to {}", w, h, dir.display());
     let _ = notes;
     Ok(())
 }

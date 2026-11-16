@@ -101,6 +101,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     for &t in &times {
         let f = ((t / hop).round() as usize).min(total - 1);
+        let u = unit(&frames[f]);
+        let mut bins: Vec<(usize, f32)> = u.iter().copied().enumerate().collect();
+        bins.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        let top: Vec<String> = bins
+            .iter()
+            .take(6)
+            .map(|(pc, v)| format!("{}:{:.2}", PITCH_NAMES[*pc], v))
+            .collect();
         let presence: Vec<String> = pcs
             .iter()
             .map(|&pc| {
@@ -112,7 +120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 format!("{}:{:.2}", PITCH_NAMES[pc], best)
             })
             .collect();
-        println!("{t:7.3}s | (query) | {}", presence.join(" "));
+        println!("{t:7.3}s | {} | {}", top.join(" "), presence.join(" "));
     }
     Ok(())
 }

@@ -67,19 +67,61 @@ Do not chase cosmetic polish until 1–3 are measurably fixed.
   +1.5 s, m48→m49 +1.1 s), so scroll lag is very visible there.
 - `m16` has only 3 notes at 38.59 s — suspicious grouping worth checking.
 
-## Hypotheses to test
+## Root causes found (2026-11-16, this pass)
 
-- H1: the performance genuinely skips/repeats structural measures but the
-  DTW has no long jumps, so a skipped printed measure is compressed into a
-  fraction of a second and looks skipped; fix with jump-aware measure-level
-  alignment.
-- H2: highlight loss at 1:57 comes from column-cluster selection or
-  `deduplicate_highlights` merging distinct notes, not from the map.
-- H3: the "ends a few measures behind" claim is a stale render or a draw-path
-  mismatch, since the map knots reach the final measure; verify with frames.
-- H4: pacing caps trade pinning for smoothness; if anchors are wrong the cap
-  makes the playhead trail, but a correct target should catch up during the
-  final 3-second chord.
+1. **1:57 is a real performance cut of the printed second ending.** The
+   OMR merged measures 49a/49b and part of 50 into one 2.5 s span. The
+   skipped measure's only claimed head (x=17861) was matched to the next
+   measure's chord attack, while ghost heads at 17957/18054/18112 were
+   adopted with fabricated reading-time onsets and used as scroll anchors.
+   That produced the 0.37 s flash across the measure plus fake lights.
+   Fixed by (a) recording boxes whose printed cluster lost its onset to a
+   *different* measure and keeping their ghosts dark, and (b) anchoring the
+   second map only to corrected highlight windows.
+2. **The next chord sounded 0.64 s early.** The fermata chord is printed a
+   measure later than its OMR score time, so its aligned onset sat in the
+   previous sustain (117.959) instead of the real attack at 118.603. A
+   targeted “sustain rescue” now re-pins a mismeasured group to the single
+   attack before the next group. This also turns the 1:57 crossing into a
+   smooth ~1 s glide that lands on the chord as it sounds.
+3. **The 2:33 measure was falsely dark.** The OMR dropped every note in
+   printed measure 64, but the recording does strike independent attacks
+   inside it. All-ghost boxes now light when such an attack exists; the
+   same rule keeps the genuinely cut 1:57 measure dark.
+4. **A barline edge stole a lone note's instant.** When the next measure's
+   barline fell inside the merge window to the right of a measure's last
+   note, the map took the max x and then “stranded” the note, lighting it
+   up to 0.2 s early. A lone note anchor now owns its instant; the map
+   glides across the cut measure instead.
+5. **The ending scrolled past the final chord.** The map ran to the final
+   barline (x=29965), leaving the sustained chord ~286 px behind. The map
+   now holds the playhead on the final chord's column from its onset to the
+   end of the recording.
+
+## Current audited numbers (current code, same timeline)
+
+- 586 highlights (was 634 before the skipped-measure ghosts were removed).
+- Onsets >80 ms from any recording attack: 50 (was 70 in the vector build,
+  61 in the previous fixed build).
+- Playhead-to-head offset at onset: median 2.7 px, p95 28.3 px, max 128 px
+  (the max is the 2:33→2:34 attack burst; the cap trails one run note).
+- No printed measure has a dwell below 0.6 s; 1:57 now takes ~1.0 s and
+  2:33 ~0.68 s.
+- Final chord at x≈29679; playhead holds at x≈29680 from 201.067 s to the
+  end, six heads lit, printed `F` black.
+
+## Remaining hypotheses / next work
+
+- H2 (still possible): a few highlight onsets remain >80 ms off the attack
+  grid (50 rows); audit whether they are held notes, ornaments, or genuine
+  misplacements. The worst playhead offsets are all fast-run bursts.
+- H3: the “ends a few measures behind” report is not reproducible in
+  `medley-vec1` frames (the final measure is on screen), but the final hold
+  now makes the ending unambiguous. Verify the new render.
+- H4: the pacing cap trades pinning for smoothness; p95 is fine, max 128 px
+  during one 0.03 s burst. Decide whether to soften that burst or accept it.
+- Consider a visible “cut measure” treatment (dim/grey) for genuinely
+  skipped measures so 1:57 reads as intentional rather than an error.
 
 ## Plan
 
@@ -120,9 +162,13 @@ cargo run -p scoreline-cli --release --example scroll_probe -- \
 
 - `4f5c7ef` Read notation glyphs from born-digital PDFs and pace the scroll
   (baseline before this round of debugging).
+- `d92da34` Add living plan for the medley production pass.
+- (next) Keep cut measures dark, rescue mismeasured onsets, hold the final
+  chord.
 
 ## Current state
 
-- Baseline committed; plan file added.
-- Investigating: 1:57 skip, error-rate regression, ending position.
-- No new acceptance result yet.
+- Root causes above fixed in code; sheet lib 88 tests green; workspace
+  clippy clean; touched files formatted.
+- Next: re-render, verify frames at 1:57 / 2:33 / end, then commit.
+- No commit of the fixes yet.
