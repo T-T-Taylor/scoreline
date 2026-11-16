@@ -123,9 +123,8 @@ Do not chase cosmetic polish until 1–3 are measurably fixed.
 - Render and visually verify the Audiveris build.
 - Investigate the 68.98 s / 81.6 s fast-run offsets; decide whether to
   soften the cap for those bursts.
-- Decide the product default: keep oemer as the portable default and offer
-  Audiveris via `--omr audiveris`/`AUDIVERIS_BIN`, or auto-prefer Audiveris
-  when present.
+- Product default decided: `auto` prefers Audiveris when configured/on
+  PATH and falls back to oemer; `--omr oemer` forces the portable path.
 - Keep the oemer-only cut/rescue heuristics as a fallback; they are no
   longer needed for this score.
 

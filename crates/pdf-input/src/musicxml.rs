@@ -103,11 +103,26 @@ pub struct ParsedScore {
 }
 
 /// The MIDI pitch class numbers for `<step>` letters (C = 0).
-const STEP_SEMITONES: [(char, i32); 7] =
-    [('C', 0), ('D', 2), ('E', 4), ('F', 5), ('G', 7), ('A', 9), ('B', 11)];
+const STEP_SEMITONES: [(char, i32); 7] = [
+    ('C', 0),
+    ('D', 2),
+    ('E', 4),
+    ('F', 5),
+    ('G', 7),
+    ('A', 9),
+    ('B', 11),
+];
 
 /// Diatonic index (0 = C) of a `<step>` letter.
-const STEP_INDEX: [(char, u8); 7] = [('C', 0), ('D', 1), ('E', 2), ('F', 3), ('G', 4), ('A', 5), ('B', 6)];
+const STEP_INDEX: [(char, u8); 7] = [
+    ('C', 0),
+    ('D', 1),
+    ('E', 2),
+    ('F', 3),
+    ('G', 4),
+    ('A', 5),
+    ('B', 6),
+];
 
 /// Quarter-note length of a `<beat-unit>` name, plus augmentation dots.
 fn beat_unit_quarters(unit: &str, dots: usize) -> Option<f64> {
@@ -325,7 +340,11 @@ fn read_clefs(attributes: Node<'_, '_>, walk: &mut PartWalk) {
         if walk.clefs.len() <= number {
             walk.clefs.resize(number + 1, None);
         }
-        walk.clefs[number] = Some(Clef { sign, line, octave_change });
+        walk.clefs[number] = Some(Clef {
+            sign,
+            line,
+            octave_change,
+        });
     }
 }
 
@@ -353,7 +372,9 @@ pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
         .filter(|node| node.tag_name().name() == "score-part")
     {
         let id = score_part.attribute("id").unwrap_or_default().to_string();
-        let name = child_text(score_part, "part-name").map(str::trim).map(str::to_string);
+        let name = child_text(score_part, "part-name")
+            .map(str::trim)
+            .map(str::to_string);
         part_names.push((id, name));
     }
 
@@ -393,7 +414,10 @@ pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
             staves: 1,
         };
 
-        for measure in part.children().filter(|node| node.tag_name().name() == "measure") {
+        for measure in part
+            .children()
+            .filter(|node| node.tag_name().name() == "measure")
+        {
             walk.measure_start_q = walk.abs_q;
             walk.measure_max_q = walk.abs_q;
             let measure_first_raw = raw.len();
@@ -482,7 +506,10 @@ pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
                 .as_ref()
                 .is_some_and(|note| note.measure == walked_measure)
             {
-                walk.open_tie.as_mut().expect("checked just above").measure_len_q = length_q;
+                walk.open_tie
+                    .as_mut()
+                    .expect("checked just above")
+                    .measure_len_q = length_q;
             }
             if part_index == 0 {
                 // Measures drive scroll geometry: the score's first part
@@ -532,10 +559,12 @@ pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
         repair_timing(&mut raw, &raw_measures, &walked_measures)
     };
 
-    tempos.sort_by(|a, b| a.quarters.partial_cmp(&b.quarters).unwrap_or(std::cmp::Ordering::Equal));
-    tempos.dedup_by(|a, b| {
-        (a.quarters - b.quarters).abs() < 1e-9 && (a.bpm - b.bpm).abs() < 1e-9
+    tempos.sort_by(|a, b| {
+        a.quarters
+            .partial_cmp(&b.quarters)
+            .unwrap_or(std::cmp::Ordering::Equal)
     });
+    tempos.dedup_by(|a, b| (a.quarters - b.quarters).abs() < 1e-9 && (a.bpm - b.bpm).abs() < 1e-9);
 
     let mut pairs: Vec<(NoteEvent, SheetNoteMeta)> = raw
         .into_iter()
@@ -781,7 +810,12 @@ fn repair_timing(
             .iter()
             .find(|span| span.part == 0 && span.measure == entry.measure);
         let Some(span) = span else {
-            plans.push(Plan { bars: 1, translate: None, clamp: false, compress: false });
+            plans.push(Plan {
+                bars: 1,
+                translate: None,
+                clamp: false,
+                compress: false,
+            });
             continue;
         };
         let onsets = measure_onsets(raw, span);
@@ -807,7 +841,12 @@ fn repair_timing(
             _ => last_onset,
         };
         let compress = overfull && last_after <= bars as f64 * bar_q + BAR_EPS_Q;
-        plans.push(Plan { bars, translate, clamp, compress });
+        plans.push(Plan {
+            bars,
+            translate,
+            clamp,
+            compress,
+        });
     }
     if std::env::var_os("SCORELINE_REPAIR_DEBUG").is_some() {
         for (entry, plan) in raw_measures.iter().zip(&plans) {
@@ -888,7 +927,12 @@ fn repair_timing(
             if std::env::var_os("SCORELINE_REPAIR_DEBUG").is_some() {
                 eprintln!(
                     "[grid] new m{} bar {}/{} start_q {:8.3} end_q {:8.3} (shift {:6.3})",
-                    next_measure, bar, plan.bars, bar_start, bar_end.max(bar_start), shift
+                    next_measure,
+                    bar,
+                    plan.bars,
+                    bar_start,
+                    bar_end.max(bar_start),
+                    shift
                 );
             }
             next_measure += 1;
@@ -973,7 +1017,10 @@ fn split_bar_count(onsets: &[f64], walked_q: f64, bar_q: f64) -> usize {
     let bars = bars as usize;
     for bar in 1..bars {
         let boundary = bar as f64 * bar_q;
-        if !onsets.iter().any(|onset| (onset - boundary).abs() <= BAR_EPS_Q) {
+        if !onsets
+            .iter()
+            .any(|onset| (onset - boundary).abs() <= BAR_EPS_Q)
+        {
             return 1;
         }
     }
@@ -1026,13 +1073,7 @@ fn overshoot_shift(onsets: &[f64], walked_q: f64, bar_q: f64) -> Option<(f64, f6
 /// onset on its staff). A split measure clamps bar by bar; a single
 /// bar clamps to `end_q` — the bar grid when the measure compresses,
 /// the walked extent when spilling onsets kept it.
-fn clamp_overhangs(
-    raw: &mut [RawNote],
-    span: &WalkedMeasure,
-    bar_q: f64,
-    bars: usize,
-    end_q: f64,
-) {
+fn clamp_overhangs(raw: &mut [RawNote], span: &WalkedMeasure, bar_q: f64, bars: usize, end_q: f64) {
     let notes = &mut raw[span.first_raw..span.last_raw];
     let starts: Vec<f64> = notes.iter().map(|note| note.start_q).collect();
     let staves: Vec<u8> = notes.iter().map(|note| note.staff).collect();
@@ -1092,12 +1133,7 @@ mod tests {
         )
     }
 
-    fn note_xml(
-        step: &str,
-        octave: i32,
-        duration: u32,
-        extra: &str,
-    ) -> String {
+    fn note_xml(step: &str, octave: i32, duration: u32, extra: &str) -> String {
         format!(
             "<note>{extra}<pitch><step>{step}</step><octave>{octave}</octave></pitch>\
              <duration>{duration}</duration><type>quarter</type></note>"
@@ -1312,9 +1348,7 @@ mod tests {
         let eighth = note_xml("D", 4, 2, "");
         let xml = score(&[(
             "1",
-            &format!(
-                "<attributes><divisions>4</divisions></attributes>{dotted}{eighth}"
-            ),
+            &format!("<attributes><divisions>4</divisions></attributes>{dotted}{eighth}"),
         )]);
         let parsed = notes(&xml);
         assert_eq!(starts(&parsed), vec![0.0, 0.75]);
@@ -1372,10 +1406,7 @@ mod tests {
                 "<attributes><divisions>4</divisions></attributes><sound tempo=\"120\"/>",
             ),
             ("2", &note_xml("C", 4, 4, "")),
-            (
-                "3",
-                "<attributes><divisions>8</divisions></attributes>",
-            ),
+            ("3", "<attributes><divisions>8</divisions></attributes>"),
             ("4", &note_xml("D", 4, 8, "")),
         ]);
         // Both notes are quarters → same 0.5 s length despite the change.
@@ -1423,9 +1454,7 @@ mod tests {
         let high = note_xml("G", 12, 4, "");
         let xml = score(&[(
             "1",
-            &format!(
-                "<attributes><divisions>4</divisions></attributes>{low}{high}"
-            ),
+            &format!("<attributes><divisions>4</divisions></attributes>{low}{high}"),
         )]);
         let parsed = notes(&xml);
         assert_eq!(parsed[0].pitch, 0);
@@ -1516,7 +1545,10 @@ mod tests {
                     note_xml("C", 4, 4, "")
                 ),
             ),
-            ("2", &format!("{}{}", note_xml("C", 4, 4, ""), note_xml("C", 4, 8, ""))),
+            (
+                "2",
+                &format!("{}{}", note_xml("C", 4, 4, ""), note_xml("C", 4, 8, "")),
+            ),
         ]);
         let spans = parsed(&xml).measures;
         assert_eq!(spans.len(), 2);
@@ -1549,8 +1581,7 @@ mod tests {
 
     #[test]
     fn written_pitch_survives_a_malformed_pitch() {
-        let broken = note_xml("X", 4, 4, "")
-            .replace("<step>X</step>", "<step></step>");
+        let broken = note_xml("X", 4, 4, "").replace("<step>X</step>", "<step></step>");
         let xml = score(&[(
             "1",
             &format!("<attributes><divisions>4</divisions></attributes>{broken}"),
@@ -1672,10 +1703,13 @@ mod tests {
         // 12 healthy notes on the 0.5 s grid, then the repaired bar:
         // chord at 6.0 s, melody pulled from 8.0/8.5/8.75 back to
         // 6.5/7.0/7.25 — beat 2 and beat 3 of the bar.
-        assert_eq!(starts(&parsed), vec![
-            0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5,
-            6.0, 6.0, 6.0, 6.0, 6.5, 7.0, 7.25,
-        ]);
+        assert_eq!(
+            starts(&parsed),
+            vec![
+                0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.0, 6.0, 6.0,
+                6.5, 7.0, 7.25,
+            ]
+        );
         // Sorted by (start, pitch): F2, C3, A3, F4. The treble chord
         // clamps to the melody's onset (a quarter); the bass dotted
         // whole has no later bass onset, so it rings the whole bar.
@@ -1695,9 +1729,7 @@ mod tests {
         // separated. Onsets sit on every interior barline, so the walk
         // splits into three 3-quarter measures and later numbering
         // shifts to match.
-        let merged = (0..9)
-            .map(|_| note_xml("C", 4, 4, ""))
-            .collect::<String>();
+        let merged = (0..9).map(|_| note_xml("C", 4, 4, "")).collect::<String>();
         let xml = healthy_plus(&merged);
         let parsed = parse_musicxml(&xml).expect("parses");
 
@@ -1714,10 +1746,7 @@ mod tests {
             assert!((0.0..3.0).contains(&meta.position_q));
         }
         // The split measure's notes carry three consecutive indexes.
-        let merged_indexes: Vec<u32> = parsed.sheet[12..]
-            .iter()
-            .map(|meta| meta.measure)
-            .collect();
+        let merged_indexes: Vec<u32> = parsed.sheet[12..].iter().map(|meta| meta.measure).collect();
         assert_eq!(merged_indexes, vec![4, 4, 4, 5, 5, 5, 6, 6, 6]);
     }
 
@@ -1771,11 +1800,13 @@ mod tests {
         // 4-quarter extent: A2/C4/F4 at the downbeat, F3 on beat 2,
         // F5 on beat 3 with the C4 eighth, then the pickups at
         // 3.0/3.5 quarters — and the following bar after all of it.
-        assert_eq!(starts(&parsed.notes), vec![
-            0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5,
-            6.0, 6.0, 6.0, 6.5, 7.0, 7.25, 7.5, 7.75,
-            8.0, 8.5, 9.0,
-        ]);
+        assert_eq!(
+            starts(&parsed.notes),
+            vec![
+                0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.0, 6.0, 6.5,
+                7.0, 7.25, 7.5, 7.75, 8.0, 8.5, 9.0,
+            ]
+        );
         // The measure spans its whole walk, not one bar.
         assert_eq!(parsed.measures.len(), 6);
         assert_eq!(parsed.measures[4].length_q, 4.0);
@@ -1838,11 +1869,13 @@ mod tests {
         ]);
         let parsed = parse_musicxml(&xml).expect("parses");
 
-        assert_eq!(starts(&parsed.notes), vec![
-            0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5,
-            6.0, 6.5, 7.0, 7.25, 7.5, 7.75, 8.0, 8.25, 8.5, 8.75, 9.0,
-            9.25, 9.75, 10.25,
-        ]);
+        assert_eq!(
+            starts(&parsed.notes),
+            vec![
+                0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.25,
+                7.5, 7.75, 8.0, 8.25, 8.5, 8.75, 9.0, 9.25, 9.75, 10.25,
+            ]
+        );
         assert_eq!(parsed.measures[4].length_q, 6.5);
         assert_eq!(parsed.measures[4].duration, 3.25);
         assert_eq!(parsed.measures[5].start_time, 9.25);
@@ -1872,10 +1905,13 @@ mod tests {
         // D4 and C6 on the downbeat, B5 on beat 2, A5 and the F5/C4
         // halves on beat 3, G5 on the last eighth — the measure ends
         // at one bar.
-        assert_eq!(starts(&parsed.notes), vec![
-            0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5,
-            6.0, 6.0, 6.5, 7.0, 7.0, 7.0, 7.25,
-        ]);
+        assert_eq!(
+            starts(&parsed.notes),
+            vec![
+                0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.0, 6.5, 7.0,
+                7.0, 7.0, 7.25,
+            ]
+        );
         assert_eq!(parsed.measures.len(), 5);
         assert_eq!(parsed.measures[4].length_q, 3.0);
         // The mistyped halves were cut back: nothing sounds past the

@@ -17,6 +17,28 @@ const OMER: &str = "oemer.exe";
 #[cfg(not(windows))]
 const OMER: &str = "oemer";
 
+/// The Audiveris launcher name per platform (the installer's bundle).
+#[cfg(windows)]
+const AUDIVERIS: &str = "Audiveris.exe";
+#[cfg(not(windows))]
+const AUDIVERIS: &str = "audiveris";
+
+/// Whether an Audiveris launcher is configured (`AUDIVERIS_BIN`) or
+/// found on `PATH`. Used to pick the stronger OMR engine by default.
+pub fn audiveris_available() -> bool {
+    if let Some(configured) = std::env::var_os("AUDIVERIS_BIN") {
+        if Path::new(&configured).is_file() {
+            return true;
+        }
+    }
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(AUDIVERIS))
+        .any(|candidate| candidate.is_file())
+}
+
 /// Whether the `oemer` command can be found on `PATH`.
 pub fn oemer_available() -> bool {
     find_oemer().is_some()

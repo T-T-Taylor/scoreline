@@ -105,6 +105,18 @@ pub fn audiveris_command() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("audiveris"))
 }
 
+/// The engine a plain CLI run should use: Audiveris when its launcher is
+/// configured (`AUDIVERIS_BIN`) or on `PATH`, otherwise oemer. Audiveris
+/// is markedly stronger on engraved PDFs; oemer keeps the pipeline
+/// usable on machines without Java.
+pub fn default_omr_backend() -> OmrBackend {
+    if omr::audiveris_available() {
+        OmrBackend::Audiveris(audiveris_command())
+    } else {
+        OmrBackend::Oemer
+    }
+}
+
 /// How a PDF is turned into page images and OMR calls.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscribeOptions {

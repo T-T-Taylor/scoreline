@@ -244,17 +244,19 @@ cleanly without them), plus an optional stronger OMR engine:
 * **Audiveris** (optional, stronger on engraved PDFs) — the 5.x Linux
   `.deb`/installer from the [Audiveris releases](https://github.com/Audiveris/audiveris/releases)
   runs headless via `-batch -export`. Point `AUDIVERIS_BIN` at its
-  launcher (or put `audiveris` on `PATH`) and add `--omr audiveris`:
+  launcher (or put `audiveris` on `PATH`); the CLI then selects it
+  automatically (`--omr auto` is the default):
 
   ```console
   $ AUDIVERIS_BIN=/opt/audiveris/bin/Audiveris \
-      scoreline score.pdf performance.mp4 --omr audiveris --out annotated.mp4
+      scoreline score.pdf performance.mp4 --out annotated.mp4
   ```
 
   Audiveris finds the printed measures and notes far more reliably than
   oemer (the medley fixture: 86 uniform measures instead of merged spans
-  and dropped notes); oemer remains the portable default. OMR caches are
-  keyed by engine, so switching never serves a stale transcript.
+  and dropped notes). Without an Audiveris launcher the CLI falls back to
+  oemer; `--omr oemer` forces that path. OMR caches are keyed by engine,
+  so switching never serves a stale transcript.
 
 The full PDF → notes transcribe test is `#[ignore]`d for that reason:
 `cargo test -p scoreline-pdf-input -- --ignored` runs it against

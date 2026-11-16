@@ -21,7 +21,7 @@ use std::path::PathBuf;
 
 use scoreline_core::{Color, Rect, StyleType, Theme};
 use scoreline_export::{run_job, CancelToken, ExportJob, Progress};
-use scoreline_pdf_input::{audiveris_command, OmrBackend, TranscribeOptions};
+use scoreline_pdf_input::{audiveris_command, default_omr_backend, OmrBackend, TranscribeOptions};
 use scoreline_sheet::DEFAULT_BAND;
 
 const USAGE: &str = "\
@@ -61,9 +61,10 @@ sheet band look (sheet style):
 
 input:
   --dpi <n>         PDF rasterization DPI (default: 300)
-  --omr <engine>    oemer (default) or audiveris; Audiveris is stronger
-                    on engraved PDFs (set AUDIVERIS_BIN or put the
-                    Audiveris launcher on PATH)
+  --omr <engine>    auto (default), oemer, or audiveris. auto uses
+                    Audiveris when its launcher is configured
+                    (AUDIVERIS_BIN) or on PATH, else oemer; Audiveris is
+                    markedly stronger on engraved PDFs
   --cache <dir>     OMR cache directory (default: per-user cache dir)
   --no-cache        don't read or write any OMR cache
   -h, --help        show this help";
@@ -193,6 +194,7 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<ParseOutcome, Strin
         sheet: true,
         options: TranscribeOptions {
             cache_dir: default_cache_dir(),
+            omr: default_omr_backend(),
             ..TranscribeOptions::default()
         },
         theme: None,
@@ -270,10 +272,11 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<ParseOutcome, Strin
             }
             "--omr" => {
                 cli.options.omr = match value("--omr")?.as_str() {
+                    "auto" => default_omr_backend(),
                     "oemer" => OmrBackend::Oemer,
                     "audiveris" => OmrBackend::Audiveris(audiveris_command()),
                     other => {
-                        return Err(format!("--omr wants oemer or audiveris, got {other}"));
+                        return Err(format!("--omr wants auto, oemer or audiveris, got {other}"));
                     }
                 };
                 index += 1;
@@ -429,8 +432,16 @@ mod tests {
     fn omr_flag_selects_the_engine() {
         assert_eq!(
             parse(&["s.pdf", "r.mp4"]).options.omr,
-            OmrBackend::Oemer,
-            "oemer stays the default"
+            default_omr_backend(),
+            "the default is Audiveris when installed, else oemer"
+        );
+        assert_eq!(
+            parse(&["s.pdf", "r.mp4", "--omr", "auto"]).options.omr,
+            default_omr_backend()
+        );
+        assert_eq!(
+            parse(&["s.pdf", "r.mp4", "--omr", "oemer"]).options.omr,
+            OmrBackend::Oemer
         );
         assert_eq!(
             parse(&["s.pdf", "r.mp4", "--omr", "audiveris"]).options.omr,
