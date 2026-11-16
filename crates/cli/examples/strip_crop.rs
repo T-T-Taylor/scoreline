@@ -104,6 +104,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!("  {count} spots");
+    println!("note spots near the final chord (x in 29500..29800):");
+    for (index, spot) in strip.notes.iter().enumerate() {
+        if let Some(spot) = spot {
+            if spot.x > 29500.0 && spot.x < 29800.0 {
+                println!(
+                    "  note {index}: pitch {} track {} x={:.1} y={:.1} half_w={:.1} half_h={:.1} origin={:?} #px={}",
+                    score.notes[index].pitch,
+                    score.notes[index].track,
+                    spot.x,
+                    spot.y,
+                    spot.half_w,
+                    spot.half_h,
+                    spot.origin,
+                    spot.pixels.len(),
+                );
+            }
+        }
+    }
     let spaces: Vec<f32> = strip.note_space.iter().flatten().copied().collect();
     println!(
         "note space: first {:?} min {:?} max {:?} (n={})",

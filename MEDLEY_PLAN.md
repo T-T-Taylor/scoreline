@@ -110,6 +110,24 @@ Do not chase cosmetic polish until 1–3 are measurably fixed.
 - Final chord at x≈29679; playhead holds at x≈29680 from 201.067 s to the
   end, six heads lit, printed `F` black.
 
+## Verification of `medley-fix3.mp4` (2026-11-16)
+
+- 1920×1080, 204.3 s, 6129 frames, 37.1 MB, original audio passed through.
+- 1:57: no lights in the cut second ending; the paper glides across it for
+  ~0.66 s and reaches the fermata chord as it sounds at 118.603 (frame
+  117.6 shows only the last run note lit; 118.0/118.4 show the unplayed
+  measure moving under the playhead with no fake lights).
+- 2:33: the OMR-dropped measure's printed heads light (frame 153.5).
+- Ending: 201.2 and 203.9 are the same held picture — six final-chord heads
+  green (including the low bass at x≈29679.4, y≈545.7), printed `F` black,
+  playhead on the chord. No scroll past the final note.
+- Per-measure audit: 86 boxes; the only box with no lights is the real cut
+  at 1:57. No box dwells under 0.6 s except the pickup and the held final
+  measure (the hold truncates its nominal dwell).
+- Highlight audit: 586 lights; 50 onsets >80 ms from a recording attack
+  (down from 70); playhead-to-head offset median 2.7 px, p95 28.3 px,
+  max 128 px (a 0.03 s burst at 2:33→2:34).
+
 ## Remaining hypotheses / next work
 
 - H2 (still possible): a few highlight onsets remain >80 ms off the attack
@@ -163,12 +181,16 @@ cargo run -p scoreline-cli --release --example scroll_probe -- \
 - `4f5c7ef` Read notation glyphs from born-digital PDFs and pace the scroll
   (baseline before this round of debugging).
 - `d92da34` Add living plan for the medley production pass.
-- (next) Keep cut measures dark, rescue mismeasured onsets, hold the final
-  chord.
+- `2fb6995` Keep cut measures dark and hold the final chord (verified in
+  `medley-fix3.mp4`).
 
 ## Current state
 
-- Root causes above fixed in code; sheet lib 88 tests green; workspace
+- Root causes above fixed and verified; sheet lib 88 tests green; workspace
   clippy clean; touched files formatted.
-- Next: re-render, verify frames at 1:57 / 2:33 / end, then commit.
-- No commit of the fixes yet.
+- Latest render: `/tmp/opencode/medley-fix3.mp4`.
+- Remaining known limitation: one 0.03 s run at 2:33→2:34 makes the paper
+  trail the lights by up to 128 px for a few frames (speed cap). Everything
+  else is within p95 28 px.
+- Untracked/local diagnostics: `/tmp/opencode/knots-now5.txt`,
+  `/tmp/opencode/full-now2.txt`, `/tmp/opencode/frames-fix3/`.
