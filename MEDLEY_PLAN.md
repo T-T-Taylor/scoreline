@@ -100,7 +100,8 @@ Do not chase cosmetic polish until 1–3 are measurably fixed.
 
 ## Current audited numbers (current code, same timeline)
 
-- 586 highlights (was 634 before the skipped-measure ghosts were removed).
+- 586 highlights (634 in the first vector build; 626 in the previous fixed
+  build before the skipped-measure ghosts were removed).
 - Onsets >80 ms from any recording attack: 50 (was 70 in the vector build,
   61 in the previous fixed build).
 - Playhead-to-head offset at onset: median 2.7 px, p95 28.3 px, max 128 px
