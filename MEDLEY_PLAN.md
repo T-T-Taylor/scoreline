@@ -258,6 +258,8 @@ cargo run -p scoreline-cli --release --example scroll_probe -- \
   (`scroll_probe --dark-heads`).
 - `a4234a8` Give the pickup its own box (fixes the ~10 s one-measure shift;
   verified in `medley-aud2.mp4`).
+- `c4de6fb` End the alignment at the last played note (fixes the 3:00 drift
+  and the late final chord; verified in `medley-aud3.mp4`).
 
 ## Current state
 
