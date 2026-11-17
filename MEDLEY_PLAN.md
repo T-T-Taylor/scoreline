@@ -101,6 +101,23 @@ Do not chase cosmetic polish until 1–3 are measurably fixed.
   at 118.688 s, paper on it. No dark measure, no catch-up.
 - Ending: final chord held on the playhead to the end (same rule as before).
 
+## Verification of `medley-aud2.mp4` (pickup fix, 2026-11-16)
+
+- The pickup measure now owns its own box: compact clef/header + a
+  short anacrusis, followed by full 3/4 measures. It no longer stretches
+  to a full measure.
+- The ~10 s regression is gone. The old one-measure box shift put the
+  m4 notes in the m5 box and vice versa; now the note at 10.165 s lights
+  at the playhead (green x 628–649 at frame 10.2), and the next note at
+  11.051 s follows in order. No backward jump, no catch-up skip.
+- Whole-piece audit: 597 highlights, 594 detected heads / 0 dark,
+  0 dark measures; playhead offset median 2.5 px, **p95 12.8 px, max
+  57.1 px** (down from p95 22.8 / max 174 before the pickup fix).
+- 1:57 and the ending are unchanged: fermata chord lit at the playhead,
+  final chord held with the low bass green and `F` black.
+- Render: `/tmp/opencode/medley-aud2.mp4` (1920×1080, 204.3 s, 6129
+  frames, 36.9 MB).
+
 ## Verification of `medley-aud1.mp4` (Audiveris, 2026-11-16)
 
 - 1920×1080, 204.3 s, 6129 frames, 37.1 MB, original audio passed through.
@@ -181,6 +198,8 @@ cargo run -p scoreline-cli --release --example scroll_probe -- \
 - `4101c5b` Prefer Audiveris when its launcher is available.
 - `bd5ea36` Prove every detected printed head is lit
   (`scroll_probe --dark-heads`).
+- `a4234a8` Give the pickup its own box (fixes the ~10 s one-measure shift;
+  verified in `medley-aud2.mp4`).
 
 ## Current state
 

@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use scoreline_pdf_input::{transcribe_score, TranscribeOptions};
+use scoreline_pdf_input::{audiveris_command, transcribe_score, OmrBackend, TranscribeOptions};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let usage = "usage: strip_crop <score.pdf> <recording> [--cache DIR] [--dir DIR]";
@@ -18,6 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut cache: Option<PathBuf> = None;
     let mut dir = PathBuf::from("/tmp/opencode/strip");
+    let mut omr = OmrBackend::Oemer;
     let rest = args.collect::<Vec<_>>();
     let mut i = 0;
     while i < rest.len() {
@@ -32,6 +33,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 dir = PathBuf::from(rest.get(i + 1).ok_or("--dir needs a value")?);
                 i += 1;
             }
+            "--omr" => {
+                omr = match rest.get(i + 1).map(String::as_str) {
+                    Some("oemer") => OmrBackend::Oemer,
+                    Some("audiveris") => OmrBackend::Audiveris(audiveris_command()),
+                    other => {
+                        return Err(format!("--omr wants oemer or audiveris, got {other:?}").into())
+                    }
+                };
+                i += 1;
+            }
             other => return Err(format!("unknown arg: {other}").into()),
         }
         i += 1;
@@ -40,6 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let options = TranscribeOptions {
         cache_dir: cache,
+        omr,
         ..TranscribeOptions::default()
     };
     let score = transcribe_score(&pdf, &options)?;
@@ -133,6 +145,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     save(17400, 18900, "end-notes.png")?;
     save(16400, 19200, "m48-m52.png")?;
+    save(0, 1400, "start.png")?;
     save(0, w as i64, "full.png")?;
     println!("strip {}×{}, saved crops to {}", w, h, dir.display());
     let _ = notes;
