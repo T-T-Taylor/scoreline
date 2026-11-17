@@ -25,6 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut to = f64::INFINITY;
     let mut fps = 30.0_f64;
     let mut dump_knots = false;
+    let mut dump_dark_heads = false;
     let mut omr = OmrBackend::Oemer;
     let rest: Vec<String> = args.collect();
     let mut i = 0;
@@ -47,6 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 i += 1;
             }
             "--dump-knots" => dump_knots = true,
+            "--dark-heads" => dump_dark_heads = true,
             "--omr" => {
                 omr = match rest[i + 1].as_str() {
                     "oemer" => OmrBackend::Oemer,
@@ -77,6 +79,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for knot in layer.scroll_knots() {
             println!("{:.6} {:.3}", knot.time, knot.x);
         }
+        return Ok(());
+    }
+
+    if dump_dark_heads {
+        // Every detection-grade printed head should own a light; a head
+        // with no highlight at its column is a note that never lit (or a
+        // non-note false positive worth inspecting).
+        let highlights = layer.highlights();
+        let lit_pixels: std::collections::HashSet<(i32, i32)> = highlights
+            .iter()
+            .flat_map(|highlight| highlight.spot.pixels.iter().copied())
+            .collect();
+        let mut dark = 0;
+        for head in &layer.strip().heads {
+            let lit = highlights
+                .iter()
+                .any(|highlight| (highlight.spot.x - head.cx).abs() <= 2.5)
+                || head.pixels.iter().any(|pixel| lit_pixels.contains(pixel));
+            if !lit {
+                dark += 1;
+                println!(
+                    "dark head x={:.1} y={:.1} matched={} pixels={}",
+                    head.cx,
+                    head.cy,
+                    head.matched,
+                    head.pixels.len()
+                );
+            }
+        }
+        println!("{} heads, {} dark", layer.strip().heads.len(), dark);
         return Ok(());
     }
 

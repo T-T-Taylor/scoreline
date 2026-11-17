@@ -117,6 +117,10 @@ Do not chase cosmetic polish until 1–3 are measurably fixed.
 - Per-measure audit: 86 boxes, **0 dark**, 595 highlights; only m16/m47
   and the held final m85 dwell under 0.5 s, all lit. Offset median 2.6 px,
   p95 22.8 px.
+- Head coverage: **594 detected printed heads, 0 dark** — every head
+  either owns a highlight at its centre or its ink pixels are already
+  painted by a chord-mate's highlight. (`scroll_probe --dark-heads`.)
+  This is the direct check for “all printed notes are played and lit.”
 
 ## Remaining work
 
