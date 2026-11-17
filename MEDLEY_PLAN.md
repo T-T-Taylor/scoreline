@@ -177,6 +177,10 @@ cargo run -p scoreline-cli --release --example scroll_probe -- \
 - `58a4fde` Use Audiveris as an optional OMR engine (verified in
   `medley-aud1.mp4`).
 - `c8f7dae` Document the Audiveris OMR backend.
+- `c84d763` Record the Audiveris render verification.
+- `4101c5b` Prefer Audiveris when its launcher is available.
+- `bd5ea36` Prove every detected printed head is lit
+  (`scroll_probe --dark-heads`).
 
 ## Current state
 
