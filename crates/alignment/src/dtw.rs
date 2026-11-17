@@ -135,10 +135,27 @@ pub fn align(
     let score_duration = notes.iter().map(|n| n.end_time).fold(0.0_f64, f64::max);
     let score_frames = ((score_duration / hop).ceil() as usize).max(1);
 
+    // The recording can keep sounding after the last played note: a
+    // piano's final chord rings, a room hums, an applause tail starts.
+    // Pinning the warp's end to the file's end forces the final notes
+    // to stretch across that non-performance tail (the medley's last
+    // three measures landed 6.5 s late). End the alignment at the last
+    // played attack plus the final note's printed duration instead, and
+    // let the final note's light own the decay afterwards.
+    let last_note_start = notes.iter().map(|n| n.start_time).fold(0.0_f64, f64::max);
+    let audio_end_frame = alignment_end_frame(
+        &audio.frames,
+        &audio.energies,
+        hop,
+        score_duration - last_note_start,
+    );
+    let frames = &audio.frames[..audio_end_frame];
+    let trimmed_audio_end = audio_end_frame as f64 * hop;
+
     let mut score = synthesized_score_chroma(notes, hop, score_frames);
     box_smooth(&mut score, options.score_smoothing_half_frames);
 
-    let dtw = run_dtw(&audio.frames, &score, options.band_half_width);
+    let dtw = run_dtw(frames, &score, options.band_half_width);
     let note_map = build_note_map(&dtw.warp, score_frames, hop);
 
     let mut aligned_notes = Vec::with_capacity(notes.len());
@@ -157,17 +174,17 @@ pub fn align(
         // ±3-frame neighborhood (~±32 ms) tolerates warp jitter below
         // note granularity.
         let midpoint_frame = (score_start + score_end) / 2;
-        let audio_frame = note_map
-            .audio_frames[midpoint_frame]
+        let audio_frame = note_map.audio_frames[midpoint_frame]
             .round()
-            .clamp(0.0, audio.frames.len() as f64 - 1.0) as usize;
+            .clamp(0.0, frames.len() as f64 - 1.0) as usize;
         let pattern = note_chroma_pattern(note.pitch);
         let neighborhood = 3_usize;
         let confidence = (0..=2 * neighborhood)
             .map(|offset| {
-                let frame = (audio_frame + offset).saturating_sub(neighborhood)
-                    .min(audio.frames.len() - 1);
-                1.0 - cosine_cost(&audio.frames[frame], &pattern)
+                let frame = (audio_frame + offset)
+                    .saturating_sub(neighborhood)
+                    .min(frames.len() - 1);
+                1.0 - cosine_cost(&frames[frame], &pattern)
             })
             .fold(0.0_f64, f64::max);
 
@@ -212,7 +229,7 @@ pub fn align(
         refine_note_timing(
             &mut aligned_notes,
             &mut score_to_audio,
-            &audio.frames,
+            frames,
             hop,
             options.score_smoothing_half_frames,
         );
@@ -220,13 +237,29 @@ pub fn align(
 
     // Held chords whose score extent the warp teleported over (see
     // `heal_collapsed_windows`) — honest durations, starts untouched.
-    heal_collapsed_windows(&mut aligned_notes, &score_to_audio, hop, audio.audio_duration);
+    heal_collapsed_windows(&mut aligned_notes, &score_to_audio, hop, trimmed_audio_end);
+
+    // The trimmed tail is the final chord's own decay. Keep that chord
+    // lit for the whole tail (the printed fermata owns it), even though
+    // it is no longer aligned note content. The scroll already holds
+    // the paper on the last column from the same onset.
+    if audio_end_frame < audio.frames.len() {
+        let last_start = aligned_notes
+            .iter()
+            .map(|note| note.score_start)
+            .fold(0.0_f64, f64::max);
+        for note in &mut aligned_notes {
+            if (note.score_start - last_start).abs() <= 1e-9 {
+                note.audio_end = note.audio_end.max(audio.audio_duration);
+            }
+        }
+    }
 
     // The recording's own onset list. The score can only place notes it
     // transcribed; a printed head the OMR dropped has no aligned row,
     // and the sheet times that ghost from these attacks instead of
     // interpolating a scroll position that may be a beat wrong.
-    let attack_times = audio_attacks(&audio.frames, hop);
+    let attack_times = audio_attacks(frames, hop);
 
     Ok(AlignmentResult {
         timeline: AlignedTimeline::new(
@@ -365,8 +398,8 @@ fn refine_note_timing(
         let correction_at = correction_curve(curve.clone());
         for note in aligned.iter_mut() {
             note.audio_start += correction_at(note.score_start);
-            note.audio_end = (note.audio_end + correction_at(note.score_end))
-                .max(note.audio_start + 0.05);
+            note.audio_end =
+                (note.audio_end + correction_at(note.score_end)).max(note.audio_start + 0.05);
         }
         // Monotone in score order — the timeline is a function of
         // score time; consumers binary-search it.
@@ -404,8 +437,8 @@ fn refine_note_timing(
         let correction_at = correction_curve(attack_knots.clone());
         for note in aligned.iter_mut() {
             note.audio_start += correction_at(note.score_start);
-            note.audio_end = (note.audio_end + correction_at(note.score_end))
-                .max(note.audio_start + 0.05);
+            note.audio_end =
+                (note.audio_end + correction_at(note.score_end)).max(note.audio_start + 0.05);
         }
         let mut last_start = 0.0_f64;
         for &index in &order {
@@ -539,7 +572,11 @@ fn heal_collapsed_windows(
             continue;
         }
         let healed_end = (note.audio_start + expected)
-            .min(next_attack[index].unwrap_or(audio_duration).max(note.audio_start))
+            .min(
+                next_attack[index]
+                    .unwrap_or(audio_duration)
+                    .max(note.audio_start),
+            )
             .min(audio_duration.max(note.audio_start));
         if healed_end > note.audio_end {
             aligned[index].audio_end = healed_end;
@@ -752,8 +789,7 @@ fn competition_knots(
     // below it carries too little of the onset's own content for the
     // competition to mean anything — such onsets interpolate, they
     // never anchor.
-    let mut measured: Vec<f64> =
-        competition.iter().filter(|c| c.3).map(|c| c.0).collect();
+    let mut measured: Vec<f64> = competition.iter().filter(|c| c.3).map(|c| c.0).collect();
     if measured.len() < 2 {
         return Vec::new();
     }
@@ -783,8 +819,7 @@ fn competition_knots(
     while k < onsets.len() {
         let mut last = k;
         while last + 1 < onsets.len()
-            && (aligned[onsets[last + 1].1[0]].audio_start
-                - aligned[onsets[k].1[0]].audio_start)
+            && (aligned[onsets[last + 1].1[0]].audio_start - aligned[onsets[k].1[0]].audio_start)
                 .abs()
                 < CLUSTER_GAP * hop
         {
@@ -794,16 +829,12 @@ fn competition_knots(
             clustered[k..=last].fill(true);
             let usable_members: Vec<usize> = (k..=last).filter(|&m| competition[m].3).collect();
             if usable_members.len() >= 2 {
-                let mut deltas: Vec<f64> = usable_members
-                    .iter()
-                    .map(|&m| competition[m].2)
-                    .collect();
+                let mut deltas: Vec<f64> =
+                    usable_members.iter().map(|&m| competition[m].2).collect();
                 deltas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 let median_delta = deltas[deltas.len() / 2];
-                let mut margins: Vec<f64> = usable_members
-                    .iter()
-                    .map(|&m| competition[m].1)
-                    .collect();
+                let mut margins: Vec<f64> =
+                    usable_members.iter().map(|&m| competition[m].1).collect();
                 margins.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 let median_margin = margins[margins.len() / 2];
                 let base = usable_members
@@ -847,9 +878,7 @@ fn competition_knots(
         let on_attack = attack_bonus(&flux, frame_of(t0)) >= LOCK_BONUS_MIN;
         if base >= fit_min && margin >= -LOCK_EPS && on_attack {
             knots.push((members[0], *score_start, 0.0, base));
-        } else if base - margin >= fit_min
-            && margin <= -misalign_margin
-            && delta.abs() <= boundary
+        } else if base - margin >= fit_min && margin <= -misalign_margin && delta.abs() <= boundary
         {
             knots.push((members[0], *score_start, delta, base));
         }
@@ -898,10 +927,78 @@ fn attack_bonus(flux: &[f64], frame: usize) -> f64 {
     }
     let lo = frame.saturating_sub(5);
     let hi = (frame + 5).min(flux.len() - 1);
-    let peak = flux[lo..=hi]
-        .iter()
-        .fold(f64::MIN, |m, &v| m.max(v));
+    let peak = flux[lo..=hi].iter().fold(f64::MIN, |m, &v| m.max(v));
     (peak / (3.0 * median)).min(1.0)
+}
+
+/// Last audio frame that carries a played attack.
+///
+/// A performance can keep sounding after its last note — a piano's
+/// final chord rings, a hall hums, applause starts. The file's last
+/// frame is then not the performance's last moment, and pinning the
+/// warp to it stretches the final measures over that tail. A played
+/// note is a rise in pitched salience; a decaying or noisy tail only
+/// falls (or churns below the audibility floor), so the last rise
+/// above -60 dB of the loudest salience is the last note.
+fn last_attack_frame(frames: &[[f32; 12]], energies: &[f32]) -> Option<usize> {
+    if frames.len() < 8 || energies.len() != frames.len() {
+        return None;
+    }
+    // A played attack is a rise in pitched salience. Log energy makes
+    // the threshold a ratio, so a soft final note in a quiet passage
+    // counts as much as a loud one in a climax; the salience floor
+    // then keeps room tone and a decaying sustain out.
+    let log_energy: Vec<f64> = energies
+        .iter()
+        .map(|energy| (f64::from(*energy) + 1e-9).ln())
+        .collect();
+    let mut rise = vec![0.0_f64; frames.len()];
+    for i in 1..log_energy.len() {
+        rise[i] = log_energy[i] - log_energy[i - 1];
+    }
+    // Smooth over the chroma window's own smear (five hops, ~50 ms).
+    let mut smooth = vec![0.0_f64; rise.len()];
+    for (i, value) in smooth.iter_mut().enumerate() {
+        let lo = i.saturating_sub(2);
+        let hi = (i + 2).min(rise.len() - 1);
+        *value = rise[lo..=hi].iter().sum::<f64>() / (hi - lo + 1) as f64;
+    }
+    let peak_energy = energies.iter().copied().fold(0.0_f32, f32::max);
+    // -60 dB of the loudest salience is still audible; below that a
+    // tail is room tone.
+    let energy_floor = peak_energy * 0.001;
+    // +16% in one analysis window separates a note onset from the
+    // slow swell of a held chord.
+    const RISE_FLOOR: f64 = 0.15;
+    (1..frames.len() - 1).rev().find(|&i| {
+        energies[i] >= energy_floor
+            && smooth[i] >= RISE_FLOOR
+            && smooth[i] >= smooth[i - 1]
+            && smooth[i] >= smooth[i + 1]
+    })
+}
+
+/// Frame at which the score content ends: the last played attack plus
+/// the final note's printed duration. Only a tail longer than a second
+/// is trimmed; a performance that fills the file is left untouched.
+fn alignment_end_frame(
+    frames: &[[f32; 12]],
+    energies: &[f32],
+    hop: f64,
+    final_note_span: f64,
+) -> usize {
+    let total = frames.len();
+    let Some(last) = last_attack_frame(frames, energies) else {
+        return total;
+    };
+    let margin = (final_note_span / hop).ceil() as usize + 1;
+    let stop = (last + margin).min(total);
+    let min_tail = (1.0 / hop).ceil() as usize;
+    if total.saturating_sub(stop) >= min_tail {
+        stop
+    } else {
+        total
+    }
 }
 
 /// The audio's own attacks: chroma flux (frame-to-frame change) local
@@ -1551,7 +1648,8 @@ fn build_note_map(warp: &[(usize, usize)], score_frames: usize, hop: f64) -> Not
         for gap_frame in prev_anchor + 1..frame {
             let t = (gap_frame - prev_anchor) as f64 / (frame - prev_anchor) as f64;
             mapped[gap_frame] = Some(
-                mapped[prev_anchor].unwrap_or(0.0) + (current - mapped[prev_anchor].unwrap_or(0.0)) * t,
+                mapped[prev_anchor].unwrap_or(0.0)
+                    + (current - mapped[prev_anchor].unwrap_or(0.0)) * t,
             );
         }
         prev_anchor = frame;
@@ -1566,7 +1664,7 @@ fn build_note_map(warp: &[(usize, usize)], score_frames: usize, hop: f64) -> Not
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scoreline_audio_features::{ChromaFeatures, ChromaOptions, extract_chroma};
+    use scoreline_audio_features::{extract_chroma, ChromaFeatures, ChromaOptions};
     use std::f64::consts::TAU;
 
     const RATE: u32 = 44_100;
@@ -1603,10 +1701,8 @@ mod tests {
             let last_excl = ((note.end_time * rate).ceil() as usize).min(samples.len());
             for (offset, sample) in samples[first..last_excl].iter_mut().enumerate() {
                 let i = first + offset;
-                let envelope_in =
-                    ((i as f64 - note.start_time * rate) / fade).clamp(0.0, 1.0);
-                let envelope_out =
-                    ((note.end_time * rate - i as f64) / fade).clamp(0.0, 1.0);
+                let envelope_in = ((i as f64 - note.start_time * rate) / fade).clamp(0.0, 1.0);
+                let envelope_out = ((note.end_time * rate - i as f64) / fade).clamp(0.0, 1.0);
                 let envelope = envelope_in.min(envelope_out);
                 *sample += (envelope * (TAU * frequency * i as f64 / rate).sin()) as f32;
             }
@@ -1746,9 +1842,7 @@ mod tests {
         let score: Vec<NoteEvent> = [60u8, 62, 64, 65, 67, 69, 71, 72]
             .iter()
             .enumerate()
-            .map(|(k, &pitch)| {
-                note(pitch, 0.4 + 0.5 * k as f64, 0.4 + 0.5 * k as f64 + 0.5)
-            })
+            .map(|(k, &pitch)| note(pitch, 0.4 + 0.5 * k as f64, 0.4 + 0.5 * k as f64 + 0.5))
             .collect();
 
         // "Artist" performance: everything uniformly 10% slower (rubato-lite).
@@ -1806,7 +1900,10 @@ mod tests {
         assert_eq!(warp.last().copied(), Some((m - 1, chroma.frames.len() - 1)));
         assert!(warp.len() * 2 >= chroma.frames.len().max(m));
         for pair in warp.windows(2) {
-            assert!(pair[1].0 >= pair[0].0 && pair[1].1 >= pair[0].1, "warp {pair:?}");
+            assert!(
+                pair[1].0 >= pair[0].0 && pair[1].1 >= pair[0].1,
+                "warp {pair:?}"
+            );
         }
         assert!(
             recovered_starts.windows(2).all(|w| w[0] < w[1]),
@@ -1872,11 +1969,9 @@ mod tests {
                 20.0 + (score - 14.0) * 0.5
             }
         };
-        let score_to_audio: Vec<f64> = (0..1501)
-            .map(|frame| map_at(frame as f64 * hop))
-            .collect();
-        let note = |track: u16, score_start: f64, score_end: f64, start: f64, end: f64| {
-            AlignedNoteEvent {
+        let score_to_audio: Vec<f64> = (0..1501).map(|frame| map_at(frame as f64 * hop)).collect();
+        let note =
+            |track: u16, score_start: f64, score_end: f64, start: f64, end: f64| AlignedNoteEvent {
                 pitch: 60,
                 audio_start: start,
                 audio_end: end,
@@ -1885,8 +1980,7 @@ mod tests {
                 velocity: 80,
                 track,
                 confidence: 0.5,
-            }
-        };
+            };
         let mut aligned = vec![
             // The teleported held chord: extent 1.5, window zero.
             note(0, 10.0, 11.5, 16.0, 16.0),
@@ -1911,7 +2005,10 @@ mod tests {
             "held chord heals to extent × local tempo: {}",
             aligned[0].audio_end
         );
-        assert!((aligned[0].audio_start - 16.0).abs() < 1e-9, "start untouched");
+        assert!(
+            (aligned[0].audio_start - 16.0).abs() < 1e-9,
+            "start untouched"
+        );
         // Track 1: slope at 10.5 read at half-width 1.0
         // = (16.0 − 15.2) / 2 = 0.4 → expected 1.0 × 0.4 = 0.4 →
         // end 16.4; no later track-1 note, audio 25 doesn't bind.
@@ -1947,12 +2044,7 @@ mod tests {
     fn pitch_class_confidence_discriminates() {
         let audio = chroma_of(&render_sines(&[note(60, 0.0, 1.0)])); // a pure C4
 
-        let good = align(
-            &[note(60, 0.0, 1.0)],
-            &audio,
-            AlignmentOptions::default(),
-        )
-        .unwrap();
+        let good = align(&[note(60, 0.0, 1.0)], &audio, AlignmentOptions::default()).unwrap();
         let bad = align(
             &[note(61, 0.0, 1.0)], // C# score against C audio
             &audio,
@@ -1985,6 +2077,7 @@ mod tests {
 
         let frameless = ChromaFeatures {
             frames: Vec::new(),
+            energies: Vec::new(),
             hop_time: HOP_SECS,
             sample_rate: RATE,
             audio_duration: 0.0,
@@ -1997,6 +2090,7 @@ mod tests {
 
         let clockless = ChromaFeatures {
             frames: vec![[0.0; 12]; 10],
+            energies: vec![0.0; 10],
             hop_time: 0.0,
             sample_rate: RATE,
             audio_duration: 1.0,
@@ -2143,7 +2237,9 @@ mod tests {
             );
         }
         assert!(
-            aligned.windows(2).all(|pair| pair[0].audio_start <= pair[1].audio_start),
+            aligned
+                .windows(2)
+                .all(|pair| pair[0].audio_start <= pair[1].audio_start),
             "refined starts must stay monotone in score order"
         );
         // Confidences were recomputed at the refined positions: the
@@ -2241,8 +2337,11 @@ mod tests {
             .iter()
             .find(|n| n.pitch == 60)
             .expect("the kept note");
-        assert!((merged.audio_end - merged.audio_start - 1.0).abs() < 0.2,
-            "merged note keeps the longest duration: {:.3}", merged.duration());
+        assert!(
+            (merged.audio_end - merged.audio_start - 1.0).abs() < 0.2,
+            "merged note keeps the longest duration: {:.3}",
+            merged.duration()
+        );
     }
 
     #[test]
@@ -2331,11 +2430,31 @@ mod tests {
         );
         // Groups with a voiced attack in the ordinary reach stay on
         // it — the rescue never fires speculatively.
-        assert!((target(1.00) - 0.30).abs() < 0.03, "F#+G at {:.3}", target(1.00));
-        assert!((target(1.50) - 1.41).abs() < 0.03, "A+C at {:.3}", target(1.50));
-        assert!((target(1.75) - 1.62).abs() < 0.03, "E at {:.3}", target(1.75));
-        assert!((target(2.00) - 1.80).abs() < 0.03, "G+B+D at {:.3}", target(2.00));
-        assert!((target(2.10) - 2.10).abs() < 0.03, "D at {:.3}", target(2.10));
+        assert!(
+            (target(1.00) - 0.30).abs() < 0.03,
+            "F#+G at {:.3}",
+            target(1.00)
+        );
+        assert!(
+            (target(1.50) - 1.41).abs() < 0.03,
+            "A+C at {:.3}",
+            target(1.50)
+        );
+        assert!(
+            (target(1.75) - 1.62).abs() < 0.03,
+            "E at {:.3}",
+            target(1.75)
+        );
+        assert!(
+            (target(2.00) - 1.80).abs() < 0.03,
+            "G+B+D at {:.3}",
+            target(2.00)
+        );
+        assert!(
+            (target(2.10) - 2.10).abs() < 0.03,
+            "D at {:.3}",
+            target(2.10)
+        );
 
         // Every group pins, and targets stay ordered in score time.
         let mut previous = f64::NEG_INFINITY;
@@ -2344,5 +2463,101 @@ mod tests {
             assert!(t >= previous, "knots must stay ordered: {knots:?}");
             previous = t;
         }
+    }
+
+    #[test]
+    fn a_long_decay_tail_does_not_drag_the_last_note() {
+        let score = vec![note(60, 0.0, 0.5), note(67, 0.5, 1.5)];
+        let mut samples = render_sines(&score);
+        // Four seconds of silence after the performance: a normalized
+        // chroma frame would call this "full-energy" noise, but the
+        // salience knows it is nothing. Without the trim the warp would
+        // stretch the final note across the whole tail.
+        samples.extend(vec![0.0; (4.0 * f64::from(RATE)) as usize]);
+        let chroma = chroma_of(&samples);
+        let result = align(&score, &chroma, AlignmentOptions::default()).unwrap();
+
+        let last = result
+            .timeline
+            .notes
+            .iter()
+            .max_by(|a, b| {
+                a.audio_start
+                    .partial_cmp(&b.audio_start)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .expect("two notes");
+        assert!(
+            (last.audio_start - 0.5).abs() < 0.12,
+            "final note must stay at its attack, got {:.3}",
+            last.audio_start
+        );
+        assert!(
+            (last.audio_end - chroma.audio_duration).abs() < 1e-6,
+            "the final light owns the decay tail"
+        );
+    }
+
+    fn attack_frames(
+        count: usize,
+        tail_from: usize,
+        tail_energy: f32,
+    ) -> (Vec<[f32; 12]>, Vec<f32>) {
+        let mut frames = Vec::with_capacity(count);
+        let mut energies = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut frame = [0.0_f32; 12];
+            frame[0] = 1.0;
+            // One final full-energy attack right before a constant
+            // quiet tail: the boundary is the last moment that lifts
+            // the salience.
+            let energy = if i + 1 == tail_from {
+                1.0
+            } else if i >= tail_from {
+                tail_energy
+            } else {
+                0.1
+            };
+            frames.push(frame);
+            energies.push(energy);
+        }
+        (frames, energies)
+    }
+
+    #[test]
+    fn a_decaying_tail_is_not_the_last_note() {
+        // Ten loud alternating attacks, then a long, quiet, stationary
+        // ring: the last worth-aligning attack is the boundary.
+        let (frames, energies) = attack_frames(200, 10, 0.01);
+        let last = last_attack_frame(&frames, &energies).expect("attacks exist");
+        assert!(
+            (6..=10).contains(&last),
+            "last attack should sit at the boundary, got {last}"
+        );
+    }
+
+    #[test]
+    fn alignment_ends_after_the_final_notes_printed_span() {
+        let (frames, energies) = attack_frames(200, 10, 0.01);
+        let hop = 0.01;
+        let stop = alignment_end_frame(&frames, &energies, hop, 0.05);
+        assert!(stop < 200, "the quiet tail is trimmed: {stop}");
+        let last = last_attack_frame(&frames, &energies).unwrap();
+        // 0.05 s final note + one frame of margin.
+        assert_eq!(stop, last + 6);
+    }
+
+    #[test]
+    fn a_performance_that_fills_the_file_is_not_trimmed() {
+        let (frames, energies) = attack_frames(20, 18, 0.01);
+        let stop = alignment_end_frame(&frames, &energies, 0.01, 0.05);
+        assert_eq!(stop, 20, "a sub-second tail is left alone");
+    }
+
+    #[test]
+    fn missing_energies_disable_trimming() {
+        let (frames, _) = attack_frames(50, 10, 0.01);
+        assert!(last_attack_frame(&frames, &[]).is_none());
+        assert_eq!(alignment_end_frame(&frames, &[], 0.01, 1.0), 50);
     }
 }

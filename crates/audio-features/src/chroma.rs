@@ -49,6 +49,11 @@ impl Default for ChromaOptions {
 pub struct ChromaFeatures {
     /// One 12-bin spectral chroma vector per hop; L2-normalized.
     pub frames: Vec<[f32; 12]>,
+    /// Pitched salience of each frame, in the same order as `frames`:
+    /// the L2 norm of the chroma vector before normalization. This keeps
+    /// the magnitude the normalized vectors throw away, so callers can
+    /// tell a real attack from a quiet sustain or room noise.
+    pub energies: Vec<f32>,
     /// Real-world time covered by one frame = `hop_size / sample_rate`.
     pub hop_time: f64,
     /// Native sample rate of the decoded audio (no resampling performed).
@@ -76,7 +81,9 @@ impl ChromaFeatures {
 }
 
 /// Extracts chroma from an audio file (MP3/WAV/FLAC/m4a/AAC/OGG…).
-pub fn extract_chroma_file(path: impl AsRef<std::path::Path>) -> Result<ChromaFeatures, AudioError> {
+pub fn extract_chroma_file(
+    path: impl AsRef<std::path::Path>,
+) -> Result<ChromaFeatures, AudioError> {
     extract_chroma_file_with(path, ChromaOptions::default())
 }
 
@@ -86,7 +93,11 @@ pub fn extract_chroma_file_with(
     options: ChromaOptions,
 ) -> Result<ChromaFeatures, AudioError> {
     let decoded = decode_file(&path)?;
-    Ok(extract_chroma(&decoded.samples, decoded.sample_rate, options))
+    Ok(extract_chroma(
+        &decoded.samples,
+        decoded.sample_rate,
+        options,
+    ))
 }
 
 /// Extracts chroma from already-decoded mono samples.
@@ -97,13 +108,10 @@ pub fn extract_chroma(samples: &[f32], sample_rate: u32, options: ChromaOptions)
         0.0
     };
 
-    if sample_rate == 0
-        || samples.is_empty()
-        || options.window_size < 2
-        || options.hop_size == 0
-    {
+    if sample_rate == 0 || samples.is_empty() || options.window_size < 2 || options.hop_size == 0 {
         return ChromaFeatures {
             frames: Vec::new(),
+            energies: Vec::new(),
             hop_time,
             sample_rate,
             audio_duration: if sample_rate > 0 {
@@ -122,6 +130,7 @@ pub fn extract_chroma(samples: &[f32], sample_rate: u32, options: ChromaOptions)
         0
     };
     let mut frames = Vec::with_capacity(full + 1);
+    let mut energies = Vec::with_capacity(full + 1);
 
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(options.window_size);
@@ -131,11 +140,16 @@ pub fn extract_chroma(samples: &[f32], sample_rate: u32, options: ChromaOptions)
 
     let mut start = 0usize;
     while start + options.window_size <= samples.len() {
-        for (i, &sample) in samples[start..start + options.window_size].iter().enumerate() {
+        for (i, &sample) in samples[start..start + options.window_size]
+            .iter()
+            .enumerate()
+        {
             windowed[i] = Complex::new(sample * hann[i], 0.0);
         }
         fft.process_with_scratch(&mut windowed, &mut scratch);
-        frames.push(spectral_bins_to_chroma(&windowed, sample_rate, &options));
+        let (frame, energy) = spectral_bins_to_chroma(&windowed, sample_rate, &options);
+        frames.push(frame);
+        energies.push(energy);
         start += options.hop_size;
     }
 
@@ -149,11 +163,14 @@ pub fn extract_chroma(samples: &[f32], sample_rate: u32, options: ChromaOptions)
             *slot = Complex::new(0.0, 0.0);
         }
         fft.process_with_scratch(&mut windowed, &mut scratch);
-        frames.push(spectral_bins_to_chroma(&windowed, sample_rate, &options));
+        let (frame, energy) = spectral_bins_to_chroma(&windowed, sample_rate, &options);
+        frames.push(frame);
+        energies.push(energy);
     }
 
     ChromaFeatures {
         frames,
+        energies,
         hop_time,
         sample_rate,
         audio_duration: samples.len() as f64 / f64::from(sample_rate),
@@ -174,7 +191,7 @@ fn spectral_bins_to_chroma(
     bins: &[Complex<f32>],
     sample_rate: u32,
     options: &ChromaOptions,
-) -> [f32; 12] {
+) -> ([f32; 12], f32) {
     let mut chroma = [0.0_f32; 12];
 
     let bins_per_hz = bins.len() as f64 / f64::from(sample_rate);
@@ -222,8 +239,9 @@ fn spectral_bins_to_chroma(
         chroma[(bin + 1) % 12] += (peak_power * frac) as f32;
     }
 
+    let energy = chroma.iter().map(|v| v * v).sum::<f32>().sqrt();
     l2_normalize(&mut chroma);
-    chroma
+    (chroma, energy)
 }
 
 /// Parabolic vertex estimate of the peak position near bin `center`, in the
@@ -231,7 +249,11 @@ fn spectral_bins_to_chroma(
 fn parabolic_peak(power: impl Fn(usize) -> f64, center: usize) -> f64 {
     // In log domain the windowed sinusoid's main lobe is a parabola.
     let log = |v: f64| -> f64 {
-        if v > 0.0 { v.ln() } else { f64::NEG_INFINITY }
+        if v > 0.0 {
+            v.ln()
+        } else {
+            f64::NEG_INFINITY
+        }
     };
     let y0 = log(power(center - 1));
     let y1 = log(power(center));
@@ -288,7 +310,12 @@ mod tests {
     }
 
     fn dominant_bin(frame: [f32; 12]) -> usize {
-        frame.iter().enumerate().max_by(|l, r| l.1.total_cmp(r.1)).unwrap().0
+        frame
+            .iter()
+            .enumerate()
+            .max_by(|l, r| l.1.total_cmp(r.1))
+            .unwrap()
+            .0
     }
 
     #[test]
@@ -297,7 +324,11 @@ mod tests {
         for (pitch, expected_bin) in [(60.0, 0usize), (69.0, 9), (71.0, 11)] {
             let chroma = extract(&sine(freq(pitch), 1.0, 0.5));
             assert_eq!(chroma.frame_count(), 84, "pitch {pitch}");
-            assert_eq!(dominant_bin(chroma.frames[10]), expected_bin, "pitch {pitch}");
+            assert_eq!(
+                dominant_bin(chroma.frames[10]),
+                expected_bin,
+                "pitch {pitch}"
+            );
         }
     }
 
@@ -317,7 +348,10 @@ mod tests {
             .filter(|(i, _)| *i != 0 && *i != 4)
             .map(|(_, v)| *v)
             .fold(0.0_f32, f32::max);
-        assert!(others < 0.15, "off-pitch classes must stay quiet: {frame:?}");
+        assert!(
+            others < 0.15,
+            "off-pitch classes must stay quiet: {frame:?}"
+        );
     }
 
     #[test]
@@ -325,15 +359,24 @@ mod tests {
         let chroma = extract(&vec![0.0; 44100]);
         assert_eq!(chroma.frame_count(), 84);
         assert!(chroma.frames.iter().all(|f| f.iter().all(|&v| v == 0.0)));
+        assert!(chroma.energies.iter().all(|&e| e == 0.0));
     }
 
     #[test]
     fn normalization_scales_out_loudness() {
-        let loud = extract(&sine(freq(69.0), 0.5, 0.8)).frames[20];
-        let quiet = extract(&sine(freq(69.0), 0.5, 0.008)).frames[20];
-        for (&l, &q) in loud.iter().zip(quiet.iter()) {
+        let loud = extract(&sine(freq(69.0), 0.5, 0.8));
+        let quiet = extract(&sine(freq(69.0), 0.5, 0.008));
+        for (&l, &q) in loud.frames[20].iter().zip(quiet.frames[20].iter()) {
             assert!((l - q).abs() < 1e-5, "{l} vs {q}");
         }
+        // Normalization hides loudness in the bins, but the salience
+        // keeps it so a tail can be told from a played attack.
+        assert!(
+            loud.energies[20] > quiet.energies[20] * 10.0,
+            "{} vs {}",
+            loud.energies[20],
+            quiet.energies[20]
+        );
     }
 
     #[test]

@@ -21,6 +21,18 @@ and the last chord is lit on the last printed measure at the end.
 
 Do not chase cosmetic polish until 1–3 are measurably fixed.
 
+### Latest reports (2026-11-17)
+
+1. The first measure looked stretched; around 10 s a note failed to light
+   and the score fell behind, then skipped to catch up. Both were the same
+   box-allocation bug (the pickup measure was dropped), fixed in `a4234a8`
+   and verified in `medley-aud2.mp4`.
+2. By ~3:00 the score was measures behind, so the song ended (last note
+   ~3:14) before the paper reached the final measure. Cause: the warp was
+   pinned to the recording's 204.3 s file end, stretching the last measures
+   over the final chord's decay. Fixed in this pass; see
+   “Trailing-decay root cause” and `medley-aud3.mp4`.
+
 ## Acceptance criteria
 
 - At any instant, notes on screen are lit iff they sound; no note lights
@@ -91,15 +103,56 @@ Do not chase cosmetic polish until 1–3 are measurably fixed.
 
 ## Current audited numbers (Audiveris score, current code)
 
-- 86 measure boxes, 590 notes, **595 highlights, 0 dark measures**.
+- 86 measure boxes, 590 notes, **597 highlights, 0 dark measures**.
 - Dwell under 0.5 s only at m16 (0.42 s, 5 lights), m47 (0.44 s, 6
   lights) and the held final m85 (0.42 s, 6 lights) — all lit.
-- Playhead-to-head offset: median 2.6 px, p95 22.8 px, max 173.7 px.
-  The max is a dense run around 68.98 s (and 135 px at 81.6 s); both are
-  speed-cap lag in fast runs, not a structural skip.
+- Playhead-to-head offset: median 2.6 px, **p95 11.9 px, max 57.0 px**
+  (the pickup fix removed the one-measure box shift).
 - 1:57: fermata chord at x≈18698, onset 117.707 s, paper on it; next note
   at 118.688 s, paper on it. No dark measure, no catch-up.
-- Ending: final chord held on the playhead to the end (same rule as before).
+- Ending: the printed final chord (F) starts at 194.987 s and stays lit
+  to the file end; the paper holds on its column from the same onset.
+  The recording's last note is at ~3:14 (194.5 s); the remaining tail is
+  the chord's decay.
+- 3:00: paper is on m79 (the measure beginning at score 122), the
+  F-major chord sounding at 180.03 s.
+
+## Trailing-decay root cause (2026-11-17)
+
+- The recording keeps sounding for ~10 s after the last played note: the
+  final chord rings while the hall/room tail continues to 204.3 s.
+- The warp's end was pinned to the file's last frame, so the final three
+  measures had to stretch over that decay. `score_to_audio` mapped the
+  final chord to 201.07 s (and put the paper a measure behind at 3:00);
+  the audible final chord starts at 194.45 s.
+- Fix: `ChromaFeatures` now carries the pre-normalization pitch salience
+  per frame (`energies`); `align` finds the last played attack (log-energy
+  rise above a -60 dB floor) and ends the DTW there plus the final note's
+  printed duration. The final chord's highlight is then extended to the
+  real file end, so the fermata stays lit through the decay.
+- Result: final chord onset 194.987 s, paper holds on the final column
+  from 194.99 s; at 3:00 the paper is on m79 (score 122) with the heard
+  F-major chord; whole-piece p95 11.9 px, max 57.0 px, 0 dark heads.
+
+## Verification of `medley-aud3.mp4` (trailing-decay fix, 2026-11-17)
+
+- 1920×1080, 204.3 s, 6129 frames, original audio passed through.
+- **3:00 is no longer behind.** Frame 180.0 shows the playhead on m79
+  (paper x≈28767; the m79 box is 28730–29079), and the F-major chord
+  sounding at 180.03 lights at the playhead (x≈28770). The old map was at
+  x≈28424 there, most of a measure behind.
+- **The score reaches the final measure with the music.** The final printed
+  chord lights at 194.987 s (the roll spans 194.45–195.19 s), and the paper
+  holds on its column from that onset to the file end. Frame 204.0 shows
+  the six final-chord heads green, the printed `F` black, and the playhead
+  on the chord.
+- The pickup is still compact (frame 0.5) and the 10.2 s note still lights
+  at the playhead; 1:57 is unchanged (fermata chord at 117.707 s, paper
+  on it by the next frame).
+- Whole-piece audit: 597 highlights, 594 detected heads / **0 dark**,
+  0 dark measures; playhead offset median 2.6 px, **p95 11.9 px, max
+  57.0 px**.
+- Render: `/tmp/opencode/medley-aud3.mp4`.
 
 ## Verification of `medley-aud2.mp4` (pickup fix, 2026-11-16)
 
@@ -141,7 +194,12 @@ Do not chase cosmetic polish until 1–3 are measurably fixed.
 
 ## Remaining work
 
-- Render and visually verify the Audiveris build.
+- The final chord lights at 194.987 s while the rolled chord's first
+  attack is 194.45 s (0.5 s). The chord is fully voiced by 195.0, so this
+  is a roll nuance, not a measure lag; revisit only if it reads late.
+- The rolled Bb chord at score 128 is pinned ~1.8 s after its audible
+  attack (188.86 s) on a sustained D#: a local onset-repair limit, not a
+  scroll/end problem. The paper is at most half a measure behind in m83.
 - Investigate the 68.98 s / 81.6 s fast-run offsets; decide whether to
   soften the cap for those bursts.
 - Product default decided: `auto` prefers Audiveris when configured/on
@@ -205,9 +263,13 @@ cargo run -p scoreline-cli --release --example scroll_probe -- \
 
 - Audiveris backend wired end-to-end (`--omr audiveris`, `AUDIVERIS_BIN`,
   engine-aware cache key, `.mxl` unpacking); pdf-input 33 tests, CLI 14
-  tests and sheet 88 tests green; workspace clippy clean.
-- Latest render: `/tmp/opencode/medley-aud1.mp4` (Audiveris score).
-- 1:57 solved; 0 dark measures; remaining known issue is brief speed-cap
-  trail in two very fast runs (max 174 px, p95 22.8 px).
+  tests, alignment 27 tests and sheet 88 tests green; workspace clippy
+  clean.
+- Latest render: `/tmp/opencode/medley-aud3.mp4` (Audiveris score,
+  trailing-decay trim).
+- 1:57 solved; 0 dark measures / 0 dark heads; 3:00 and the final chord
+  are on the playhead. Remaining known issue is brief speed-cap trail in
+  two very fast runs (max 57 px, p95 11.9 px) and a 0.5 s rolled-chord
+  onset nuance at the final chord.
 - Local Audiveris install: `/tmp/opencode/audiveris/opt/audiveris/bin/Audiveris`
   (set `AUDIVERIS_BIN` to it).

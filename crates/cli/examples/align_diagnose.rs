@@ -9,10 +9,11 @@
 
 use std::path::PathBuf;
 
-use scoreline_pdf_input::{TranscribeOptions, pdf_to_notes};
+use scoreline_pdf_input::{pdf_to_notes, TranscribeOptions};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let usage = "usage: align_diagnose <score.pdf> <recording.(mp4|mp3|wav)> [--dpi N] [--cache DIR]";
+    let usage =
+        "usage: align_diagnose <score.pdf> <recording.(mp4|mp3|wav)> [--dpi N] [--cache DIR]";
     let mut args = std::env::args().skip(1);
     let pdf = args.next().ok_or(usage)?;
     let audio = args.next().ok_or(usage)?;
@@ -43,12 +44,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let chroma = scoreline_audio_features::extract_chroma_file(&audio)?;
     let hop = chroma.hop_time;
-    let audible = |frame: &[f32]| frame.iter().any(|value| *value > 0.0);
-    let first = chroma.frames.iter().position(|frame| audible(frame));
-    let last = chroma.frames.iter().rposition(|frame| audible(frame));
+    // Normalized chroma makes even room tone look like a full-energy
+    // frame; the pre-normalization salience is what tells silence and
+    // a decay tail from sounded notes.
+    let peak = chroma.energies.iter().copied().fold(0.0_f32, f32::max);
+    let floor = peak * 0.001;
+    let first = chroma.energies.iter().position(|energy| *energy >= floor);
+    let last = chroma.energies.iter().rposition(|energy| *energy >= floor);
     match (first, last) {
         (Some(first), Some(last)) => println!(
-            "recording: {:.1}s total, music spans {:.1}s–{:.1}s (silence before/after: {:.1}s/{:.1}s)",
+            "recording: {:.1}s total, audible spans {:.1}s–{:.1}s (silence before/after: {:.1}s/{:.1}s)",
             chroma.audio_duration,
             first as f64 * hop,
             last as f64 * hop,
@@ -141,13 +146,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     peaks.dedup();
     let near_peak = |time: f64| {
         let frame = (time / hop) as usize;
-        peaks.iter()
+        peaks
+            .iter()
             .any(|&peak| (peak.abs_diff(frame) as f64) * hop <= 0.15)
     };
     let attack = |fraction: f64| {
         let onsets = timeline.iter().step_by(3);
         let hits = onsets
-            .map(|note| near_peak(if fraction > 0.5 { note.audio_start } else { note.score_start }) as usize)
+            .map(|note| {
+                near_peak(if fraction > 0.5 {
+                    note.audio_start
+                } else {
+                    note.score_start
+                }) as usize
+            })
             .sum::<usize>();
         let total = timeline.len().div_ceil(3);
         hits as f64 / total as f64
@@ -191,13 +203,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Sample points: what's actually sounding in the recording vs what
     // the timeline says is sounding. Eyeballable ground truth.
-    let class_names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    let class_names = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
     let active_classes = |time: f64| {
         let frame = ((time / hop) as usize).min(chroma.frames.len() - 1);
-        let max = chroma.frames[frame]
-            .iter()
-            .copied()
-            .fold(0.0_f32, f32::max);
+        let max = chroma.frames[frame].iter().copied().fold(0.0_f32, f32::max);
         let mut classes: Vec<&str> = chroma.frames[frame]
             .iter()
             .enumerate()

@@ -91,6 +91,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 b.measure, b.band, b.x0, b.x1, b.score_start, b.score_end
             );
         }
+        for run in &layer.strip().measure_runs {
+            if run.x1 > 29000.0 {
+                println!(
+                    "run measure {} system {} x {:.1}..{:.1}",
+                    run.measure, run.system, run.x0, run.x1
+                );
+            }
+        }
         return Ok(());
     }
 
