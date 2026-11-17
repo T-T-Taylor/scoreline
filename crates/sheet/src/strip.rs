@@ -987,12 +987,23 @@ pub fn build_strip_with(
                         1 => 1,
                         _ => count,
                     };
+                // Every real measure owns at least one box when there are
+                // enough boxes to go around. Without this lower bound the
+                // width cost dropped a narrow pickup measure and gave its
+                // box to the following bar: every box then sat one
+                // measure ahead of its notes, and the first bar was
+                // stretched to a full width.
+                let min_taken = usize::from(count >= spans.len());
                 for t in 0..=count {
                     let base = dp[i][t];
                     if !base.is_finite() {
                         continue;
                     }
-                    for taken in 0..=(count - t).min(cap) {
+                    let upper = (count - t).min(cap);
+                    if min_taken > upper {
+                        continue;
+                    }
+                    for taken in min_taken..=upper {
                         let actual = prefix[t + taken] - prefix[t];
                         let cost = base
                             + (taken as f64 - bars as f64).abs() as f32 * COUNT_COST

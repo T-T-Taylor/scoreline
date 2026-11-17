@@ -26,6 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut fps = 30.0_f64;
     let mut dump_knots = false;
     let mut dump_dark_heads = false;
+    let mut dump_boxes = false;
     let mut omr = OmrBackend::Oemer;
     let rest: Vec<String> = args.collect();
     let mut i = 0;
@@ -49,6 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--dump-knots" => dump_knots = true,
             "--dark-heads" => dump_dark_heads = true,
+            "--dump-boxes" => dump_boxes = true,
             "--omr" => {
                 omr = match rest[i + 1].as_str() {
                     "oemer" => OmrBackend::Oemer,
@@ -78,6 +80,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if dump_knots {
         for knot in layer.scroll_knots() {
             println!("{:.6} {:.3}", knot.time, knot.x);
+        }
+        return Ok(());
+    }
+
+    if dump_boxes {
+        for b in &layer.strip().measures {
+            println!(
+                "measure {} band {} x {:.1}..{:.1} score {:.3}..{:.3}",
+                b.measure, b.band, b.x0, b.x1, b.score_start, b.score_end
+            );
         }
         return Ok(());
     }
