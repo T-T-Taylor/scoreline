@@ -469,6 +469,12 @@ pub fn render_markdown(report: &FeedbackReport) -> String {
     if let Some(recording) = &source.recording {
         out.push_str(&format!("- **Recording:** {}\n", describe_file(recording)));
     }
+    if let Some(render) = &source.render {
+        out.push_str(&format!(
+            "- **Render settings:**\n\n```json\n{}\n```\n",
+            serde_json::to_string_pretty(render).unwrap_or_default()
+        ));
+    }
     if source.project_name.is_none()
         && source.project_id.is_none()
         && source.render_id.is_none()
@@ -636,6 +642,11 @@ mod tests {
         report.source = SourceInfo {
             score: Some(FileInfo::from_name_size("medley.pdf", Some(168_036))),
             recording: Some(FileInfo::from_name_size("Winter 1.mp4", Some(135_956_224))),
+            render: Some(serde_json::json!({
+                "style": "sheet",
+                "preview": false,
+                "opacity": 1.0,
+            })),
             ..SourceInfo::default()
         };
         report.playback = Some(PlaybackSnapshot {
@@ -682,6 +693,8 @@ mod tests {
         assert!(markdown.contains("F4"));
         assert!(markdown.contains("medley.pdf"));
         assert!(markdown.contains("notes"));
+        assert!(markdown.contains("Render settings"));
+        assert!(markdown.contains("\"style\": \"sheet\""));
     }
 
     #[test]

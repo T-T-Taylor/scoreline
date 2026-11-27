@@ -476,10 +476,16 @@ impl FeedbackUi {
                         .hint_text("e.g. the final chord lights half a second late")
                         .desired_width(f32::INFINITY),
                 );
-                ui.label("What did you see?");
+                ui.label(match form.kind {
+                    FeedbackKind::Issue => "What did you see?",
+                    FeedbackKind::FeatureRequest => "What would you like?",
+                });
                 ui.add(
                     egui::TextEdit::multiline(&mut form.description)
-                        .hint_text("What is wrong (or what would you like), and where?")
+                        .hint_text(match form.kind {
+                            FeedbackKind::Issue => "What is wrong, and where?",
+                            FeedbackKind::FeatureRequest => "What would make this better?",
+                        })
                         .desired_rows(6)
                         .desired_width(f32::INFINITY),
                 );
