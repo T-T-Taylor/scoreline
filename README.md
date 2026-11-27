@@ -38,9 +38,10 @@ Svelte + Vite frontend is scaffolded; next is the Tauri shell
 | `crates/sheet` | The sheet-scroll view: staff/barline detection, the page systems re-flowed into one strip, time→x scroll map, per-frame band draw |
 | `crates/preview` | Real-time preview: the aligned overlay playing live over the recording, paced by the audio clock |
 | `crates/export` | Batch export queue: full pipelines as jobs — progress events, cancellation, bounded parallelism |
+| `crates/feedback` | Shared issue/feature report model, Markdown renderer and local JSON/Markdown/PNG bundle store |
 | `crates/cli` | The `scoreline` binary: PDF + recording → aligned, annotated video in one command |
 | `crates/service` | Web backend (Phase 1): axum `api` + render `worker` on Postgres — the multi-tenant path the web app runs on (see `crates/service/README.md`) |
-| `frontend/` | Svelte 5 + Vite GUI: export form + live queue events over the Tauri bridge |
+| `frontend/` | Svelte 5 + Vite web app: projects/assets, render form + live SSE, inline previews, feedback capture/triage |
 | `src-tauri/` | Tauri shell: owns the export queue, bridges it to the frontend over commands + the `export://event` channel |
 
 ## Building
