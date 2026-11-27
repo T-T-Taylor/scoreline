@@ -218,9 +218,9 @@ pub struct Screenshot {
 }
 
 impl Screenshot {
-    /// Encodes straight RGBA8 pixels as a PNG attachment. The caller
-    /// supplies the encoded PNG bytes so the feedback crate stays
-    /// independent of an image codec.
+    /// Wraps already-encoded PNG bytes as an attachment. The caller
+    /// encodes so the feedback crate stays independent of an image
+    /// codec (the preview and web app both supply PNG).
     pub fn png(width: u32, height: u32, png_bytes: &[u8]) -> Self {
         Self {
             mime: "image/png".into(),
