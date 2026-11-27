@@ -192,6 +192,45 @@ Do not chase cosmetic polish until 1–3 are measurably fixed.
   painted by a chord-mate's highlight. (`scroll_probe --dark-heads`.)
   This is the direct check for “all printed notes are played and lit.”
 
+## Review feedback + hosted preview (2026-11-27)
+
+The review loop is now a first-class part of both GUIs, built on one
+transport-agnostic report model:
+
+- `crates/feedback` — `FeedbackReport` (JSON, schema 1), Markdown
+  renderer and a directory-backed `LocalReportStore`. A bundle is
+  `report.json` + `report.md` + `screenshot.png`.
+- Native preview (`crates/preview`) — shared `Playback` pause switch
+  gates the cpal callback, the silent ticker and the frame loop, so the
+  frozen frame and the clock agree. Space pauses; I/R open issue and
+  feature forms. A report records the frame time, paper x, active notes
+  with measures, look settings, alignment/score diagnostics and the PNG.
+  `SCORELINE_FEEDBACK_URL`/`_TOKEN` optionally POST the same JSON to the
+  hosted API.
+- Hosted service (`crates/service`) — `feedback` table + `/api/feedback`
+  (create/list/detail/status) and report/Markdown/PNG downloads, all
+  tenant-scoped. Bundles live under `feedback/<id>/` in object storage.
+- Hosted web app (`frontend/`) — completed renders play inline; **flag
+  issue** pauses at the current frame, captures it to PNG and posts the
+  report; **Request a feature** posts the same shape. Reports are listed
+  per project with links and triage status.
+- Preview renders are now genuinely cheap: `ExportJob.preview` downscales
+  the decoder (854×480 box) and encodes `ultrafast`/CRF 28, while the
+  worker keeps OMR/alignment identical to delivery. `VideoDecoder::open_scaled`
+  sizes its swscale target correctly and has a fixture test.
+
+## Full-book stress test (2026-11-27)
+
+The 40-page `Easier-Christmas-Piano-JASON-TONIOLI-Full-Book-RegSize2025.pdf`
+opens with a cover, contents and prose pages that have no staves.
+Audiveris reports `No regularly spaced lines found` and exits nonzero on
+those; the pipeline now treats that specific failure as an empty page
+(cached as a valid MusicXML document with one empty part), so the music
+pages after the front matter still transcribe. Other Audiveris failures
+still abort — silently dropping a music page would lose notes/measures.
+The `align_diagnose` example now accepts `--omr auto|oemer|audiveris`, so
+the stress run uses the same engine selection as the CLI.
+
 ## Remaining work
 
 - The final chord lights at 194.987 s while the rolled chord's first

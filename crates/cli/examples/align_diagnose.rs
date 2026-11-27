@@ -9,11 +9,13 @@
 
 use std::path::PathBuf;
 
-use scoreline_pdf_input::{pdf_to_notes, TranscribeOptions};
+use scoreline_pdf_input::{
+    audiveris_command, default_omr_backend, pdf_to_notes, OmrBackend, TranscribeOptions,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let usage =
-        "usage: align_diagnose <score.pdf> <recording.(mp4|mp3|wav)> [--dpi N] [--cache DIR]";
+    let usage = "usage: align_diagnose <score.pdf> <recording.(mp4|mp3|wav)> \
+                 [--dpi N] [--cache DIR] [--omr auto|oemer|audiveris]";
     let mut args = std::env::args().skip(1);
     let pdf = args.next().ok_or(usage)?;
     let audio = args.next().ok_or(usage)?;
@@ -31,6 +33,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 options.cache_dir = Some(PathBuf::from(
                     rest.get(index + 1).ok_or("--cache needs a value")?,
                 ));
+                index += 1;
+            }
+            "--omr" => {
+                options.omr = match rest.get(index + 1).ok_or("--omr needs a value")?.as_str() {
+                    "auto" => default_omr_backend(),
+                    "oemer" => OmrBackend::Oemer,
+                    "audiveris" => OmrBackend::Audiveris(audiveris_command()),
+                    other => {
+                        return Err(
+                            format!("--omr must be auto, oemer or audiveris, got {other}").into(),
+                        )
+                    }
+                };
                 index += 1;
             }
             other => return Err(format!("unknown flag: {other}").into()),

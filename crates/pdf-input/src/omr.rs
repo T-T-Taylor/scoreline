@@ -116,6 +116,18 @@ pub fn transcribe_page(
         .ok_or(PdfInputError::OmerNoOutput { page })
 }
 
+/// A valid MusicXML document with one empty part and no measures —
+/// what a non-music page contributes to the merged score.
+const EMPTY_PAGE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 4.0 Partwise//EN" "http://www.musicxml.org/dtds/partwise.dtd">
+<score-partwise version="4.0">
+  <part-list>
+    <score-part id="P1"><part-name>Music</part-name></score-part>
+  </part-list>
+  <part id="P1"></part>
+</score-partwise>
+"#;
+
 /// Transcribes one page image with Audiveris:
 /// `Audiveris -batch -export -output <dir> <image>`.
 ///
@@ -150,12 +162,32 @@ pub fn transcribe_page_audiveris(
             ))
         })?;
     if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
+        // Front matter (covers, contents, prose) has no staves, and
+        // Audiveris reports that as a failed scale step. A book's
+        // non-music pages are not a transcription failure: cache an
+        // empty score for the page and keep going. Any other failure
+        // still aborts — silently dropping a music page would lose
+        // notes and measures.
+        if stdout.contains("No regularly spaced lines found")
+            || stdout.contains("flagged as invalid")
+        {
+            let xml_path = scratch.join(format!("audiveris-page-{}-empty.xml", page + 1));
+            std::fs::write(&xml_path, EMPTY_PAGE_XML).map_err(|error| {
+                PdfInputError::OmerFailed {
+                    page,
+                    message: format!("can't write the empty-page transcript: {error}"),
+                }
+            })?;
+            return Ok(xml_path);
+        }
         let tail = stderr
             .lines()
-            .next_back()
-            .unwrap_or("no stderr output")
-            .to_string();
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .or_else(|| stdout.lines().rev().find(|line| !line.trim().is_empty()))
+            .unwrap_or("no output");
         return Err(PdfInputError::OmerFailed {
             page,
             message: format!("Audiveris: {tail}"),
@@ -225,6 +257,14 @@ fn read_score_xml(archive: &Path) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn the_empty_page_transcript_parses_to_nothing() {
+        let parsed = crate::musicxml::parse_musicxml(EMPTY_PAGE_XML).expect("empty page parses");
+        assert!(parsed.notes.is_empty());
+        assert!(parsed.sheet.is_empty());
+        assert!(parsed.measures.is_empty());
+    }
 
     #[test]
     fn the_score_xml_is_unpacked_from_an_mxl() {
