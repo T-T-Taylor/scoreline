@@ -783,9 +783,14 @@ impl WindowState {
             .take()
             .expect("the window state owns its feedback session");
         let feedback_status = feedback.status_text().map(str::to_owned);
+        // While a report form is open the look panel is hidden: its
+        // widgets (and the pause button) would otherwise change the
+        // frozen frame's settings or restart playback underneath the
+        // report being written.
+        let form_open = feedback.is_open();
         let mut action = PanelAction::None;
         let output = self.egui_ctx.run_ui(raw_input, |ui| {
-            if show_panel {
+            if show_panel && !form_open {
                 action = controls_panel(
                     ui,
                     &controls,

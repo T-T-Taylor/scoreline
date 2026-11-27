@@ -312,11 +312,13 @@
     if (!ctx) return null;
     try {
       ctx.drawImage(video, 0, 0);
+      const data = canvas.toDataURL("image/png").split(",", 2)[1];
+      return { mime: "image/png", width: canvas.width, height: canvas.height, data_base64: data };
     } catch {
+      // Tainted canvas or no decoded frame yet; the report still files
+      // without a screenshot.
       return null;
     }
-    const data = canvas.toDataURL("image/png").split(",", 2)[1];
-    return { mime: "image/png", width: canvas.width, height: canvas.height, data_base64: data };
   }
 
   function renderVideo(renderId: string): HTMLVideoElement | null {
