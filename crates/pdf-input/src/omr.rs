@@ -170,9 +170,7 @@ pub fn transcribe_page_audiveris(
         // empty score for the page and keep going. Any other failure
         // still aborts — silently dropping a music page would lose
         // notes and measures.
-        if stdout.contains("No regularly spaced lines found")
-            || stdout.contains("flagged as invalid")
-        {
+        if stdout.contains("No regularly spaced lines found") {
             let xml_path = scratch.join(format!("audiveris-page-{}-empty.xml", page + 1));
             std::fs::write(&xml_path, EMPTY_PAGE_XML).map_err(|error| {
                 PdfInputError::OmerFailed {
