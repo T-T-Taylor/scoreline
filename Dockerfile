@@ -34,10 +34,11 @@ COPY crates/video-io/Cargo.toml crates/video-io/
 COPY crates/compositing/Cargo.toml crates/compositing/
 COPY crates/sheet/Cargo.toml crates/sheet/
 COPY crates/export/Cargo.toml crates/export/
+COPY crates/feedback/Cargo.toml crates/feedback/
 COPY crates/service/Cargo.toml crates/service/
 # dummy lib.rs so the manifest-only build resolves
-RUN mkdir -p crates/{core,midi-input,audio-features,pdf-input,alignment,render,video-io,compositing,sheet,export,service}/src \
-    && for c in core midi-input audio-features pdf-input alignment render video-io compositing sheet export service; do \
+RUN mkdir -p crates/{core,midi-input,audio-features,pdf-input,alignment,render,video-io,compositing,sheet,export,feedback,service}/src \
+    && for c in core midi-input audio-features pdf-input alignment render video-io compositing sheet export feedback service; do \
          echo "" > crates/$c/src/lib.rs; \
        done \
     && echo 'fn main() {}' > crates/service/src/main.rs \
