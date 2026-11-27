@@ -12,7 +12,9 @@ serves the built Svelte app when `SCORELINE_STATIC_DIR` is set. The Phase-1
 `local` tenant. GHL endpoints (`chooselocation`, token exchange, userinfo)
 have been verified live against `services.leadconnectorhq.com` / the
 marketplace host — the flow is dormant until `GHL_CLIENT_ID`/`GHL_CLIENT_SECRET`
-exist. Still ahead: presigned uploads/S3, and server-rendered/live previews.
+exist. Quick preview renders (480p draft of a short window) are part of
+the render queue. Still ahead: presigned uploads/S3 and a true live
+stream.
 
 ## Running locally
 
@@ -75,8 +77,9 @@ Two authenticators, both resolving to a tenant:
 
 - **Session cookie** — `scoreline_session` (httpOnly, SameSite=Lax, 30-day
   JWT). Issued by dev login or the GHL callback.
-- **`X-Api-Key`** — Phase-1 fallback for tooling, scoped to the `local`
-  tenant.
+- **`X-Api-Key` / `Authorization: Bearer`** — Phase-1 fallback for
+  tooling and the native preview's feedback upload, scoped to the
+  `local` tenant.
 
 `/health` and `/api/auth/*` are public; everything else requires one of the
 two.
@@ -94,14 +97,30 @@ GET   /api/projects/{p}/assets              → [asset]
 GET   /api/assets/{id}/file                 → bytes
 POST  /api/projects/{p}/renders             { score_asset_id, recording_asset_id,
                                               style: "sheet"|"falling", theme?, band?,
-                                              start_sec?, end_sec?, opacity? } → render
+                                              start_sec?, end_sec?, opacity?,
+                                              preview? } → render
 GET   /api/projects/{p}/renders             → [render]
 GET   /api/projects/{p}/renders/{r}         → render (status, progress_json, error, result_key)
 POST  /api/projects/{p}/renders/{r}/cancel  → render (status: cancelling)
 GET   /api/projects/{p}/renders/{r}/events  → SSE: event "progress" (Progress JSON),
                                               event "status" (final render), then close
 GET   /api/projects/{p}/renders/{r}/output  → annotated MP4 (when completed)
+
+POST  /api/feedback                         { FeedbackReport } → feedback row
+GET   /api/feedback?project_id=&kind=       → [feedback row]
+GET   /api/feedback/{id}                    → { row, report }
+POST  /api/feedback/{id}/status             { status: open|reviewed|planned|declined }
+GET   /api/feedback/{id}/report             → report.json
+GET   /api/feedback/{id}/markdown           → report.md
+GET   /api/feedback/{id}/screenshot         → screenshot.png (when attached)
 ```
+
+Feedback rows are tenant-scoped and live in `feedback`, with the full
+bundle under `feedback/<id>/` on the shared volume. The desktop preview
+posts the same `FeedbackReport` JSON (with a bearer API key); the web app
+posts from the browser session. `preview: true` asks for a 480p
+`ultrafast` draft — the worker still runs the same OMR and alignment, so
+progress events are indistinguishable.
 
 Every project/asset/render query is scoped by the authenticated tenant —
 foreign rows read as 404, never as a leak.
