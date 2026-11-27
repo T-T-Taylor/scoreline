@@ -327,10 +327,12 @@
 
   function openIssue(render: Render) {
     const video = renderVideo(render.id);
+    const resumeAfter = video ? !video.paused : false;
+    // Pause before reading the clock: the timestamp and captured frame
+    // must be the same instant, not one frame apart.
+    video?.pause();
     const time = video?.currentTime ?? 0;
     const duration = video && Number.isFinite(video.duration) ? video.duration : null;
-    const resumeAfter = video ? !video.paused : false;
-    video?.pause();
     feedbackForm = {
       kind: "issue",
       title: "",
