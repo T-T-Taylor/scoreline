@@ -579,11 +579,6 @@ async fn create_feedback(
     if report.title.trim().is_empty() {
         return Err(ApiError::BadRequest("a feedback title is required".into()));
     }
-    if report.description.trim().is_empty() {
-        return Err(ApiError::BadRequest(
-            "a feedback description is required".into(),
-        ));
-    }
     if report.title.len() > 500 || report.description.len() > MAX_FEEDBACK_TEXT {
         return Err(ApiError::BadRequest("feedback text is too long".into()));
     }
