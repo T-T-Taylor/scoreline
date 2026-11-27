@@ -705,6 +705,11 @@ mod tests {
             "\"feature\""
         );
         assert_eq!(FeedbackKind::FeatureRequest.as_str(), "feature");
+        assert_eq!(
+            serde_json::from_str::<FeedbackKind>("\"feature\"").unwrap(),
+            FeedbackKind::FeatureRequest,
+            "the hosted API and web client send 'feature'"
+        );
     }
 
     #[test]
