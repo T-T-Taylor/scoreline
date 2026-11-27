@@ -19,9 +19,11 @@ horizontal strip scrolling right-to-left under a fixed playhead, with
 sounding notes' ink recolored live (that is now the default `scoreline`
 output; `--style falling` opts back into the waterfall). Batch export
 jobs (score + recording pairs on worker threads, with progress events
-and cancellation) live in the export queue, ready for the GUI. The
-Svelte + Vite frontend is scaffolded; next is the Tauri shell
-(`src-tauri/`) that drives the workspace crates.
+and cancellation) live in the export queue. The product client is the
+hosted web app (`crates/service` + `frontend/`): projects and assets,
+queued renders, live progress, inline playback and feedback triage.
+The CLI and the diagnostic examples remain the local development and
+verification path.
 
 ## Repository layout
 
@@ -36,13 +38,11 @@ Svelte + Vite frontend is scaffolded; next is the Tauri shell
 | `crates/video-io` | FFmpeg decode/encode: video frames in as RGBA8, composited video out with the original audio passed through |
 | `crates/compositing` | Export pipeline: decode → overlay (falling notes on the GPU, sheet band on the CPU) → blend → encode, source audio passed through |
 | `crates/sheet` | The sheet-scroll view: staff/barline detection, the page systems re-flowed into one strip, time→x scroll map, per-frame band draw |
-| `crates/preview` | Real-time preview: the aligned overlay playing live over the recording, paced by the audio clock |
 | `crates/export` | Batch export queue: full pipelines as jobs — progress events, cancellation, bounded parallelism |
 | `crates/feedback` | Shared issue/feature report model, Markdown renderer and local JSON/Markdown/PNG bundle store |
 | `crates/cli` | The `scoreline` binary: PDF + recording → aligned, annotated video in one command |
 | `crates/service` | Web backend (Phase 1): axum `api` + render `worker` on Postgres — the multi-tenant path the web app runs on (see `crates/service/README.md`) |
 | `frontend/` | Svelte 5 + Vite web app: projects/assets, render form + live SSE, inline previews, feedback capture/triage |
-| `src-tauri/` | Tauri shell: owns the export queue, bridges it to the frontend over commands + the `export://event` channel |
 
 ## Building
 
@@ -71,7 +71,7 @@ $ scoreline score.pdf performance.mp4 --out annotated.mp4
 band scrolls through the alignment's warp path, so it tracks the
 artist's rubato rather than a constant speed, and it needs no GPU —
 the sheet path draws on the CPU (`SheetLayer::draw`), the same function
-the real-time preview calls. The preview example shares the flag
+the export pipeline calls. The CLI shares the flag
 (`--style sheet|falling`, default sheet).
 
 How the strip is built (`crates/sheet`):
@@ -165,7 +165,7 @@ wrote frame.ppm (1280×720)
 ```
 
 The example uses an identity timeline (score time = audio time); real
-previews pass an aligned timeline from Step 4 into the very same
+renders pass an aligned timeline from Step 4 into the very same
 `StyleContext → falling_quads → Renderer::paint_rgba` path.
 
 ## Trying video decode/encode
@@ -339,73 +339,20 @@ older onnxruntime wheels don't exist for 3.13. On this dev machine the
 working combo lives in `~/.venvs/omr` (Python 3.11 + onnxruntime 1.15.1,
 numpy < 2).
 
-## Trying the preview
+## Reviewing renders
 
-`crates/preview` plays the aligned overlay **live** instead of
-re-encoding: the audio track is the master clock (the device callback
-counts delivered samples, and media time is simply
-`samples / device_rate` — rate mismatches are a stateless linear
-resampler on the producer side), video frames present as the clock
-reaches them, and without audio or display hardware the same story
-degrades silently/nonzero-exit rather than crashing:
+The hosted web app is the review surface. A project page plays
+completed renders inline; **Flag issue** pauses the player at the
+current frame, captures that frame as PNG and posts `/api/feedback`,
+and **Request a feature** files the same report shape without a
+playback snapshot. Reports are listed per project with their Markdown
+and screenshot, and can be triaged `open`/`reviewed`/`planned`/`declined`.
 
-```console
-$ export SCORELINE_PDFIUM_LIB="$PWD/testdata/lib/libpdfium.so"
-$ export PATH="$HOME/.venvs/omr/bin:$PATH"   # oemer, for a cold OMR cache
-$ cargo run -p scoreline-preview --example preview -- \
-    score.pdf performance.mp4
-[1/4] transcribing sheet music (cold OMR cache: minutes per page)…
-      596 notes
-[2/4] extracting audio features…
-[3/4] aligning score to recording…
-      overall confidence 0.40
-      building the sheet band (strip + scroll map)…
-
-[4/4] opening the preview window (close it to stop)…
-```
-
-Same OMR cache and options as the CLI (`--style sheet|falling`,
-`--dpi`, `--cache`, `--no-cache`). Architecture notes, since they lock
-the later GUI in:
-
-* the pure, unit-tested sync core is `Clock` (sample-accurate playback
-  clock), `SampleRing` (SPSC ring, underrun = silence while the clock
-  keeps flowing), and `resample_at` (rate mismatch handled by the
-  producer);
-* audio out is cpal; no device → the same clock is advanced by a wall
-  ticker and the preview plays silent;
-* the window is pinned to the video's pixel size (no rescaling), frames
-  ship as RGBA over a bounded mpsc, uploaded via `queue.write_texture`;
-  pacing stays on the player thread so the window never blocks on audio.
-
-The headless failure mode on a display-less machine is a clean error —
-`Present("can't open a display: …")` — after the alignment completes,
-which is how CI can assert the whole chain minus the window itself.
-
-### Reviewing a preview
-
-The preview is also the review surface. **Space** freezes/resumes,
-**I** opens an issue report, and **R** opens a feature request (the
-look panel has the same buttons). Opening a form freezes playback, so
-the timestamp, the notes sounding, the paper column and the screenshot
-all describe the same frame; saving resumes only if the reviewer had
-not paused manually.
-
-A report is written as a local bundle — `report.json`, `report.md` and
-`screenshot.png` — under `SCORELINE_FEEDBACK_DIR`, or the per-user data
-directory (`~/.local/share/scoreline/feedback` on Linux). The JSON is
-the same `scoreline-feedback` shape the hosted app posts: source files,
-render/look settings, active notes with measures, alignment diagnostics,
-contact and the frozen PNG. Set `SCORELINE_FEEDBACK_URL` (and optionally
-`SCORELINE_FEEDBACK_TOKEN`) to also POST it to a hosted API; a failed
-upload never loses the local copy.
-
-The hosted web app's project page plays completed renders inline. Its
-**flag issue** button freezes the player, captures the current frame and
-time, and posts the same report to `/api/feedback`; **Request a
-feature** files the same shape without a playback snapshot. Reports are
-listed per project with their Markdown and screenshot, and can be
-triaged `open`/`reviewed`/`planned`/`declined`.
+The shared report model lives in `crates/feedback` (JSON schema 1,
+Markdown renderer, local bundle store); the API persists the JSON and
+the `report.json` / `report.md` / `screenshot.png` bundle under
+`feedback/<id>/`. See `crates/service/README.md` for running the stack
+locally.
 
 ## Conventions
 

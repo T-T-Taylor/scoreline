@@ -194,19 +194,12 @@ Do not chase cosmetic polish until 1–3 are measurably fixed.
 
 ## Review feedback + hosted preview (2026-11-27)
 
-The review loop is now a first-class part of both GUIs, built on one
+The review loop is part of the hosted product client, built on one
 transport-agnostic report model:
 
 - `crates/feedback` — `FeedbackReport` (JSON, schema 1), Markdown
   renderer and a directory-backed `LocalReportStore`. A bundle is
   `report.json` + `report.md` + `screenshot.png`.
-- Native preview (`crates/preview`) — shared `Playback` pause switch
-  gates the cpal callback, the silent ticker and the frame loop, so the
-  frozen frame and the clock agree. Space pauses; I/R open issue and
-  feature forms. A report records the frame time, paper x, active notes
-  with measures, look settings, alignment/score diagnostics and the PNG.
-  `SCORELINE_FEEDBACK_URL`/`_TOKEN` optionally POST the same JSON to the
-  hosted API.
 - Hosted service (`crates/service`) — `feedback` table + `/api/feedback`
   (create/list/detail/status) and report/Markdown/PNG downloads, all
   tenant-scoped. Bundles live under `feedback/<id>/` in object storage.
@@ -218,6 +211,14 @@ transport-agnostic report model:
   the decoder (854×480 box) and encodes `ultrafast`/CRF 28, while the
   worker keeps OMR/alignment identical to delivery. `VideoDecoder::open_scaled`
   sizes its swscale target correctly and has a fixture test.
+
+**Removed (2026-11-27):** `crates/preview` and `src-tauri`. The native
+preview took CLI paths only and was never used for review; the Tauri
+shell loaded the same Svelte app but had no local API behind it and its
+`invoke` bridge was already superseded by `/api`. Both duplicated the
+hosted client without adding uploads. The hosted web app is the only
+product client and the target for end-to-end/product testing; the
+`crates/feedback` model and bearer-key upload path stay for tooling.
 
 ## Full-book stress test (2026-11-27)
 

@@ -1,8 +1,8 @@
 # scoreline-service
 
 The web backend: an axum HTTP API (`api`) and a render worker (`worker`)
-sharing one Postgres data model. Both run the same pipeline the desktop
-CLI drives (via `scoreline-export::run_job`).
+sharing one Postgres data model. Both run the same pipeline the
+`scoreline` CLI drives (via `scoreline-export::run_job`).
 
 **Phase 2 status:** browsers sign in with their GoHighLevel account (GHL
 Marketplace OAuth) or the env-gated dev login; sessions are httpOnly JWT
@@ -78,8 +78,7 @@ Two authenticators, both resolving to a tenant:
 - **Session cookie** — `scoreline_session` (httpOnly, SameSite=Lax, 30-day
   JWT). Issued by dev login or the GHL callback.
 - **`X-Api-Key` / `Authorization: Bearer`** — Phase-1 fallback for
-  tooling and the native preview's feedback upload, scoped to the
-  `local` tenant.
+  tooling and external feedback clients, scoped to the `local` tenant.
 
 `/health` and `/api/auth/*` are public; everything else requires one of the
 two.
@@ -116,8 +115,8 @@ GET   /api/feedback/{id}/screenshot         → screenshot.png (when attached)
 ```
 
 Feedback rows are tenant-scoped and live in `feedback`, with the full
-bundle under `feedback/<id>/` on the shared volume. The desktop preview
-posts the same `FeedbackReport` JSON (with a bearer API key); the web app
+bundle under `feedback/<id>/` on the shared volume. External clients
+post the same `FeedbackReport` JSON with a bearer API key; the web app
 posts from the browser session. `preview: true` asks for a 480p
 `ultrafast` draft — the worker still runs the same OMR and alignment, so
 progress events are indistinguishable.
@@ -171,6 +170,6 @@ shared volume ─ assets/ (uploads) · outputs/ · cache/omr (warm OMR cache)
 - Storage is behind `storage::Storage` — the MinIO/S3 implementation and
   presigned uploads slot in there.
 - The OMR cache lives in the shared volume (`cache/omr`), content-keyed
-  per score+DPI just like the desktop's `~/.cache/scoreline/omr` — a
+  per score+DPI just like the CLI's `~/.cache/scoreline/omr` — a
   score transcribed once never pays the minutes-per-page oemer cost
   again.

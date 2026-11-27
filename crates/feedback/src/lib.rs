@@ -1,10 +1,10 @@
 //! Structured feedback shared by every Scoreline surface.
 //!
-//! The preview window and the hosted web app both let a reviewer stop
-//! playback and flag what they saw. The same report shape is written
-//! locally (a JSON file plus a human-readable Markdown summary and a
-//! screenshot) and posted to the hosted API, so a report made in either
-//! place carries the information needed to reproduce it:
+//! The hosted web app lets a reviewer stop playback and flag what they
+//! saw. The same report shape can be written locally (a JSON file plus a
+//! human-readable Markdown summary and a screenshot) and posted to the
+//! hosted API, so a report made either way carries the information
+//! needed to reproduce it:
 //!
 //! * what the reviewer saw and where (title, description, contact);
 //! * which score/recording/render and playback instant it happened at;
@@ -13,9 +13,10 @@
 //! * an optional PNG of the frozen frame.
 //!
 //! The crate is deliberately free of GUI, HTTP and filesystem-layout
-//! assumptions: [`LocalReportStore`] is the desktop default, while the
-//! hosted service stores the same [`FeedbackReport`] through its own
-//! object storage and database. Both paths render the same Markdown.
+//! assumptions: [`LocalReportStore`] writes local bundles for tooling,
+//! while the hosted service stores the same [`FeedbackReport`] through
+//! its own object storage and database. Both paths render the same
+//! Markdown.
 
 use std::fmt;
 use std::fs;
@@ -323,9 +324,9 @@ pub struct StoredReport {
     pub screenshot: Option<PathBuf>,
 }
 
-/// A directory-backed report store — the desktop/CLI default. The
-/// hosted service uses the same report shape but writes through its
-/// object storage instead.
+/// A directory-backed report store for local tooling and offline
+/// bundles. The hosted service uses the same report shape but writes
+/// through its object storage instead.
 #[derive(Debug, Clone)]
 pub struct LocalReportStore {
     root: PathBuf,
