@@ -33,13 +33,14 @@
 //! surface is created in the window-handle-only [`wgpu::SurfaceTarget`]
 //! shape.
 
-use std::sync::Arc;
 use std::sync::mpsc::{self, SendError, TryRecvError};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use scoreline_core::{Color, StyleType};
+use scoreline_feedback::{FeedbackKind, Screenshot};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -47,6 +48,8 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::controls::Controls;
+use crate::feedback::{screenshot_from_rgba, FeedbackSession, FeedbackSettings, SessionContext};
+use crate::playback::Playback;
 use crate::player::Preview;
 use crate::PreviewError;
 
@@ -78,6 +81,9 @@ struct PresentedFrame {
     rgba: Vec<u8>,
     size: (u32, u32),
     time: f64,
+    /// The paper's strip coordinate at this frame, when the style has
+    /// one. Feedback reports record it with the frozen frame.
+    paper_x: Option<f32>,
 }
 
 /// The player-side end of the window: implements
@@ -90,11 +96,22 @@ struct FrameSender {
 
 impl crate::player::Presenter for FrameSender {
     fn present(&mut self, rgba: &[u8], size: (u32, u32), time: f64) -> Result<(), PreviewError> {
+        self.present_with_paper(rgba, size, time, None)
+    }
+
+    fn present_with_paper(
+        &mut self,
+        rgba: &[u8],
+        size: (u32, u32),
+        time: f64,
+        paper_x: Option<f32>,
+    ) -> Result<(), PreviewError> {
         self.sender
             .send(PresentedFrame {
                 rgba: rgba.to_vec(),
                 size,
                 time,
+                paper_x,
             })
             .map_err(|SendError(_)| {
                 PreviewError::Present(format!("{WINDOW_CLOSED}: nobody is showing frames"))
@@ -123,6 +140,11 @@ pub fn play(preview: Preview) -> Result<(), PreviewError> {
     // Panel visibility starts with the style whose look it edits.
     let controls = Controls::from_config(&preview.config, preview.uniform_measures);
     let show_panel = preview.config.style == StyleType::Horizontal;
+    let playback = preview.playback.clone();
+    let feedback = FeedbackUi::new(FeedbackSession::new(
+        FeedbackSettings::from_env(),
+        SessionContext::from_preview(&preview),
+    ));
     let mut preview = preview;
     preview.controls = Some(controls.clone());
 
@@ -145,6 +167,8 @@ pub fn play(preview: Preview) -> Result<(), PreviewError> {
         closed: false,
         controls,
         show_panel,
+        playback,
+        feedback: Some(feedback),
     };
     // run_app owns control until the window closes; whatever happened
     // inside is already in `app.verdict` (surface failures included).
@@ -178,11 +202,9 @@ fn video_size(path: &std::path::Path) -> Result<(u32, u32), PreviewError> {
 fn join_player(player: JoinHandle<Result<(), PreviewError>>) -> Result<(), PreviewError> {
     match player.join() {
         Ok(result) => result,
-        Err(panic) => {
-            Err(PreviewError::Present(format!(
-                "the preview player panicked: {panic:?}"
-            )))
-        }
+        Err(panic) => Err(PreviewError::Present(format!(
+            "the preview player panicked: {panic:?}"
+        ))),
     }
 }
 
@@ -196,6 +218,9 @@ struct WindowApp {
     closed: bool,
     controls: Controls,
     show_panel: bool,
+    playback: Playback,
+    /// Taken by `resumed` when the window state is built.
+    feedback: Option<FeedbackUi>,
 }
 
 impl WindowApp {
@@ -211,8 +236,23 @@ impl WindowApp {
 
 impl ApplicationHandler for WindowApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let state = match WindowState::new(event_loop, self.size, &self.controls, self.show_panel)
-        {
+        let Some(feedback) = self.feedback.take() else {
+            self.finish(
+                event_loop,
+                Err(PreviewError::Present(
+                    "the window resumed after its feedback state was already installed".into(),
+                )),
+            );
+            return;
+        };
+        let state = match WindowState::new(
+            event_loop,
+            self.size,
+            &self.controls,
+            self.show_panel,
+            feedback,
+            self.playback.clone(),
+        ) {
             Ok(state) => state,
             Err(error) => {
                 self.finish(event_loop, Err(error));
@@ -240,12 +280,32 @@ impl ApplicationHandler for WindowApp {
         match event {
             WindowEvent::CloseRequested => self.finish(event_loop, Ok(())),
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed
-                    && event.physical_key == PhysicalKey::Code(PANEL_TOGGLE_KEY)
-                    && !response.consumed
-                {
-                    state.show_panel = !state.show_panel;
-                    state.ui_dirty = true;
+                if event.state == ElementState::Pressed && !response.consumed {
+                    match event.physical_key {
+                        PhysicalKey::Code(PANEL_TOGGLE_KEY) => {
+                            state.show_panel = !state.show_panel;
+                            state.ui_dirty = true;
+                        }
+                        // Space pauses/resumes; while a feedback form is
+                        // open its text fields own the keyboard.
+                        PhysicalKey::Code(KeyCode::Space)
+                            if !state.feedback.as_ref().is_some_and(FeedbackUi::is_open) =>
+                        {
+                            state.playback.toggle();
+                            state.ui_dirty = true;
+                        }
+                        PhysicalKey::Code(KeyCode::KeyI)
+                            if !state.feedback.as_ref().is_some_and(FeedbackUi::is_open) =>
+                        {
+                            state.open_feedback(FeedbackKind::Issue);
+                        }
+                        PhysicalKey::Code(KeyCode::KeyR)
+                            if !state.feedback.as_ref().is_some_and(FeedbackUi::is_open) =>
+                        {
+                            state.open_feedback(FeedbackKind::FeatureRequest);
+                        }
+                        _ => {}
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -261,6 +321,225 @@ impl ApplicationHandler for WindowApp {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// What the look panel asked for this frame. The action is applied
+/// after the egui pass, when the panel's borrow of the window state is
+/// over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelAction {
+    None,
+    TogglePause,
+    FlagIssue,
+    FeatureRequest,
+}
+
+/// The feedback form's state. Opening one pauses the preview and
+/// freezes the frame, so the report's timestamp and screenshot describe
+/// the same instant even if the reviewer types for a while.
+struct FeedbackForm {
+    kind: FeedbackKind,
+    title: String,
+    description: String,
+    contact: String,
+    attach_screenshot: bool,
+    screenshot: Option<Screenshot>,
+    /// Whether playback was running when the form opened; saving or
+    /// cancelling resumes only if the reviewer hadn't paused manually.
+    resume_after: bool,
+}
+
+/// The preview's feedback UI: the form, the last submission status,
+/// and the report builder/store shared with the hosted API shape.
+struct FeedbackUi {
+    session: FeedbackSession,
+    form: Option<FeedbackForm>,
+    status: Option<String>,
+}
+
+impl FeedbackUi {
+    fn new(session: FeedbackSession) -> Self {
+        Self {
+            session,
+            form: None,
+            status: None,
+        }
+    }
+
+    fn status_text(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    fn is_open(&self) -> bool {
+        self.form.is_some()
+    }
+
+    /// Opens the form at the frozen frame. The screenshot is encoded
+    /// now, while `frame` is the exact frame the reviewer saw.
+    fn open(
+        &mut self,
+        kind: FeedbackKind,
+        playback: &Playback,
+        time: f64,
+        frame: Option<&PresentedFrame>,
+        need_swap: bool,
+    ) {
+        let resume_after = !playback.is_paused();
+        playback.pause();
+        let screenshot = frame.and_then(|frame| {
+            let mut rgba = frame.rgba.clone();
+            if need_swap {
+                // `last_frame` is upload-ready (BGRA on BGRA
+                // swapchains); the report needs straight RGBA.
+                swap_to_bgra(&mut rgba);
+            }
+            match screenshot_from_rgba(&rgba, frame.size.0, frame.size.1) {
+                Ok(shot) => Some(shot),
+                Err(reason) => {
+                    self.status = Some(format!("could not capture the frame: {reason}"));
+                    None
+                }
+            }
+        });
+        self.form = Some(FeedbackForm {
+            kind,
+            title: String::new(),
+            description: String::new(),
+            contact: String::new(),
+            attach_screenshot: screenshot.is_some(),
+            screenshot,
+            resume_after,
+        });
+        if self
+            .status
+            .as_deref()
+            .is_some_and(|status| status.starts_with("could not"))
+        {
+            // Keep the capture error visible; otherwise clear the last
+            // submission's status for the fresh form.
+        } else {
+            self.status = None;
+        }
+        let _ = time;
+    }
+
+    fn cancel(&mut self, playback: &Playback) {
+        if let Some(form) = self.form.take() {
+            if form.resume_after {
+                playback.resume();
+            }
+        }
+    }
+
+    /// Draws the modal form. Submission happens here; the caller owns
+    /// the frozen frame's time/paper coordinate and look settings.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        time: f64,
+        controls: &Controls,
+        paper_x: Option<f32>,
+        paused: bool,
+        playback: &Playback,
+    ) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        let mut save = false;
+        let mut cancel = false;
+        egui::Window::new(form.kind.title())
+            .collapsible(false)
+            .resizable(true)
+            .default_width(480.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Playback is frozen at {time:.3} s. The report captures this frame, \
+                         the notes sounding here and the look settings."
+                    ))
+                    .weak(),
+                );
+                ui.add_space(4.0);
+                ui.label("Summary");
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.title)
+                        .hint_text("e.g. the final chord lights half a second late")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.label("What did you see?");
+                ui.add(
+                    egui::TextEdit::multiline(&mut form.description)
+                        .hint_text("What is wrong (or what would you like), and where?")
+                        .desired_rows(6)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.label("Contact (optional)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.contact)
+                        .hint_text("email or handle, if you want a reply")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(4.0);
+                if form.screenshot.is_some() {
+                    ui.checkbox(
+                        &mut form.attach_screenshot,
+                        "Attach the frozen frame (screenshot.png)",
+                    );
+                } else {
+                    ui.label(egui::RichText::new("No frame captured for this report.").weak());
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Save report").clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if cancel {
+            self.cancel(playback);
+            return;
+        }
+        if !save {
+            return;
+        }
+        let Some(form) = self.form.take() else {
+            return;
+        };
+        let controls = controls.snapshot();
+        let report = self.session.capture(
+            form.kind,
+            &form.title,
+            &form.description,
+            &form.contact,
+            time,
+            paused,
+            paper_x,
+            &controls,
+            form.attach_screenshot.then_some(form.screenshot).flatten(),
+        );
+        match self.session.submit(&report) {
+            Ok(submission) => {
+                self.status = Some(format!(
+                    "{} — {} — {}",
+                    form.kind.title(),
+                    submission.remote.describe(),
+                    submission.stored.markdown.display()
+                ));
+            }
+            Err(error) => {
+                self.status = Some(format!("could not save the report: {error}"));
+            }
+        }
+        if form.resume_after {
+            playback.resume();
         }
     }
 }
@@ -289,6 +568,8 @@ struct WindowState {
     egui_winit: egui_winit::State,
     egui_renderer: Renderer,
     controls: Controls,
+    feedback: Option<FeedbackUi>,
+    playback: Playback,
 }
 
 impl WindowState {
@@ -297,6 +578,8 @@ impl WindowState {
         size: (u32, u32),
         controls: &Controls,
         show_panel: bool,
+        feedback: FeedbackUi,
+        playback: Playback,
     ) -> Result<Self, PreviewError> {
         let attributes = Window::default_attributes()
             .with_title("scoreline preview")
@@ -314,9 +597,9 @@ impl WindowState {
             Box::new(event_loop.owned_display_handle()),
         ));
         let surface = instance
-            .create_surface(wgpu::SurfaceTarget::from_window_without_display(Arc::clone(
-                &window,
-            )))
+            .create_surface(wgpu::SurfaceTarget::from_window_without_display(
+                Arc::clone(&window),
+            ))
             .map_err(|error| PreviewError::Present(format!("can't create surface: {error}")))?;
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
@@ -383,6 +666,8 @@ impl WindowState {
             egui_winit,
             egui_renderer,
             controls: controls.clone(),
+            feedback: Some(feedback),
+            playback,
         })
     }
 
@@ -407,6 +692,7 @@ impl WindowState {
                     rgba,
                     size: frame.size,
                     time: frame.time,
+                    paper_x: frame.paper_x,
                 });
             }
             Err(TryRecvError::Empty) => {
@@ -467,18 +753,66 @@ impl WindowState {
         Ok(())
     }
 
+    /// Opens the feedback form at the currently frozen frame. Called
+    /// from the panel button and the I/R shortcuts.
+    fn open_feedback(&mut self, kind: FeedbackKind) {
+        let time = self.last_frame.as_ref().map_or(0.0, |frame| frame.time);
+        if let Some(feedback) = self.feedback.as_mut() {
+            feedback.open(
+                kind,
+                &self.playback,
+                time,
+                self.last_frame.as_ref(),
+                self.frame_need_swap,
+            );
+        }
+        self.ui_dirty = true;
+    }
+
     /// Runs the egui panel and paints it onto `texture`'s view — after
     /// the video frame went in, before the present.
     fn draw_ui(&mut self, texture: &wgpu::SurfaceTexture) {
         let raw_input = self.egui_winit.take_egui_input(&self.window);
         let controls = self.controls.clone();
         let show_panel = self.show_panel;
+        let playback = self.playback.clone();
         let frame_time = self.last_frame.as_ref().map_or(0.0, |frame| frame.time);
+        let paper_x = self.last_frame.as_ref().and_then(|frame| frame.paper_x);
+        let mut feedback = self
+            .feedback
+            .take()
+            .expect("the window state owns its feedback session");
+        let feedback_status = feedback.status_text().map(str::to_owned);
+        let mut action = PanelAction::None;
         let output = self.egui_ctx.run_ui(raw_input, |ui| {
             if show_panel {
-                controls_panel(ui, &controls, frame_time);
+                action = controls_panel(
+                    ui,
+                    &controls,
+                    frame_time,
+                    &playback,
+                    feedback_status.as_deref(),
+                );
             }
+            feedback.draw_dialog(
+                ui.ctx(),
+                frame_time,
+                &controls,
+                paper_x,
+                playback.is_paused(),
+                &playback,
+            );
         });
+        self.feedback = Some(feedback);
+        match action {
+            PanelAction::None => {}
+            PanelAction::TogglePause => {
+                self.playback.toggle();
+                self.ui_dirty = true;
+            }
+            PanelAction::FlagIssue => self.open_feedback(FeedbackKind::Issue),
+            PanelAction::FeatureRequest => self.open_feedback(FeedbackKind::FeatureRequest),
+        }
         self.egui_winit
             .handle_platform_output(&self.window, output.platform_output);
         for (id, deltas) in &output.textures_delta.set {
@@ -537,7 +871,14 @@ impl WindowState {
 /// Widgets edit a local [`ControlsState`]; anything changed commits
 /// through [`Controls::edit`], and the player picks it up on its next
 /// frame (uniform measures takes a strip rebuild, a second or two).
-fn controls_panel(ui: &mut egui::Ui, controls: &Controls, frame_time: f64) {
+fn controls_panel(
+    ui: &mut egui::Ui,
+    controls: &Controls,
+    frame_time: f64,
+    playback: &Playback,
+    feedback_status: Option<&str>,
+) -> PanelAction {
+    let mut action = PanelAction::None;
     egui::Panel::left("look")
         .resizable(false)
         .show(ui, |ui| {
@@ -654,8 +995,43 @@ fn controls_panel(ui: &mut egui::Ui, controls: &Controls, frame_time: f64) {
             }
 
             ui.separator();
-            ui.label(egui::RichText::new("H hides this panel").weak().small());
+            let pause_label = if playback.is_paused() {
+                "▶ resume"
+            } else {
+                "⏸ pause"
+            };
+            if ui
+                .add_sized([180.0, 26.0], egui::Button::new(pause_label))
+                .clicked()
+            {
+                action = PanelAction::TogglePause;
+            }
+            if ui
+                .add_sized([180.0, 26.0], egui::Button::new("stop & flag issue"))
+                .on_hover_text("freeze the preview here and file a report (I)")
+                .clicked()
+            {
+                action = PanelAction::FlagIssue;
+            }
+            if ui
+                .add_sized([180.0, 26.0], egui::Button::new("request a feature"))
+                .on_hover_text("tell us what would make this better (R)")
+                .clicked()
+            {
+                action = PanelAction::FeatureRequest;
+            }
+            if let Some(status) = feedback_status {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(status).weak().small());
+            }
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("space pause · I issue · R request · H panel")
+                    .weak()
+                    .small(),
+            );
         });
+    action
 }
 
 /// A labeled color-edit grid row's widget; true when edited.

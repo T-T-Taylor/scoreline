@@ -16,6 +16,10 @@
 //!   egui look panel drawn over the video.
 //! * [`controls`] — the look settings shared between the panel and the
 //!   player loop.
+//! * [`playback`] — the pause switch shared by the panel, player and
+//!   audio callback.
+//! * [`feedback`] — freeze-and-file issue reports / feature requests,
+//!   written locally and optionally posted to the hosted API.
 //!
 //! Hardware absence degrades, never crashes: no adapter →
 //! [`PreviewError::NoAdapter`], no audio device → silent playback,
@@ -25,6 +29,8 @@
 pub mod audio;
 pub mod clock;
 pub mod controls;
+pub mod feedback;
+pub mod playback;
 pub mod player;
 pub mod window;
 

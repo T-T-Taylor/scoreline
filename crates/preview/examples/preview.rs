@@ -31,9 +31,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use scoreline_core::{Rect, RenderConfig, StyleType};
-use scoreline_pdf_input::{TranscribeOptions, transcribe_score};
+use scoreline_pdf_input::{transcribe_score, TranscribeOptions};
 use scoreline_preview::player::Preview;
-use scoreline_sheet::{DEFAULT_BAND, SheetLayer};
+use scoreline_sheet::{SheetLayer, DEFAULT_BAND};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = match parse_args(std::env::args().skip(1))? {
@@ -96,12 +96,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n[4/4] opening the preview window (close it to stop; H hides the look panel)…");
     let preview = Preview {
         video_path: PathBuf::from(&args.video),
+        score_path: Some(PathBuf::from(&args.pdf)),
         timeline: aligned.timeline,
         config,
         sheet,
         uniform_measures: true,
         score: Some(Arc::new(score)),
         controls: None, // window::play installs the panel's controls
+        playback: scoreline_preview::playback::Playback::new(),
     };
     Ok(scoreline_preview::window::play(preview)?)
 }
@@ -134,7 +136,9 @@ fn parse_args<I: Iterator<Item = String>>(
                 sheet = match value("--style", index)?.as_str() {
                     "sheet" | "horizontal" => true,
                     "falling" => false,
-                    other => return Err(format!("--style wants sheet or falling, got {other}").into()),
+                    other => {
+                        return Err(format!("--style wants sheet or falling, got {other}").into())
+                    }
                 };
                 index += 1;
             }

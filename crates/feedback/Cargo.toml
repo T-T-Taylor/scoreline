@@ -1,0 +1,13 @@
+[package]
+name = "scoreline-feedback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Structured issue reports and feature requests shared by the preview GUI, CLI and hosted API."
+
+[dependencies]
+base64 = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

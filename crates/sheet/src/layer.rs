@@ -843,6 +843,13 @@ impl SheetLayer {
         self.scroll.knots()
     }
 
+    /// The paper's strip coordinate at audio time `t`. The preview's
+    /// feedback report records this so a reviewer and the person
+    /// debugging it see the same column.
+    pub fn scroll_x_at(&self, t: f64) -> f32 {
+        self.scroll.x_at(t)
+    }
+
     /// Notes that carry highlight geometry, of all aligned notes.
     pub fn highlighted_notes(&self) -> usize {
         self.highlights.len()

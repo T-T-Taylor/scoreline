@@ -3192,7 +3192,9 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -3457,8 +3459,19 @@ dependencies = [
  "scoreline-core",
  "scoreline-pdf-input",
  "scoreline-sheet",
+ "scoreline-video-io",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "scoreline-feedback"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3490,14 +3503,18 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "image",
+ "reqwest",
  "scoreline-alignment",
  "scoreline-audio-features",
  "scoreline-compositing",
  "scoreline-core",
+ "scoreline-feedback",
  "scoreline-pdf-input",
  "scoreline-render",
  "scoreline-sheet",
  "scoreline-video-io",
+ "serde_json",
  "wgpu",
  "winit",
 ]
@@ -3525,6 +3542,7 @@ dependencies = [
  "reqwest",
  "scoreline-core",
  "scoreline-export",
+ "scoreline-feedback",
  "scoreline-pdf-input",
  "serde",
  "serde_json",

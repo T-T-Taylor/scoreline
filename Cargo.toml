@@ -30,6 +30,7 @@ pdfium-render = "0.8"
 roxmltree = "0.20"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+base64 = "0.22"
 scoreline-core = { path = "crates/core" }
 scoreline-audio-features = { path = "crates/audio-features" }
 scoreline-midi-input = { path = "crates/midi-input" }
@@ -41,6 +42,7 @@ scoreline-sheet = { path = "crates/sheet" }
 scoreline-alignment = { path = "crates/alignment" }
 scoreline-preview = { path = "crates/preview" }
 scoreline-cli = { path = "crates/cli" }
+scoreline-feedback = { path = "crates/feedback" }
 scoreline-export = { path = "crates/export" }
 cpal = "0.18"
 winit = { version = "0.30", default-features = false, features = ["x11", "wayland", "rwh_06"] }

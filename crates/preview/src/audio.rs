@@ -11,6 +11,7 @@ use std::sync::Arc;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use crate::clock::{Clock, SampleRing};
+use crate::playback::Playback;
 use crate::PreviewError;
 
 /// A live audio output stream. Dropping it stops the device callback;
@@ -40,13 +41,15 @@ impl AudioOut {
 /// *producer* (not this module) feeds resampled samples — the callback
 /// just pops device-rate samples, which is what keeps [`Clock::now`]
 /// exact.
-pub fn open(ring: Arc<SampleRing>, media_rate: u32) -> Result<AudioOut, PreviewError> {
+pub fn open(
+    ring: Arc<SampleRing>,
+    media_rate: u32,
+    playback: Playback,
+) -> Result<AudioOut, PreviewError> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
-        .ok_or_else(|| {
-            PreviewError::NoAudio("the host has no default output device".into())
-        })?;
+        .ok_or_else(|| PreviewError::NoAudio("the host has no default output device".into()))?;
 
     let candidates = device
         .supported_output_configs()
@@ -75,7 +78,7 @@ pub fn open(ring: Arc<SampleRing>, media_rate: u32) -> Result<AudioOut, PreviewE
     let stream = device
         .build_output_stream(
             config,
-            data_callback(ring, Arc::clone(&clock), channels),
+            data_callback(ring, Arc::clone(&clock), channels, playback),
             error_handler,
             None,
         )
@@ -97,9 +100,10 @@ fn data_callback(
     ring: Arc<SampleRing>,
     clock: Arc<Clock>,
     channels: u16,
+    playback: Playback,
 ) -> impl FnMut(&mut [f32], &cpal::OutputCallbackInfo) + Send + 'static {
     move |out: &mut [f32], _info: &cpal::OutputCallbackInfo| {
-        fan_out(out, &ring, &clock, channels);
+        fan_out(out, &ring, &clock, channels, &playback);
     }
 }
 
@@ -109,7 +113,14 @@ fn data_callback(
 /// silence keeps real elapsed time moving. Samples beyond the last
 /// full frame (device buffers are whole frames, so this is just
 /// insurance) are zeroed rather than left holding a stale value.
-fn fan_out(out: &mut [f32], ring: &SampleRing, clock: &Clock, channels: u16) {
+fn fan_out(out: &mut [f32], ring: &SampleRing, clock: &Clock, channels: u16, playback: &Playback) {
+    // A paused preview must not consume the ring or advance media time:
+    // the last presented frame and the audio position then describe the
+    // same instant, which is what a feedback report records.
+    if playback.is_paused() {
+        out.fill(0.0);
+        return;
+    }
     let channels = channels.max(1) as usize;
     let frames = out.len() / channels;
     let mut media = vec![0.0_f32; frames];
@@ -135,10 +146,31 @@ mod tests {
         let clock = Clock::new(8.0);
         let mut out = vec![9.9_f32; 3 * 2 + 1]; // odd tail exercises bounds
 
-        fan_out(&mut out, &ring, &clock, 2);
+        fan_out(&mut out, &ring, &clock, 2, &Playback::new());
 
         assert_eq!(clock.played(), 3, "three frames served");
         assert_eq!(out[..6], [0.0, 0.0, 3.0, 3.0, 6.0, 6.0]);
         assert_eq!(out[6], 0.0, "underrun tail goes silent, not stale");
+    }
+
+    #[test]
+    fn a_paused_preview_writes_silence_and_freezes_the_clock() {
+        let ring = SampleRing::new(16);
+        ring.push(&[0.5, 0.6]);
+        let clock = Clock::new(8.0);
+        let playback = Playback::new();
+        playback.pause();
+        let mut out = vec![9.9_f32; 4];
+
+        fan_out(&mut out, &ring, &clock, 2, &playback);
+
+        assert_eq!(out, [0.0; 4], "paused output must not leak the ring");
+        assert_eq!(clock.played(), 0, "paused output must not advance media time");
+        // The samples stay queued for the resume.
+        let mut resumed = vec![0.0_f32; 1];
+        playback.resume();
+        fan_out(&mut resumed, &ring, &clock, 1, &playback);
+        assert_eq!(resumed[0], 0.5, "resume continues from the paused sample");
+        assert_eq!(clock.played(), 1);
     }
 }

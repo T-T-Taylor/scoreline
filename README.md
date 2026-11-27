@@ -381,6 +381,31 @@ The headless failure mode on a display-less machine is a clean error —
 `Present("can't open a display: …")` — after the alignment completes,
 which is how CI can assert the whole chain minus the window itself.
 
+### Reviewing a preview
+
+The preview is also the review surface. **Space** freezes/resumes,
+**I** opens an issue report, and **R** opens a feature request (the
+look panel has the same buttons). Opening a form freezes playback, so
+the timestamp, the notes sounding, the paper column and the screenshot
+all describe the same frame; saving resumes only if the reviewer had
+not paused manually.
+
+A report is written as a local bundle — `report.json`, `report.md` and
+`screenshot.png` — under `SCORELINE_FEEDBACK_DIR`, or the per-user data
+directory (`~/.local/share/scoreline/feedback` on Linux). The JSON is
+the same `scoreline-feedback` shape the hosted app posts: source files,
+render/look settings, active notes with measures, alignment diagnostics,
+contact and the frozen PNG. Set `SCORELINE_FEEDBACK_URL` (and optionally
+`SCORELINE_FEEDBACK_TOKEN`) to also POST it to a hosted API; a failed
+upload never loses the local copy.
+
+The hosted web app's project page plays completed renders inline. Its
+**flag issue** button freezes the player, captures the current frame and
+time, and posts the same report to `/api/feedback`; **Request a
+feature** files the same shape without a playback snapshot. Reports are
+listed per project with their Markdown and screenshot, and can be
+triaged `open`/`reviewed`/`planned`/`declined`.
+
 ## Conventions
 
 * **Times are seconds, `f64`**, everywhere; MIDI ticks convert through the

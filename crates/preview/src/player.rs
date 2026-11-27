@@ -17,26 +17,43 @@ use scoreline_audio_features::DecodedAudio;
 use scoreline_compositing::overlay_onto;
 use scoreline_core::{AlignedTimeline, Color, RenderConfig, StyleType};
 use scoreline_pdf_input::TranscribedScore;
-use scoreline_render::{RenderError, Renderer, StyleContext, falling_quads};
-use scoreline_sheet::{
-    SheetError, SheetLayer, StripOptions, notes_with_printed_durations_with,
-};
+use scoreline_render::{falling_quads, RenderError, Renderer, StyleContext};
+use scoreline_sheet::{notes_with_printed_durations_with, SheetError, SheetLayer, StripOptions};
 use scoreline_video_io::{VideoDecoder, VideoError};
 
-use crate::clock::{Clock, SampleRing, resample_at};
+use crate::clock::{resample_at, Clock, SampleRing};
 use crate::controls::Controls;
+use crate::playback::Playback;
 use crate::PreviewError;
 
 /// Destinations the composed frames are shown through — a window in
 /// [`crate::window`], a snapshot recorder in tests.
 pub trait Presenter {
     fn present(&mut self, rgba: &[u8], size: (u32, u32), time: f64) -> Result<(), PreviewError>;
+
+    /// Presents a frame together with the paper's strip coordinate at
+    /// that instant. The default keeps hardware-free presenters (tests,
+    /// recorders) unchanged; the window overrides it so a frozen
+    /// feedback report can record the exact column.
+    fn present_with_paper(
+        &mut self,
+        rgba: &[u8],
+        size: (u32, u32),
+        time: f64,
+        paper_x: Option<f32>,
+    ) -> Result<(), PreviewError> {
+        let _ = paper_x;
+        self.present(rgba, size, time)
+    }
 }
 
 /// The alignment's context — one preview run.
 #[derive(Debug, Clone)]
 pub struct Preview {
     pub video_path: PathBuf,
+    /// The score PDF, when the caller knows it — recorded in feedback
+    /// reports so an issue can be reproduced from the same input.
+    pub score_path: Option<PathBuf>,
     pub timeline: AlignedTimeline,
     pub config: RenderConfig,
     /// The sheet-scroll layer for `StyleType::Horizontal` runs — same
@@ -56,6 +73,9 @@ pub struct Preview {
     /// holds the twin; `None` keeps `config` fixed — headless runs and
     /// tests.
     pub controls: Option<Controls>,
+    /// Pause/resume switch shared with the window and audio callback.
+    /// Defaults to running; headless runs never flip it.
+    pub playback: Playback,
 }
 
 /// How much audio the feeder keeps between the play position and the
@@ -95,14 +115,16 @@ pub fn run(preview: Preview, presenter: &mut impl Presenter) -> Result<(), Previ
         .map_err(|error| PreviewError::AudioDecode(error.to_string()))?;
 
     let ring = Arc::new(SampleRing::new(RING_CAPACITY));
-    let audio_out = match crate::audio::open(Arc::clone(&ring), decoded.sample_rate) {
-        Ok(out) => Some(out),
-        Err(PreviewError::NoAudio(reason)) => {
-            eprintln!("[preview] {reason}");
-            None
-        }
-        Err(other) => return Err(other),
-    };
+    let playback = preview.playback.clone();
+    let audio_out =
+        match crate::audio::open(Arc::clone(&ring), decoded.sample_rate, playback.clone()) {
+            Ok(out) => Some(out),
+            Err(PreviewError::NoAudio(reason)) => {
+                eprintln!("[preview] {reason}");
+                None
+            }
+            Err(other) => return Err(other),
+        };
 
     // The device's clock, or — silently — a virtual 1 kHz wall clock the
     // ticker advances in place of a device callback.
@@ -110,7 +132,7 @@ pub fn run(preview: Preview, presenter: &mut impl Presenter) -> Result<(), Previ
         Some(audio) => audio.clock(),
         None => {
             let clock = Arc::new(Clock::new(SILENT_TICK_RATE));
-            spawn_silent_ticker(Arc::clone(&clock));
+            spawn_silent_ticker(Arc::clone(&clock), playback.clone());
             clock
         }
     };
@@ -119,7 +141,12 @@ pub fn run(preview: Preview, presenter: &mut impl Presenter) -> Result<(), Previ
     let feeder_done = match &audio_out {
         Some(_) => {
             let done = Arc::new(AtomicBool::new(false));
-            spawn_feeder(decoded, Arc::clone(&ring), Arc::clone(&clock), Arc::clone(&done));
+            spawn_feeder(
+                decoded,
+                Arc::clone(&ring),
+                Arc::clone(&clock),
+                Arc::clone(&done),
+            );
             Some(done)
         }
         None => {
@@ -169,12 +196,12 @@ pub fn run(preview: Preview, presenter: &mut impl Presenter) -> Result<(), Previ
     // the first frame. Per frame a fresh snapshot replaces the draw
     // config; a uniform-measures flip is the one expensive apply, it
     // re-lays the whole strip.
-    let mut applied_generation =
-        preview.controls.as_ref().map_or(0, Controls::generation);
+    let mut applied_generation = preview.controls.as_ref().map_or(0, Controls::generation);
     let mut applied_uniform = preview.uniform_measures;
 
     for decoded_frame in decoder.by_ref() {
         let frame = decoded_frame.map_err(video_error)?;
+        wait_while_paused(&playback);
         wait_until(&clock, frame.time);
 
         let mut config = preview.config.clone();
@@ -188,7 +215,11 @@ pub fn run(preview: Preview, presenter: &mut impl Presenter) -> Result<(), Previ
                                 .into(),
                         )
                     })?;
-                    sheet = Some(rebuild_sheet(score, &preview.timeline, state.uniform_measures)?);
+                    sheet = Some(rebuild_sheet(
+                        score,
+                        &preview.timeline,
+                        state.uniform_measures,
+                    )?);
                     applied_uniform = state.uniform_measures;
                 }
                 applied_generation = state.generation;
@@ -200,7 +231,13 @@ pub fn run(preview: Preview, presenter: &mut impl Presenter) -> Result<(), Previ
 
         let mut base = frame.pixels;
         if let Some(sheet) = &sheet {
-            sheet.draw(&mut base, (width, height), config.position, frame.time, &config);
+            sheet.draw(
+                &mut base,
+                (width, height),
+                config.position,
+                frame.time,
+                &config,
+            );
         } else {
             let context = StyleContext {
                 timeline: &preview.timeline,
@@ -218,7 +255,8 @@ pub fn run(preview: Preview, presenter: &mut impl Presenter) -> Result<(), Previ
                 PreviewError::Compose(format!("compositing frame at {:.2}s: {error}", frame.time))
             })?;
         }
-        presenter.present(&base, (width, height), frame.time)?;
+        let paper_x = sheet.as_ref().map(|sheet| sheet.scroll_x_at(frame.time));
+        presenter.present_with_paper(&base, (width, height), frame.time, paper_x)?;
     }
 
     Ok(())
@@ -234,9 +272,8 @@ fn rebuild_sheet(
     uniform_measures: bool,
 ) -> Result<SheetLayer, PreviewError> {
     let options = StripOptions { uniform_measures };
-    let (_, strip) =
-        notes_with_printed_durations_with(score, score.staves_per_system, &options)
-            .map_err(sheet_error)?;
+    let (_, strip) = notes_with_printed_durations_with(score, score.staves_per_system, &options)
+        .map_err(sheet_error)?;
     SheetLayer::build_with_strip(score, timeline, strip).map_err(sheet_error)
 }
 
@@ -246,15 +283,26 @@ fn sheet_error(error: SheetError) -> PreviewError {
 
 /// Opens the device — success or the silent fallback, which is
 /// `Err(NoAudio)`'s meaning in this pipeline, not a hard failure.
-fn spawn_silent_ticker(clock: Arc<Clock>) {
+fn spawn_silent_ticker(clock: Arc<Clock>, playback: Playback) {
     std::thread::Builder::new()
         .name("scoreline-preview-silent-tick".into())
         .spawn(move || loop {
             // 50 ms beats → advance 50 "samples" at the 1 kHz rate.
             std::thread::sleep(Duration::from_millis(50));
-            clock.advance(50);
+            if !playback.is_paused() {
+                clock.advance(50);
+            }
         })
         .expect("spawning the silent ticker thread");
+}
+
+/// Blocks while the reviewer has the preview frozen. The audio clock
+/// is frozen too, so this is the only place that needs to wait; the
+/// window keeps redrawing the last frame meanwhile.
+fn wait_while_paused(playback: &Playback) {
+    while playback.is_paused() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The ring's supply thread: keeps [`FEEDER_KEEP_AHEAD_SECONDS`] of
@@ -276,8 +324,7 @@ fn spawn_feeder(
             // Every media sample, mapped onto the device grid once.
             let total_device_samples =
                 ((decoded.samples.len() as f64) * device_rate / media_rate).ceil() as u64;
-            let keep_ahead_samples =
-                (device_rate * FEEDER_KEEP_AHEAD_SECONDS) as u64;
+            let keep_ahead_samples = (device_rate * FEEDER_KEEP_AHEAD_SECONDS) as u64;
 
             loop {
                 let next = ring.written();
