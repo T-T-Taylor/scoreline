@@ -393,3 +393,116 @@ details {
   place-items: center;
   color: var(--muted);
 }
+/* ---- feedback ------------------------------------------------------- */
+
+textarea {
+  background: var(--panel);
+  border: 1px solid var(--panel-edge);
+  border-radius: 8px;
+  padding: 0.5rem 0.6rem;
+  color: var(--text);
+  resize: vertical;
+}
+
+.badge.preview {
+  background: rgba(110, 193, 228, 0.14);
+  color: var(--accent-sky);
+}
+
+.badge.issue {
+  background: rgba(239, 111, 108, 0.16);
+  color: var(--danger);
+}
+
+.badge.feature {
+  background: rgba(93, 211, 158, 0.16);
+  color: var(--accent-mint);
+}
+
+.render-video {
+  width: 100%;
+  max-height: 22rem;
+  margin-top: 0.5rem;
+  border-radius: 8px;
+  background: #000;
+}
+
+.feedback-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0;
+}
+
+.feedback-item {
+  background: var(--stage);
+  border: 1px solid var(--panel-edge);
+  border-radius: 8px;
+  padding: 0.7rem 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.feedback-head {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.feedback-head strong {
+  flex: 1;
+}
+
+.feedback-body {
+  font-size: 0.9rem;
+  white-space: pre-wrap;
+}
+
+.feedback-links {
+  display: flex;
+  gap: 1rem;
+  font-size: 0.85rem;
+}
+
+.feedback-links a {
+  color: var(--accent-sky);
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.6);
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  z-index: 20;
+}
+
+.modal {
+  width: min(34rem, 96vw);
+  max-height: 92vh;
+  overflow-y: auto;
+  background: var(--panel);
+  border: 1px solid var(--panel-edge);
+  border-radius: 12px;
+  padding: 1.2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+}
+
+.modal label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.feedback-shot {
+  width: 100%;
+  border-radius: 8px;
+  border: 1px solid var(--panel-edge);
+}

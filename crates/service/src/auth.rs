@@ -83,6 +83,15 @@ impl AuthContext {
             Self::ApiKey => LOCAL_TENANT,
         }
     }
+
+    /// The signed-in user's id, when the session carries one (the API
+    /// key fallback has no user).
+    pub fn user_id(&self) -> Option<&str> {
+        match self {
+            Self::Session { user_id, .. } => Some(user_id),
+            Self::ApiKey => None,
+        }
+    }
 }
 
 /// Signs a session JWT.
@@ -135,7 +144,13 @@ fn attach_cookie(response: &mut Response, name: &str, value: &str, max_age: i64,
 
 /// Attaches the session cookie to a login response.
 pub fn set_session_cookie(response: &mut Response, token: &str, secure: bool) {
-    attach_cookie(response, SESSION_COOKIE, token, SESSION_LIFETIME_SECS, secure);
+    attach_cookie(
+        response,
+        SESSION_COOKIE,
+        token,
+        SESSION_LIFETIME_SECS,
+        secure,
+    );
 }
 
 /// Expires the session cookie (logout).
@@ -144,7 +159,13 @@ pub fn clear_session_cookie(response: &mut Response, secure: bool) {
 }
 
 fn set_state_cookie(response: &mut Response, token: &str, secure: bool) {
-    attach_cookie(response, OAUTH_STATE_COOKIE, token, STATE_LIFETIME_SECS, secure);
+    attach_cookie(
+        response,
+        OAUTH_STATE_COOKIE,
+        token,
+        STATE_LIFETIME_SECS,
+        secure,
+    );
 }
 
 fn clear_state_cookie(response: &mut Response, secure: bool) {
@@ -170,9 +191,16 @@ pub async fn login(State(state): State<AppState>) -> Result<Response, ApiError> 
     }
 
     // 32 random hex bytes; the callback must echo it back (CSRF).
-    let state_token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-    let mut url = Url::parse(&format!("{}/v2/oauth/chooselocation", config.ghl_marketplace_base))
-        .map_err(|error| ApiError::Internal(format!("bad GHL_AUTHORIZE_URL: {error}")))?;
+    let state_token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let mut url = Url::parse(&format!(
+        "{}/v2/oauth/chooselocation",
+        config.ghl_marketplace_base
+    ))
+    .map_err(|error| ApiError::Internal(format!("bad GHL_AUTHORIZE_URL: {error}")))?;
     url.query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", &client_id)
@@ -297,8 +325,8 @@ pub async fn me(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<MeResponse>, ApiError> {
-    let session = read_session(&state.config.session_secret, &headers)
-        .ok_or(ApiError::Unauthorized)?;
+    let session =
+        read_session(&state.config.session_secret, &headers).ok_or(ApiError::Unauthorized)?;
     let response = me_response(&state, &session).await?;
     Ok(Json(response))
 }
@@ -392,7 +420,10 @@ async fn exchange_code(
         .map_err(|error| ApiError::Internal(format!("parsing GHL token response: {error}")))
 }
 
-async fn fetch_userinfo(state: &AppState, access_token: &str) -> Result<UserinfoResponse, ApiError> {
+async fn fetch_userinfo(
+    state: &AppState,
+    access_token: &str,
+) -> Result<UserinfoResponse, ApiError> {
     let url = format!("{}/oauth/userinfo", state.config.ghl_api_base);
     let response = state
         .http
@@ -513,7 +544,11 @@ pub struct MeTenant {
 impl MeResponse {
     /// `"dev"` for the built-in dev user, `"ghl"` for everyone else.
     fn for_session(session: &SessionClaims, tenant: MeTenant) -> Self {
-        let auth = if session.sub == "dev-user" { "dev" } else { "ghl" };
+        let auth = if session.sub == "dev-user" {
+            "dev"
+        } else {
+            "ghl"
+        };
         MeResponse {
             auth,
             user: MeUser {
@@ -580,8 +615,16 @@ mod tests {
     #[test]
     fn cookie_round_trips() {
         let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, "other=1; scoreline_session=abc.def.ghi; x=y".parse().unwrap());
-        assert_eq!(read_cookie(&headers, SESSION_COOKIE).as_deref(), Some("abc.def.ghi"));
+        headers.insert(
+            header::COOKIE,
+            "other=1; scoreline_session=abc.def.ghi; x=y"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            read_cookie(&headers, SESSION_COOKIE).as_deref(),
+            Some("abc.def.ghi")
+        );
         assert_eq!(read_cookie(&headers, "nope"), None);
     }
 

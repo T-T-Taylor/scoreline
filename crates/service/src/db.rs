@@ -56,6 +56,7 @@ const SCHEMA: &[&str] = &[
         start_sec DOUBLE PRECISION,
         end_sec DOUBLE PRECISION,
         opacity DOUBLE PRECISION,
+        preview BOOLEAN NOT NULL DEFAULT FALSE,
         status TEXT NOT NULL DEFAULT 'queued',
         progress_json TEXT,
         error TEXT,
@@ -66,6 +67,8 @@ const SCHEMA: &[&str] = &[
         updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )",
     "CREATE INDEX IF NOT EXISTS renders_status_idx ON renders (status, created_at)",
+    // Phase 3 additions (idempotent on Phase-2 databases):
+    "ALTER TABLE renders ADD COLUMN IF NOT EXISTS preview BOOLEAN NOT NULL DEFAULT FALSE",
     "CREATE TABLE IF NOT EXISTS render_events (
         id BIGSERIAL PRIMARY KEY,
         render_id TEXT NOT NULL REFERENCES renders(id) ON DELETE CASCADE,
@@ -81,6 +84,26 @@ const SCHEMA: &[&str] = &[
     "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS ghl_expires_at TIMESTAMPTZ",
     "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active'",
     "CREATE UNIQUE INDEX IF NOT EXISTS users_ghl_user_id_key ON users (ghl_user_id) WHERE ghl_user_id IS NOT NULL",
+    // Structured feedback from the preview GUI / hosted web app. The
+    // full report (JSON + Markdown + screenshot) lives under
+    // `feedback/<id>/` in object storage; this row is the review index.
+    "CREATE TABLE IF NOT EXISTS feedback (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        user_id TEXT,
+        project_id TEXT,
+        render_id TEXT,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        report_key TEXT NOT NULL,
+        markdown_key TEXT NOT NULL,
+        screenshot_key TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )",
+    "CREATE INDEX IF NOT EXISTS feedback_tenant_idx ON feedback (tenant_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS feedback_kind_idx ON feedback (tenant_id, kind, created_at DESC)",
 ];
 
 /// Connects and ensures the schema exists, seeding the Phase-1 tenant.

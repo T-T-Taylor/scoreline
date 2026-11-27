@@ -19,6 +19,9 @@ Thumbs.db
 .vscode
 *.swp
 
+# Local secrets (GHL client secret, session secret, DB password)
+.env
+
 # Generated render output (any run of the CLI)
 /composed.mp4
 /annotated.mp4

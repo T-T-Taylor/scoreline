@@ -56,6 +56,7 @@ export interface Render {
   start_sec: number | null;
   end_sec: number | null;
   opacity: number | null;
+  preview: boolean;
   status: RenderStatus;
   progress_json: string | null;
   error: string | null;
@@ -73,6 +74,101 @@ export interface RenderInput {
   end_sec?: number;
   band?: { x: number; y: number; width: number; height: number };
   opacity?: number;
+  /** Quick low-res draft for look-checking; the server defaults a
+   * windowless preview to the first 15 s. */
+  preview?: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Feedback (mirrors crates/feedback)
+// ---------------------------------------------------------------------------
+
+export type FeedbackKind = "issue" | "feature";
+export type FeedbackStatus = "open" | "reviewed" | "planned" | "declined";
+
+export interface FeedbackFileInfo {
+  name: string;
+  path?: string;
+  size_bytes?: number;
+}
+
+export interface FeedbackActiveNote {
+  pitch: number;
+  pitch_name: string;
+  audio_start: number;
+  audio_end: number;
+  score_start: number;
+  score_end: number;
+  confidence: number;
+  velocity: number;
+  track: number;
+  measure_index?: number;
+}
+
+export interface FeedbackPlayback {
+  time: number;
+  duration?: number;
+  score_time?: number;
+  measure_index?: number;
+  measure_label?: string;
+  paper_x?: number;
+  playhead_fraction?: number;
+  paused: boolean;
+  active_notes?: FeedbackActiveNote[];
+  controls?: Record<string, unknown>;
+}
+
+export interface FeedbackScreenshot {
+  mime: string;
+  width: number;
+  height: number;
+  data_base64: string;
+}
+
+/** One complete report, exactly as the desktop preview writes it. */
+export interface FeedbackReport {
+  schema: number;
+  id: string;
+  kind: FeedbackKind;
+  created_at: string;
+  title: string;
+  description: string;
+  contact?: string;
+  app: {
+    name: string;
+    version: string;
+    surface: string;
+    os: string;
+    arch: string;
+    build?: string;
+  };
+  source: {
+    project_id?: string;
+    project_name?: string;
+    render_id?: string;
+    score?: FeedbackFileInfo;
+    recording?: FeedbackFileInfo;
+    render?: unknown;
+  };
+  playback?: FeedbackPlayback;
+  diagnostics?: Record<string, unknown>;
+  screenshot?: FeedbackScreenshot;
+}
+
+export interface FeedbackRow {
+  id: string;
+  tenant_id: string;
+  user_id: string | null;
+  project_id: string | null;
+  render_id: string | null;
+  kind: FeedbackKind;
+  title: string;
+  description: string;
+  status: FeedbackStatus;
+  report_key: string;
+  markdown_key: string;
+  screenshot_key: string | null;
+  created_at: string;
 }
 
 export interface Me {
@@ -202,6 +298,42 @@ export function cancelRender(projectId: string, renderId: string): Promise<Rende
 
 export function outputUrl(projectId: string, renderId: string): string {
   return `/api/projects/${projectId}/renders/${renderId}/output`;
+}
+
+// ---------------------------------------------------------------------------
+// Feedback
+// ---------------------------------------------------------------------------
+
+export function createFeedback(report: FeedbackReport): Promise<FeedbackRow> {
+  return request<FeedbackRow>("/api/feedback", {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify(report),
+  });
+}
+
+export function listFeedback(projectId?: string): Promise<FeedbackRow[]> {
+  const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+  return request<FeedbackRow[]>(`/api/feedback${query}`);
+}
+
+export function updateFeedbackStatus(
+  feedbackId: string,
+  status: FeedbackStatus,
+): Promise<FeedbackRow> {
+  return request<FeedbackRow>(`/api/feedback/${feedbackId}/status`, {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ status }),
+  });
+}
+
+export function feedbackMarkdownUrl(feedbackId: string): string {
+  return `/api/feedback/${feedbackId}/markdown`;
+}
+
+export function feedbackScreenshotUrl(feedbackId: string): string {
+  return `/api/feedback/${feedbackId}/screenshot`;
 }
 
 // ---------------------------------------------------------------------------

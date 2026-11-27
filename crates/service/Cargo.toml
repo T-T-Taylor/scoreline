@@ -23,6 +23,7 @@ authors = ["Tim Taylor"]
 scoreline-core = { workspace = true }
 scoreline-export = { workspace = true }
 scoreline-pdf-input = { workspace = true }
+scoreline-feedback = { workspace = true }
 
 axum = { workspace = true }
 tokio = { workspace = true }

@@ -8,23 +8,33 @@
   import { onMount } from "svelte";
   import {
     cancelRender,
+    createFeedback,
     createProject,
     createRender,
     describeProgress,
     describeRender,
     devLogin,
+    feedbackMarkdownUrl,
+    feedbackScreenshotUrl,
     formatBytes,
     ghlLoginUrl,
     isTerminal,
     listAssets,
+    listFeedback,
     listProjects,
     listRenders,
     logout,
     me,
     openRenderStream,
     outputUrl,
+    updateFeedbackStatus,
     uploadAsset,
     type Asset,
+    type FeedbackKind,
+    type FeedbackReport,
+    type FeedbackRow,
+    type FeedbackScreenshot,
+    type FeedbackStatus,
     type Me,
     type Project,
     type Render,
@@ -60,6 +70,27 @@
   let busy = $state(false);
   let liveRenderId = $state<string | null>(null);
   let liveEvents = $state<{ at: string; text: string }[]>([]);
+  let previewBusy = $state(false);
+
+  // Feedback: the frozen-frame issue form and the project's filed
+  // reports. The shape matches the desktop preview's local bundle, so
+  // both surfaces land in the same review queue.
+  interface FeedbackFormState {
+    kind: FeedbackKind;
+    title: string;
+    description: string;
+    contact: string;
+    render: Render | null;
+    time: number;
+    duration: number | null;
+    paused: boolean;
+    resumeAfter: boolean;
+    screenshot: FeedbackScreenshot | null;
+  }
+  let feedbackRows = $state<FeedbackRow[]>([]);
+  let feedbackForm = $state<FeedbackFormState | null>(null);
+  let feedbackBusy = $state(false);
+  let feedbackNote = $state("");
 
   let stream: EventSource | null = null;
 
@@ -148,12 +179,14 @@
     message = "";
     closeStream();
     try {
-      const [assetRows, renderRows] = await Promise.all([
+      const [assetRows, renderRows, feedbackList] = await Promise.all([
         listAssets(target.id),
         listRenders(target.id),
+        listFeedback(target.id),
       ]);
       assets = assetRows;
       renders = renderRows;
+      feedbackRows = feedbackList;
       const score = scores[0];
       const recording = recordings[0];
       if (score) scoreAssetId = score.id;
@@ -193,14 +226,15 @@
     return Number.isFinite(value) ? value : undefined;
   }
 
-  async function submitRender() {
+  async function submitRender(preview = false) {
     if (!project) return;
     if (!scoreAssetId || !recordingAssetId) {
       message = "Pick a score and a recording first.";
       return;
     }
     message = "";
-    busy = true;
+    if (preview) previewBusy = true;
+    else busy = true;
     const start = parseOpt(startSec);
     const end = parseOpt(endSec);
     const band =
@@ -220,6 +254,7 @@
         ...(start !== undefined && end !== undefined ? { start_sec: start, end_sec: end } : {}),
         ...(band ? { band } : {}),
         ...(opacity.trim() !== "" ? { opacity: Number(opacity) } : {}),
+        ...(preview ? { preview: true } : {}),
       });
       renders = [render, ...renders];
       watchRender(project.id, render.id);
@@ -227,6 +262,7 @@
       message = error instanceof Error ? error.message : String(error);
     } finally {
       busy = false;
+      previewBusy = false;
     }
   }
 
@@ -263,6 +299,175 @@
       },
     );
     stream.onerror = () => closeStream();
+  }
+
+  // ---- feedback ------------------------------------------------------
+
+  function captureFrame(video: HTMLVideoElement): FeedbackScreenshot | null {
+    if (!video.videoWidth || !video.videoHeight) return null;
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    try {
+      ctx.drawImage(video, 0, 0);
+    } catch {
+      return null;
+    }
+    const data = canvas.toDataURL("image/png").split(",", 2)[1];
+    return { mime: "image/png", width: canvas.width, height: canvas.height, data_base64: data };
+  }
+
+  function renderVideo(renderId: string): HTMLVideoElement | null {
+    return document.getElementById(`render-video-${renderId}`) as HTMLVideoElement | null;
+  }
+
+  function openIssue(render: Render) {
+    const video = renderVideo(render.id);
+    const time = video?.currentTime ?? 0;
+    const duration = video && Number.isFinite(video.duration) ? video.duration : null;
+    const resumeAfter = video ? !video.paused : false;
+    video?.pause();
+    feedbackForm = {
+      kind: "issue",
+      title: "",
+      description: "",
+      contact: "",
+      render,
+      time,
+      duration,
+      paused: true,
+      resumeAfter,
+      screenshot: video ? captureFrame(video) : null,
+    };
+    feedbackNote = "";
+  }
+
+  function openFeatureRequest() {
+    feedbackForm = {
+      kind: "feature",
+      title: "",
+      description: "",
+      contact: "",
+      render: null,
+      time: 0,
+      duration: null,
+      paused: true,
+      resumeAfter: false,
+      screenshot: null,
+    };
+    feedbackNote = "";
+  }
+
+  function closeFeedback() {
+    const form = feedbackForm;
+    feedbackForm = null;
+    if (form?.resumeAfter && form.render) renderVideo(form.render.id)?.play().catch(() => {});
+  }
+
+  async function submitFeedback() {
+    const form = feedbackForm;
+    if (!form) return;
+    if (!form.description.trim()) {
+      feedbackNote = "Tell us what happened (or what you'd like) first.";
+      return;
+    }
+    feedbackBusy = true;
+    feedbackNote = "";
+    const render = form.render;
+    const scoreAsset = assets.find((a) => a.id === render?.score_asset_id);
+    const recordingAsset = assets.find((a) => a.id === render?.recording_asset_id);
+    const fallbackTitle =
+      form.kind === "issue"
+        ? `Issue at ${form.time.toFixed(2)} s`
+        : "Feature request";
+    const report: FeedbackReport = {
+      schema: 1,
+      id: crypto.randomUUID(),
+      kind: form.kind,
+      created_at: new Date().toISOString(),
+      title: form.title.trim() || fallbackTitle,
+      description: form.description.trim(),
+      ...(form.contact.trim() ? { contact: form.contact.trim() } : {}),
+      app: {
+        name: "Scoreline",
+        version: "web",
+        surface: "web",
+        os: navigator.platform || "browser",
+        arch: "wasm",
+      },
+      source: {
+        ...(project ? { project_id: project.id, project_name: project.name } : {}),
+        ...(render ? { render_id: render.id } : {}),
+        ...(scoreAsset
+          ? { score: { name: scoreAsset.original_name, size_bytes: scoreAsset.size_bytes } }
+          : {}),
+        ...(recordingAsset
+          ? {
+              recording: {
+                name: recordingAsset.original_name,
+                size_bytes: recordingAsset.size_bytes,
+              },
+            }
+          : {}),
+        ...(render
+          ? {
+              render: {
+                status: render.status,
+                style: render.style,
+                preview: render.preview,
+                start_sec: render.start_sec,
+                end_sec: render.end_sec,
+                opacity: render.opacity,
+                theme_json: render.theme_json,
+                band_json: render.band_json,
+              },
+            }
+          : {}),
+      },
+      ...(form.kind === "issue"
+        ? {
+            playback: {
+              time: form.time,
+              ...(form.duration !== null ? { duration: form.duration } : {}),
+              paused: form.paused,
+              controls: render
+                ? { style: render.style, opacity: render.opacity, preview: render.preview }
+                : {},
+            },
+          }
+        : {}),
+      diagnostics: {
+        user_agent: navigator.userAgent,
+        viewport: `${window.innerWidth}×${window.innerHeight}`,
+        device_pixel_ratio: window.devicePixelRatio,
+        page: window.location.href,
+        preview_render: render?.preview ?? false,
+      },
+      ...(form.screenshot ? { screenshot: form.screenshot } : {}),
+    };
+    try {
+      const row = await createFeedback(report);
+      feedbackRows = [row, ...feedbackRows];
+      feedbackNote = "Report filed — saved with its screenshot and diagnostics.";
+      const resume = form.resumeAfter;
+      feedbackForm = null;
+      if (resume && render) renderVideo(render.id)?.play().catch(() => {});
+    } catch (error) {
+      feedbackNote = error instanceof Error ? error.message : String(error);
+    } finally {
+      feedbackBusy = false;
+    }
+  }
+
+  async function setFeedbackStatus(row: FeedbackRow, status: FeedbackStatus) {
+    try {
+      const updated = await updateFeedbackStatus(row.id, status);
+      feedbackRows = feedbackRows.map((item) => (item.id === updated.id ? updated : item));
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
   }
 
   function closeStream() {
@@ -349,6 +554,7 @@
           {#if session.auth === "dev"}<em class="dev-badge">dev</em>{/if}
         </span>
       {/if}
+      <button class="ghost small" onclick={openFeatureRequest}>Request a feature</button>
       <button class="ghost small" onclick={signOut}>Sign out</button>
     </header>
 
@@ -458,9 +664,19 @@
                 <label>height<input type="number" step="0.01" placeholder="0.45" bind:value={bandH} /></label>
               </div>
             </details>
-            <button class="primary" onclick={submitRender} disabled={busy}>
-              {busy ? "Working…" : "Start render"}
-            </button>
+            <div class="row">
+              <button class="primary" onclick={() => submitRender(false)} disabled={busy || previewBusy}>
+                {busy ? "Working…" : "Start render"}
+              </button>
+              <button
+                class="ghost"
+                onclick={() => submitRender(true)}
+                disabled={busy || previewBusy}
+                title="A fast 480p draft of the chosen window (first 15 s when no window is set)"
+              >
+                {previewBusy ? "Previewing…" : "Quick preview"}
+              </button>
+            </div>
           </div>
         {/if}
       </section>
@@ -475,6 +691,7 @@
               <li>
                 <div class="render-row">
                   <span class="badge {r.status}">{r.status}</span>
+                  {#if r.preview}<span class="badge preview">preview</span>{/if}
                   <span class="render-desc">{describeRender(r)}</span>
                   <span class="muted">{new Date(r.created_at).toLocaleString()}</span>
                   <span class="actions">
@@ -482,10 +699,23 @@
                       <button class="ghost small" onclick={() => void doCancel(r.id)}>cancel</button>
                     {/if}
                     {#if r.status === "completed"}
+                      <button class="ghost small" onclick={() => openIssue(r)}>
+                        flag issue
+                      </button>
                       <a class="primary small" href={outputUrl(project.id, r.id)}>download</a>
                     {/if}
                   </span>
                 </div>
+                {#if r.status === "completed"}
+                  <!-- svelte-ignore a11y_media_has_caption -->
+                  <video
+                    id={`render-video-${r.id}`}
+                    class="render-video"
+                    src={outputUrl(project.id, r.id)}
+                    controls
+                    preload="metadata"
+                  ></video>
+                {/if}
                 {#if liveRenderId === r.id && liveEvents.length > 0}
                   <ul class="live">
                     {#each liveEvents as e, i (i)}
@@ -498,6 +728,109 @@
           </ul>
         {/if}
       </section>
+
+      <section class="card">
+        <h2>Feedback</h2>
+        <p class="hint">
+          Issues freeze the preview and capture its frame, playback time, render
+          settings and diagnostics. Feature requests use the same report shape,
+          so both land in the review queue together.
+        </p>
+        {#if feedbackRows.length === 0}
+          <p class="hint">Nothing filed for this project yet.</p>
+        {:else}
+          <ul class="feedback-list">
+            {#each feedbackRows as f (f.id)}
+              <li class="feedback-item">
+                <div class="feedback-head">
+                  <span class="badge {f.kind}">{f.kind === "issue" ? "issue" : "feature"}</span>
+                  <strong>{f.title}</strong>
+                  <span class="muted">{new Date(f.created_at).toLocaleString()}</span>
+                  <select
+                    value={f.status}
+                    onchange={(e: Event) =>
+                      void setFeedbackStatus(f, (e.target as HTMLSelectElement).value as FeedbackStatus)}
+                  >
+                    <option value="open">open</option>
+                    <option value="reviewed">reviewed</option>
+                    <option value="planned">planned</option>
+                    <option value="declined">declined</option>
+                  </select>
+                </div>
+                <p class="feedback-body">{f.description}</p>
+                <div class="feedback-links">
+                  <a href={feedbackMarkdownUrl(f.id)} target="_blank">report.md</a>
+                  {#if f.screenshot_key}
+                    <a href={feedbackScreenshotUrl(f.id)} target="_blank">screenshot</a>
+                  {/if}
+                  {#if f.render_id}<span class="muted">render {f.render_id.slice(0, 8)}</span>{/if}
+                </div>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
     </main>
   </div>
+
+  {#if feedbackForm}
+    <div class="modal-backdrop">
+      <section class="modal" role="dialog" aria-modal="true">
+        <h2>{feedbackForm.kind === "issue" ? "Flag an issue" : "Request a feature"}</h2>
+        {#if feedbackForm.kind === "issue"}
+          <p class="hint">
+            Playback is frozen at {feedbackForm.time.toFixed(3)} s
+            {#if feedbackForm.duration !== null}
+              of {feedbackForm.duration.toFixed(3)} s
+            {/if}
+            {#if feedbackForm.render}
+              · {feedbackForm.render.preview ? "preview" : "render"}
+              {feedbackForm.render.id.slice(0, 8)}
+            {/if}
+          </p>
+        {:else}
+          <p class="hint">
+            Tell us what would make Scoreline better. The request is stored with
+            the project and your browser diagnostics.
+          </p>
+        {/if}
+        {#if feedbackForm.screenshot}
+          <img
+            class="feedback-shot"
+            src={`data:${feedbackForm.screenshot.mime};base64,${feedbackForm.screenshot.data_base64}`}
+            alt="The frozen frame attached to this report"
+          />
+        {/if}
+        <label>
+          Summary
+          <input
+            type="text"
+            placeholder={feedbackForm.kind === "issue"
+              ? "e.g. the final chord lights half a second late"
+              : "e.g. save look presets per project"}
+            bind:value={feedbackForm.title}
+          />
+        </label>
+        <label>
+          {feedbackForm.kind === "issue" ? "What did you see?" : "What would you like?"}
+          <textarea
+            rows="6"
+            placeholder="What is wrong (or what would you like), and where?"
+            bind:value={feedbackForm.description}
+          ></textarea>
+        </label>
+        <label>
+          Contact (optional)
+          <input type="text" placeholder="email or handle, if you want a reply" bind:value={feedbackForm.contact} />
+        </label>
+        {#if feedbackNote}<p class="error">{feedbackNote}</p>{/if}
+        <div class="row">
+          <button class="primary" onclick={submitFeedback} disabled={feedbackBusy}>
+            {feedbackBusy ? "Saving…" : "Save report"}
+          </button>
+          <button class="ghost" onclick={closeFeedback} disabled={feedbackBusy}>Cancel</button>
+        </div>
+      </section>
+    </div>
+  {/if}
 {/if}

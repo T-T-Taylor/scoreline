@@ -68,6 +68,9 @@ pub struct Render {
     pub start_sec: Option<f64>,
     pub end_sec: Option<f64>,
     pub opacity: Option<f64>,
+    /// Quick low-res draft (`ultrafast` + downscaled source) for the
+    /// settings loop — cheap to iterate on, not for delivery.
+    pub preview: bool,
     pub status: String,
     pub progress_json: Option<String>,
     pub error: Option<String>,
@@ -94,6 +97,9 @@ pub struct RenderInput {
     pub end_sec: Option<f64>,
     pub band: Option<serde_json::Value>,
     pub opacity: Option<f64>,
+    /// Quick low-res draft for the settings loop; default full quality.
+    #[serde(default)]
+    pub preview: bool,
 }
 
 /// One tenant: a GHL `location_id` in production, the `local` tenant in
@@ -121,6 +127,26 @@ pub struct User {
     pub email: Option<String>,
     pub name: Option<String>,
     pub last_login_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// One filed issue/feature request. The full report bundle lives in
+/// object storage under `report_key`/`markdown_key`/`screenshot_key`;
+/// this row is what the review list reads.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct FeedbackRow {
+    pub id: String,
+    pub tenant_id: String,
+    pub user_id: Option<String>,
+    pub project_id: Option<String>,
+    pub render_id: Option<String>,
+    pub kind: String,
+    pub title: String,
+    pub description: String,
+    pub status: String,
+    pub report_key: String,
+    pub markdown_key: String,
+    pub screenshot_key: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
