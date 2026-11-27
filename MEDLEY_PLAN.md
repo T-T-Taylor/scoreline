@@ -231,6 +231,30 @@ still abort — silently dropping a music page would lose notes/measures.
 The `align_diagnose` example now accepts `--omr auto|oemer|audiveris`, so
 the stress run uses the same engine selection as the CLI.
 
+**Result (2026-11-27).** The 40-page book has 5 front-matter pages and
+35 music pages. Audiveris cached all 40: pages 1–5 are 330-byte empty
+transcripts, page 6 onward is real MusicXML. The full run took ~34 min
+(OMR ~20, 24-minute alignment ~14) and produced:
+
+- **3,695 notes**, printed span **920.8 s** against the album's
+  **1453.5 s** (global tempo ratio ~0.63, so a large positive
+  audio−score shift is expected, not drift).
+- Overall confidence **0.58** (mean path cost 0.420); **0 note pairs
+  jump backwards >1 s**.
+- Onsets landing on audio attack spikes: **79 % aligned vs 65 %
+  identity**; pitch class in the recording's top two: **50 % vs 28 %
+  identity** — the warp is doing real work over the whole 24 minutes.
+- 1,598 of 3,695 notes have per-note confidence <0.3, mostly dense
+  chords/arrangement differences; the accepted medley render runs at
+  overall 0.40 with every printed head lit, so this count alone is not
+  a failure gate.
+
+This is an alignment stress result, not a full 24-minute render
+verification: a render would still need the same dark-head/measure
+audit used for the medley. The important structural result is that the
+book transcribes past its non-music front matter and the long warp
+stays monotone with no gross measure/order failures.
+
 ## Remaining work
 
 - The final chord lights at 194.987 s while the rolled chord's first
