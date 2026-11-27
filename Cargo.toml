@@ -1,9 +1,6 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-# The Tauri app is its own standalone package (its dependency stack and
-# profiles are unrelated to the library workspace's).
-exclude = ["src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
@@ -40,17 +37,9 @@ scoreline-compositing = { path = "crates/compositing" }
 scoreline-pdf-input = { path = "crates/pdf-input" }
 scoreline-sheet = { path = "crates/sheet" }
 scoreline-alignment = { path = "crates/alignment" }
-scoreline-preview = { path = "crates/preview" }
 scoreline-cli = { path = "crates/cli" }
 scoreline-feedback = { path = "crates/feedback" }
 scoreline-export = { path = "crates/export" }
-cpal = "0.18"
-winit = { version = "0.30", default-features = false, features = ["x11", "wayland", "rwh_06"] }
-# One version line across the three, paired with the wgpu line above:
-# egui-wgpu 0.37 needs wgpu ^30 (0.34/0.35 want wgpu 29).
-egui = "0.37"
-egui-wgpu = "0.37"
-egui-winit = { version = "0.37", default-features = false }
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["full"] }
 sqlx = { version = "0.8", default-features = false, features = [
