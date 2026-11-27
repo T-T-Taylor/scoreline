@@ -8,9 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use scoreline_video_io::probe::probe;
-use scoreline_video_io::{
-    MediaType, VideoDecoder, VideoEncoder, VideoEncoderOptions,
-};
+use scoreline_video_io::{MediaType, VideoDecoder, VideoEncoder, VideoEncoderOptions};
 
 /// The gitignored fixture sits at the workspace root. Cargo runs test
 /// binaries with the *package* dir as CWD, so a plain relative path would
@@ -82,10 +80,42 @@ fn decode_yields_monotonic_nonempty_rgba_frames() {
     }
     // The performance is not a black screen: some decoded pixels must be
     // meaningfully bright somewhere in the first second.
-    let bright = frames
-        .iter()
-        .any(|frame| frame.pixels.as_chunks::<3>().0.iter().any(|rgb| rgb[0] > 60));
+    let bright = frames.iter().any(|frame| {
+        frame
+            .pixels
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .any(|rgb| rgb[0] > 60)
+    });
     assert!(bright, "all decoded pixels were quiet — decode suspect");
+}
+
+#[test]
+fn scaled_decode_fits_the_requested_box() {
+    let Some(winter) = winter_path() else {
+        return;
+    };
+    let mut decoder = VideoDecoder::open_scaled(winter, (854, 480)).expect("open scaled");
+    let (width, height) = decoder.dimensions();
+    assert_eq!((width, height), (854, 480), "1080p fits 854×480 exactly");
+
+    let frame = decoder
+        .next()
+        .expect("a frame")
+        .expect("decode scaled frame");
+    assert_eq!((frame.width, frame.height), (width, height));
+    assert_eq!(frame.pixels.len(), (width * height * 4) as usize);
+    let bright = frame
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[0] > 60);
+    assert!(
+        bright,
+        "scaled pixels are all quiet — scaler target suspect"
+    );
 }
 
 #[test]
@@ -140,14 +170,16 @@ fn encode_clip_with_audio_passthrough_roundtrips() {
             crf: Some(30),
             ..VideoEncoderOptions::default()
         };
-        let mut encoder = VideoEncoder::create(&out_path, (width, height), options)
-            .expect("create encoder");
+        let mut encoder =
+            VideoEncoder::create(&out_path, (width, height), options).expect("create encoder");
         encoder.pass_audio_through(winter).expect("register audio");
 
         let mut written = 0u64;
         for frame in decoder.by_ref() {
             let frame = frame.expect("decode while composing");
-            encoder.write_frame(&frame.pixels, frame.time).expect("encode");
+            encoder
+                .write_frame(&frame.pixels, frame.time)
+                .expect("encode");
             written += 1;
             if written >= 60 {
                 break;
@@ -171,7 +203,11 @@ fn encode_clip_with_audio_passthrough_roundtrips() {
         video_seconds >= 60.0 / 40.0,
         "video stream only {video_seconds}s for 60 frames"
     );
-    eprintln!("output: {} s, audio s = {:?}", info.duration, info.audio().map(|a| a.seconds));
+    eprintln!(
+        "output: {} s, audio s = {:?}",
+        info.duration,
+        info.audio().map(|a| a.seconds)
+    );
 
     let mut re_decoder = VideoDecoder::open(&out_path).expect("re-open output");
     let first = re_decoder.next().expect("decoded frame").expect("frame");
@@ -179,7 +215,12 @@ fn encode_clip_with_audio_passthrough_roundtrips() {
     assert_eq!((first.width, first.height), (1920, 1080));
     // Encoded content again — not a black frame.
     assert!(
-        first.pixels.as_chunks::<3>().0.iter().any(|rgb| rgb[0] > 40),
+        first
+            .pixels
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .any(|rgb| rgb[0] > 40),
         "re-decoded output looks empty"
     );
 

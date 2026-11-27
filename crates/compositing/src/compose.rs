@@ -19,9 +19,9 @@
 use std::path::Path;
 
 use scoreline_core::{AlignedTimeline, Color, RenderConfig, StyleType};
-use scoreline_render::{Renderer, StyleContext, falling_quads};
+use scoreline_render::{falling_quads, Renderer, StyleContext};
 use scoreline_sheet::SheetLayer;
-use scoreline_video_io::{VideoDecoder, VideoEncoder, VideoEncoderOptions, probe};
+use scoreline_video_io::{probe, VideoDecoder, VideoEncoder, VideoEncoderOptions};
 
 use crate::blend::overlay_onto;
 use crate::CompositingError;
@@ -45,6 +45,10 @@ pub struct ComposeParams {
     /// Encoder settings; `fps` defaults from the source's own frame rate
     /// when left unset here.
     pub encoder: VideoEncoderOptions,
+    /// Decode frames downscaled to fit inside this box (aspect kept),
+    /// so draft renders do their compositing on small frames. `None`
+    /// decodes at the source's resolution.
+    pub decode_size: Option<(u32, u32)>,
 }
 
 /// What one compositing run produced.
@@ -83,25 +87,26 @@ pub fn compose_video(
     // the precise error.
     let (window_start, window_end) = match params.window {
         None => (None, None),
-        Some((start, end)) if start.is_finite() && end.is_finite() && start >= 0.0 && end >= start => {
+        Some((start, end))
+            if start.is_finite() && end.is_finite() && start >= 0.0 && end >= start =>
+        {
             (Some(start), Some(end))
         }
         Some((start, end)) => return Err(CompositingError::InvalidWindow { start, end }),
     };
     let config = params.config;
     let sheet = match config.style {
-        StyleType::Horizontal => Some(
-            params
-                .sheet
-                .ok_or(CompositingError::SheetLayerMissing)?,
-        ),
+        StyleType::Horizontal => Some(params.sheet.ok_or(CompositingError::SheetLayerMissing)?),
         _ => None,
     };
 
     let info = probe::probe(source)?;
     let source_fps = info.video().map_or(0.0, |video| video.fps);
 
-    let mut decoder = VideoDecoder::open(source)?;
+    let mut decoder = match params.decode_size {
+        Some(max_size) => VideoDecoder::open_scaled(source, max_size)?,
+        None => VideoDecoder::open(source)?,
+    };
     let (width, height) = decoder.dimensions();
 
     // The GPU painter is only needed by the falling path, and created
@@ -149,7 +154,13 @@ pub fn compose_video(
         if let Some(sheet) = &sheet {
             // Sheet-scroll: the band draws over the frame on the CPU —
             // paper over the video, ink highlighted as notes sound.
-            sheet.draw(&mut base, (width, height), config.position, frame.time, &config);
+            sheet.draw(
+                &mut base,
+                (width, height),
+                config.position,
+                frame.time,
+                &config,
+            );
         } else {
             // Falling: GPU-painted overlay blended onto the frame.
             let context = StyleContext {
@@ -184,14 +195,22 @@ mod tests {
     fn invalid_windows_are_rejected_before_any_io() {
         // Bad windows fail immediately — no GPU, no files, no decoder.
         for window in [
-            Some((-1.0, 2.0)),  // negative start
-            Some((3.0, 1.0)),   // end before start
+            Some((-1.0, 2.0)),     // negative start
+            Some((3.0, 1.0)),      // end before start
             Some((f64::NAN, 2.0)), // non-finite
             Some((0.0, f64::NAN)),
         ] {
-            let params = ComposeParams { window, ..ComposeParams::default() };
+            let params = ComposeParams {
+                window,
+                ..ComposeParams::default()
+            };
             let timeline = AlignedTimeline::new(vec![], 10.0, 44_100, vec![]);
-            let result = compose_video("definitely-missing.mp4", "also-missing.mp4", &timeline, params);
+            let result = compose_video(
+                "definitely-missing.mp4",
+                "also-missing.mp4",
+                &timeline,
+                params,
+            );
             assert!(
                 matches!(result, Err(CompositingError::InvalidWindow { .. })),
                 "{window:?} must be rejected"
@@ -213,7 +232,12 @@ mod tests {
             ..ComposeParams::default()
         };
         let timeline = AlignedTimeline::new(vec![], 10.0, 44_100, vec![]);
-        let result = compose_video("definitely-missing.mp4", "also-missing.mp4", &timeline, params);
+        let result = compose_video(
+            "definitely-missing.mp4",
+            "also-missing.mp4",
+            &timeline,
+            params,
+        );
         assert!(
             matches!(result, Err(CompositingError::SheetLayerMissing)),
             "got {result:?}"

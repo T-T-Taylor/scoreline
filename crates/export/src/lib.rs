@@ -17,11 +17,11 @@ use serde::Serialize;
 
 use scoreline_alignment::AlignmentError;
 use scoreline_audio_features::AudioError;
-use scoreline_compositing::{ComposeParams, ComposeStats, CompositingError, compose_video};
+use scoreline_compositing::{compose_video, ComposeParams, ComposeStats, CompositingError};
 use scoreline_core::{Rect, RenderConfig, StyleType, Theme};
-use scoreline_pdf_input::{PdfInputError, TranscribeOptions, transcribe_score};
+use scoreline_pdf_input::{transcribe_score, PdfInputError, TranscribeOptions};
 use scoreline_sheet::{
-    DEFAULT_BAND, SheetError, SheetLayer, StripOptions, notes_with_printed_durations_with,
+    notes_with_printed_durations_with, SheetError, SheetLayer, StripOptions, DEFAULT_BAND,
 };
 
 /// One export: score PDF + recording → annotated video at `output`.
@@ -54,6 +54,10 @@ pub struct ExportJob {
     /// duration, so every measure reads the same size. On by default;
     /// off restores the engraved spacing.
     pub uniform_measures: bool,
+    /// Draft mode: decode the source downscaled to fit this box (aspect
+    /// preserved) and encode `ultrafast`/higher-CRF. `None` renders full
+    /// quality — the settings loop's quick look-check is the only setter.
+    pub preview: Option<(u32, u32)>,
 }
 
 impl Default for ExportJob {
@@ -69,6 +73,7 @@ impl Default for ExportJob {
             band: None,
             opacity: None,
             uniform_measures: true,
+            preview: None,
         }
     }
 }
@@ -227,11 +232,21 @@ pub fn run_job(
             None,
         )
     };
+    // Draft mode trades resolution and encoder effort for turnaround;
+    // everything upstream (OMR, alignment) is identical to delivery.
     let params = ComposeParams {
         config,
         sheet,
         window: job.window,
-        ..ComposeParams::default()
+        encoder: match job.preview {
+            Some(_) => scoreline_video_io::VideoEncoderOptions {
+                preset: Some("ultrafast".into()),
+                crf: Some(28),
+                ..scoreline_video_io::VideoEncoderOptions::default()
+            },
+            None => scoreline_video_io::VideoEncoderOptions::default(),
+        },
+        decode_size: job.preview,
     };
     let stats = compose_video(&job.recording, &job.output, &aligned.timeline, params)?;
     on_progress(Progress::Composed {

@@ -15,11 +15,11 @@ use std::time::Duration;
 use sqlx::PgPool;
 
 use scoreline_core::{Rect, StyleType, Theme};
-use scoreline_export::{CancelToken, ExportError, ExportJob, Progress, run_job};
+use scoreline_export::{run_job, CancelToken, ExportError, ExportJob, Progress};
 use scoreline_pdf_input::TranscribeOptions;
 
-use crate::models::{Render, STATUS_QUEUED, STATUS_RUNNING, STATUS_CANCELLING};
-use crate::{AppState};
+use crate::models::{Render, STATUS_CANCELLING, STATUS_QUEUED, STATUS_RUNNING};
+use crate::AppState;
 
 /// Claims the oldest queued render atomically and returns it, or `None`
 /// when the queue is empty.
@@ -68,12 +68,14 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
         _ => None,
     };
 
-    let output_tmp = app
-        .config
-        .data_dir
-        .join("tmp")
-        .join(format!("{rid}.mp4"));
-    let output_key = format!("outputs/{rid}.mp4");
+    let output_tmp = app.config.data_dir.join("tmp").join(format!("{rid}.mp4"));
+    // Previews get their own result key so a draft never masquerades as
+    // the deliverable in storage listings.
+    let output_key = if render.preview {
+        format!("outputs/{rid}.preview.mp4")
+    } else {
+        format!("outputs/{rid}.mp4")
+    };
     // Final dirs for output staging and the OMR cache are created here:
     // the pipeline's encoder and cache open paths directly, and won't
     // make their own directories.
@@ -98,6 +100,9 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
         band,
         opacity: render.opacity.map(|opacity| opacity as f32),
         uniform_measures: true,
+        // ~480p decode + ultrafast encode — the settings loop's
+        // look-check; OMR/alignment are identical to delivery.
+        preview: render.preview.then_some((854, 480)),
     };
 
     // Stream progress events into a drainer task that persists them and
@@ -111,25 +116,23 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
         let cancel = cancel.clone();
         tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
-                let status: Option<String> = sqlx::query_scalar(
-                    "SELECT status FROM renders WHERE id = $1",
-                )
-                .bind(&rid)
-                .fetch_optional(&db)
-                .await
-                .ok()
-                .flatten();
+                let status: Option<String> =
+                    sqlx::query_scalar("SELECT status FROM renders WHERE id = $1")
+                        .bind(&rid)
+                        .fetch_optional(&db)
+                        .await
+                        .ok()
+                        .flatten();
                 if status.as_deref() == Some(STATUS_CANCELLING) {
                     cancel.cancel();
                 }
                 let payload = serde_json::to_string(&event).unwrap_or_default();
-                let _ = sqlx::query(
-                    "INSERT INTO render_events (render_id, payload) VALUES ($1, $2)",
-                )
-                .bind(&rid)
-                .bind(&payload)
-                .execute(&db)
-                .await;
+                let _ =
+                    sqlx::query("INSERT INTO render_events (render_id, payload) VALUES ($1, $2)")
+                        .bind(&rid)
+                        .bind(&payload)
+                        .execute(&db)
+                        .await;
                 let _ = sqlx::query(
                     "UPDATE renders SET progress_json = $2, updated_at = now() WHERE id = $1",
                 )

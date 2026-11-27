@@ -17,8 +17,8 @@ use std::path::Path;
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::format::{context::Input, Pixel};
 use ffmpeg_next::frame;
-use ffmpeg_next::Rational;
 use ffmpeg_next::software::scaling;
+use ffmpeg_next::Rational;
 
 use crate::probe::ff;
 use crate::VideoError;
@@ -76,6 +76,32 @@ impl VideoDecoder {
     /// Opens `path` and prepares to decode its first video stream.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, VideoError> {
         Self::open_stream(path, None)
+    }
+
+    /// Same, with every decoded frame rescaled to fit inside `max_size`
+    /// (aspect preserved) during swscale — the cheap path preview renders
+    /// take so 1080p sources decode into ~480p frames.
+    pub fn open_scaled(path: impl AsRef<Path>, max_size: (u32, u32)) -> Result<Self, VideoError> {
+        let (max_w, max_h) = max_size;
+        let decoder = Self::open(path)?;
+        let (w, h) = (decoder.width, decoder.height);
+        if w == 0 || h == 0 || (w <= max_w && h <= max_h) {
+            return Ok(decoder);
+        }
+        // Fit inside both limits (the smaller ratio wins), then ceil so
+        // rounding never overshoots the box. Works for portrait video
+        // too, where the larger source side is the height.
+        let scale = (f64::from(max_w) / f64::from(w))
+            .min(f64::from(max_h) / f64::from(h));
+        let mut target = decoder;
+        // Even dimensions — yuv420 encoders and swscale both prefer them.
+        target.width = ((f64::from(w) * scale).ceil() as u32).max(2) & !1;
+        target.height = ((f64::from(h) * scale).ceil() as u32).max(2) & !1;
+        // The scaler writes into `scale_dst`; it must be sized for the
+        // target, not the source, or the row stride and reported
+        // dimensions disagree with the pixels.
+        target.scale_dst = frame::Video::new(Pixel::RGBA, target.width, target.height);
+        Ok(target)
     }
 
     /// Same, pinning a particular stream index (validated to be video).
@@ -225,9 +251,8 @@ impl VideoDecoder {
             match self.decoder.receive_frame(&mut self.scale_src) {
                 Ok(()) => {
                     let pts = self.scale_src.pts().unwrap_or(0);
-                    let time =
-                        f64::from(self.time_base.numerator()) * pts as f64
-                            / f64::from(self.time_base.denominator());
+                    let time = f64::from(self.time_base.numerator()) * pts as f64
+                        / f64::from(self.time_base.denominator());
                     self.scale_src.set_kind(ffmpeg::picture::Type::None);
                     self.scale_dst.set_pts(Some(pts));
                     // First frame (or first after a format change) —
@@ -248,14 +273,16 @@ impl VideoDecoder {
                         );
                     }
                     if let Some(scaler) = self.scaler.as_mut() {
-                        scaler.run(&self.scale_src, &mut self.scale_dst).map_err(ff)?;
+                        scaler
+                            .run(&self.scale_src, &mut self.scale_dst)
+                            .map_err(ff)?;
                     }
 
                     self.pending.push_back(VideoFrame {
                         index: self.next_index,
                         time,
-                        width: self.scale_src.width(),
-                        height: self.scale_src.height(),
+                        width: self.width,
+                        height: self.height,
                         pixels: to_tight_rgba(
                             self.scale_dst.data(0),
                             self.scale_dst.stride(0),
@@ -285,12 +312,7 @@ impl VideoDecoder {
     }
 }
 
-fn to_tight_rgba(
-    padded: &[u8],
-    stride: usize,
-    width: u32,
-    height: u32,
-) -> Vec<u8> {
+fn to_tight_rgba(padded: &[u8], stride: usize, width: u32, height: u32) -> Vec<u8> {
     let row = width as usize * 4;
     if stride == row {
         return padded[..row * height as usize].to_vec();
