@@ -346,6 +346,11 @@ struct FeedbackForm {
     contact: String,
     attach_screenshot: bool,
     screenshot: Option<Screenshot>,
+    /// The instant and paper column frozen when the form opened, kept
+    /// separate from the live frame so a frame already in flight can't
+    /// change the report under the reviewer.
+    time: f64,
+    paper_x: Option<f32>,
     /// Whether playback was running when the form opened; saving or
     /// cancelling resumes only if the reviewer hadn't paused manually.
     resume_after: bool,
@@ -388,6 +393,7 @@ impl FeedbackUi {
     ) {
         let resume_after = !playback.is_paused();
         playback.pause();
+        let paper_x = frame.and_then(|frame| frame.paper_x);
         let screenshot = frame.and_then(|frame| {
             let mut rgba = frame.rgba.clone();
             if need_swap {
@@ -410,6 +416,8 @@ impl FeedbackUi {
             contact: String::new(),
             attach_screenshot: screenshot.is_some(),
             screenshot,
+            time,
+            paper_x,
             resume_after,
         });
         if self
@@ -439,10 +447,7 @@ impl FeedbackUi {
     fn draw_dialog(
         &mut self,
         ctx: &egui::Context,
-        time: f64,
         controls: &Controls,
-        paper_x: Option<f32>,
-        paused: bool,
         playback: &Playback,
     ) {
         let Some(form) = &mut self.form else {
@@ -458,8 +463,9 @@ impl FeedbackUi {
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new(format!(
-                        "Playback is frozen at {time:.3} s. The report captures this frame, \
-                         the notes sounding here and the look settings."
+                        "Playback is frozen at {:.3} s. The report captures this frame, \
+                         the notes sounding here and the look settings.",
+                        form.time
                     ))
                     .weak(),
                 );
@@ -519,9 +525,9 @@ impl FeedbackUi {
             &form.title,
             &form.description,
             &form.contact,
-            time,
-            paused,
-            paper_x,
+            form.time,
+            true,
+            form.paper_x,
             &controls,
             form.attach_screenshot.then_some(form.screenshot).flatten(),
         );
@@ -684,16 +690,21 @@ impl WindowState {
                         frame.size.0, frame.size.1, self.size.0, self.size.1
                     )));
                 }
-                let mut rgba = frame.rgba;
-                if self.frame_need_swap {
-                    swap_to_bgra(&mut rgba);
+                // A frame already in flight when the reviewer paused must
+                // not replace the frozen picture: the report's time,
+                // column and screenshot all describe the pause instant.
+                if !(self.playback.is_paused() && self.last_frame.is_some()) {
+                    let mut rgba = frame.rgba;
+                    if self.frame_need_swap {
+                        swap_to_bgra(&mut rgba);
+                    }
+                    self.last_frame = Some(PresentedFrame {
+                        rgba,
+                        size: frame.size,
+                        time: frame.time,
+                        paper_x: frame.paper_x,
+                    });
                 }
-                self.last_frame = Some(PresentedFrame {
-                    rgba,
-                    size: frame.size,
-                    time: frame.time,
-                    paper_x: frame.paper_x,
-                });
             }
             Err(TryRecvError::Empty) => {
                 if !self.ui_dirty {
@@ -777,7 +788,6 @@ impl WindowState {
         let show_panel = self.show_panel;
         let playback = self.playback.clone();
         let frame_time = self.last_frame.as_ref().map_or(0.0, |frame| frame.time);
-        let paper_x = self.last_frame.as_ref().and_then(|frame| frame.paper_x);
         let mut feedback = self
             .feedback
             .take()
@@ -799,14 +809,7 @@ impl WindowState {
                     feedback_status.as_deref(),
                 );
             }
-            feedback.draw_dialog(
-                ui.ctx(),
-                frame_time,
-                &controls,
-                paper_x,
-                playback.is_paused(),
-                &playback,
-            );
+            feedback.draw_dialog(ui.ctx(), &controls, &playback);
         });
         self.feedback = Some(feedback);
         match action {
