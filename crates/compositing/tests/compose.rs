@@ -343,22 +343,29 @@ fn winter_composes_with_audio_passthrough() {
         source_fps
     );
     let audio = info.audio().expect("audio must be passed through");
+    let audio_seconds = audio.seconds.unwrap_or(0.0);
     assert!(
-        audio.seconds.unwrap_or(0.0) > 2.0,
-        "audio shorter than the composed window: {:?}",
+        (1.9..=2.1).contains(&audio_seconds),
+        "audio not trimmed to the 2 s window: {:?}",
         audio.seconds
     );
 
-    // Content check: the checked note is fully played for now ≥ 1.5 s and
-    // keeps falling below the strike line (y = 918) at 270 px/s; at now ∈
-    // [1.6, 2.0] its body still covers pixel (860, 1065) — solid mint in
-    // a chroma-safe 2×2 block.
+    // Output timestamps are rebased to the clip, so a source frame at
+    // 1.6–2.0 s lands at 1.1–1.5 s. The checked note is fully played for
+    // source now ≥ 1.5 s and keeps falling below the strike line
+    // (y = 918) at 270 px/s; in that output window its body still covers
+    // pixel (860, 1065) — solid mint in a chroma-safe 2×2 block.
     let mut decoder = VideoDecoder::open(&composed).expect("re-open composed");
     let mut checked = 0;
     for frame in decoder.by_ref() {
         let frame = frame.expect("composed frame");
         assert_eq!((frame.width, frame.height), (1920, 1080));
-        if (1.6..=2.0).contains(&frame.time) {
+        assert!(
+            (-0.05..=2.05).contains(&frame.time),
+            "windowed frame time {:.3}s escapes the rebased clip",
+            frame.time
+        );
+        if (1.1..=1.5).contains(&frame.time) {
             assert_pixel_close(&frame, 860, 1065, mint, 12, "played note body");
             checked += 1;
         }

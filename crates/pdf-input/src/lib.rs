@@ -28,6 +28,7 @@
 pub mod musicxml;
 pub mod omr;
 pub mod pdf;
+pub mod staffs;
 
 use std::path::{Path, PathBuf};
 
@@ -115,6 +116,15 @@ pub fn default_omr_backend() -> OmrBackend {
     } else {
         OmrBackend::Oemer
     }
+}
+
+/// Per-page OMR progress, emitted by the transcription pipeline as each
+/// page starts and finishes. `page` is 0-based; `seconds` on `Finished`
+/// is the wall time that page's OMR took (0.0 for cache hits).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PageProgress {
+    Started { page: usize, pages: usize },
+    Finished { page: usize, pages: usize, seconds: f64 },
 }
 
 /// How a PDF is turned into page images and OMR calls.
@@ -218,7 +228,7 @@ pub fn pdf_to_notes(
         PdfInputError::OmerUnavailable(format!("can't create scratch dir: {error}"))
     })?;
 
-    let result = transcribe_with_scratch(pdf_path, options, &scratch, false);
+    let result = transcribe_with_scratch(pdf_path, options, &scratch, false, &mut |_| {});
 
     // Best-effort cleanup; leftover temp files are harmless.
     let _ = std::fs::remove_dir_all(&scratch);
@@ -231,9 +241,15 @@ pub fn pdf_to_notes(
 /// memory (roughly `dpi² × A4 × 4` bytes per page — ~100 MB for three
 /// 300-DPI pages), so notes-only callers should stick to
 /// [`pdf_to_notes`].
-pub fn transcribe_score(
+/// Like [`transcribe_score`], but reports [`PageProgress`] for every
+/// OMR page as it starts and finishes — the hook behind the service's
+/// live-preview progress bar. Progress is fire-and-forget: the callback
+/// must never block for long, and pipeline failures still surface as
+/// the returned `Err`, not through the hook.
+pub fn transcribe_score_with_progress(
     pdf_path: impl AsRef<Path>,
     options: &TranscribeOptions,
+    on_page: &mut dyn FnMut(PageProgress),
 ) -> Result<TranscribedScore, PdfInputError> {
     let pdf_path = pdf_path.as_ref();
 
@@ -242,10 +258,17 @@ pub fn transcribe_score(
         PdfInputError::OmerUnavailable(format!("can't create scratch dir: {error}"))
     })?;
 
-    let result = transcribe_with_scratch(pdf_path, options, &scratch, true);
+    let result = transcribe_with_scratch(pdf_path, options, &scratch, true, on_page);
 
     let _ = std::fs::remove_dir_all(&scratch);
     result
+}
+
+pub fn transcribe_score(
+    pdf_path: impl AsRef<Path>,
+    options: &TranscribeOptions,
+) -> Result<TranscribedScore, PdfInputError> {
+    transcribe_score_with_progress(pdf_path, options, &mut |_| {})
 }
 
 /// The pipeline proper, against a caller-provided scratch directory so
@@ -256,6 +279,7 @@ fn transcribe_with_scratch(
     options: &TranscribeOptions,
     scratch: &Path,
     collect_images: bool,
+    on_page: &mut dyn FnMut(PageProgress),
 ) -> Result<TranscribedScore, PdfInputError> {
     let images = pdf::render_pages(pdf_path, options.dpi, scratch)?;
     // Born-digital scores carry their noteheads as positioned glyphs;
@@ -286,53 +310,103 @@ fn transcribe_with_scratch(
     let mut staves_per_system = 1_usize;
 
     for (page, image_path) in images.iter().enumerate() {
-        let xml_path = match cache_dir.as_deref().and_then(|dir| cached_xml(dir, page)) {
-            Some(cached) => cached,
-            None => {
-                let xml_path = match &options.omr {
-                    OmrBackend::Oemer => {
-                        omr::transcribe_page(image_path, page, scratch, options.deskew)?
-                    }
-                    OmrBackend::Audiveris(program) => {
-                        omr::transcribe_page_audiveris(image_path, page, scratch, program)?
-                    }
-                };
-                if let Some(dir) = &cache_dir {
-                    store_xml(dir, page, &xml_path);
-                }
-                xml_path
-            }
-        };
-        let xml =
-            std::fs::read_to_string(&xml_path).map_err(|error| PdfInputError::OmerFailed {
+        // oemer assumes every page carries staff lines and crashes in
+        // its own postprocessing when none are found — a `max()` over
+        // an empty staff list on cover, title and copyright pages.
+        // Pages the cheap detector reads as staff-less skip OMR
+        // entirely and contribute no notes; their images still reach
+        // the strip builder, whose own detector sees the same empty
+        // system set there.
+        let xml_path = if !staffs::page_has_staves(image_path) {
+            on_page(PageProgress::Finished {
                 page,
-                message: format!("can't read oemer output {}: {error}", xml_path.display()),
-            })?;
+                pages: images.len(),
+                seconds: 0.0,
+            });
+            None
+        } else {
+            Some(match cache_dir.as_deref().and_then(|dir| cached_xml(dir, page)) {
+                Some(cached) => {
+                    // A cache hit is instant work — report it as a finished
+                    // page with zero seconds so progress bars jump, not stall.
+                    on_page(PageProgress::Finished {
+                        page,
+                        pages: images.len(),
+                        seconds: 0.0,
+                    });
+                    cached
+                }
+                None => {
+                    on_page(PageProgress::Started {
+                        page,
+                        pages: images.len(),
+                    });
+                    let started = std::time::Instant::now();
+                    let xml_path = match &options.omr {
+                        OmrBackend::Oemer => {
+                            omr::transcribe_page(image_path, page, scratch, options.deskew)?
+                        }
+                        OmrBackend::Audiveris(program) => {
+                            omr::transcribe_page_audiveris(image_path, page, scratch, program)?
+                        }
+                    };
+                    if let Some(dir) = &cache_dir {
+                        store_xml(dir, page, &xml_path);
+                    }
+                    on_page(PageProgress::Finished {
+                        page,
+                        pages: images.len(),
+                        seconds: started.elapsed().as_secs_f64(),
+                    });
+                    xml_path
+                }
+            })
+        };
 
-        let parsed = musicxml::parse_musicxml(&xml)?;
+        // Staff-less pages transcribe to nothing: no notes, no sheet
+        // metas, no measures — the timeline simply doesn't advance.
+        let (mut page_notes, mut page_sheet, mut page_measures, page_length) = match xml_path {
+            Some(xml_path) => {
+                let xml = std::fs::read_to_string(&xml_path).map_err(|error| {
+                    PdfInputError::OmerFailed {
+                        page,
+                        message: format!("can't read oemer output {}: {error}", xml_path.display()),
+                    }
+                })?;
 
-        // The page's own length, in its local times — captured before
-        // the page's notes are shifted, or the offset compounds into
-        // itself and every following page's timeline inflates.
-        let page_length = parsed
-            .notes
-            .iter()
-            .map(|note| note.end_time)
-            .fold(0.0_f64, f64::max);
-        staves_per_system = staves_per_system.max(parsed.staves);
+                let parsed = musicxml::parse_musicxml(&xml)?;
 
-        let mut page_notes = parsed.notes;
-        let mut page_sheet = parsed.sheet;
+                staves_per_system = staves_per_system.max(parsed.staves);
+                // The page's own length, in its local times — captured
+                // before the page's notes are shifted, or the offset
+                // compounds into itself and every following page's
+                // timeline inflates.
+                let page_length = parsed
+                    .notes
+                    .iter()
+                    .map(|note| note.end_time)
+                    .fold(0.0_f64, f64::max);
+                (parsed.notes, parsed.sheet, parsed.measures, page_length)
+            }
+            None => (Vec::new(), Vec::new(), Vec::new(), 0.0),
+        };
+
         for (note, meta) in page_notes.iter_mut().zip(&mut page_sheet) {
             note.start_time += page_offset;
             note.end_time += page_offset;
             meta.page = page as u16;
         }
 
-        let mut page_measures = parsed.measures;
-        for span in &mut page_measures {
+        // Played occurrences number sequentially in played order (the
+        // expansion lists a written measure once per pass, each with
+        // its own played window) — the strip's runs and boxes then
+        // stay time-ordered, which the scroll map needs. Notes map
+        // back through their written page-local id, which lands them
+        // on the first occurrence's printed columns — the same ink
+        // every pass prints.
+        for (index, span) in page_measures.iter().enumerate() {
             let global = MeasureSpan {
-                measure: span.measure + measure_offset,
+                measure: measure_offset + index as u32,
                 start_time: span.start_time + page_offset,
                 duration: span.duration,
                 length_q: span.length_q,

@@ -87,11 +87,24 @@ pub fn transcribe_page(
         .map_err(|error| PdfInputError::OmerUnavailable(format!("can't run `{OMER}`: {error}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        // Keep the last few lines: oemer's failure is usually a short
+        // Python traceback, and the final line alone ("ValueError:
+        // max() arg is an empty sequence") names the exception but not
+        // the module that raised it.
         let tail = stderr
             .lines()
-            .next_back()
-            .unwrap_or("no stderr output")
-            .to_string();
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let tail = if tail.is_empty() {
+            "no stderr output".to_string()
+        } else {
+            tail
+        };
         return Err(PdfInputError::OmerFailed {
             page,
             message: tail,

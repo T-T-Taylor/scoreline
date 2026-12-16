@@ -3,8 +3,8 @@
 # proxy) is behind a profile — enable with `--profile caddy` once a
 # domain is attached.
 #
-# Copy .env.example → .env and set SCORELINE_API_KEY + (for caddy)
-# SCORELINE_DOMAIN.
+# Copy .env.example → .env and set SCORELINE_SESSION_SECRET,
+# SCORELINE_API_KEY + (for caddy) SCORELINE_DOMAIN.
 
 services:
   postgres:
@@ -42,7 +42,8 @@ services:
       # GoHighLevel marketplace app — set these to activate GHL login:
       GHL_CLIENT_ID: ${GHL_CLIENT_ID:-}
       GHL_CLIENT_SECRET: ${GHL_CLIENT_SECRET:-}
-      GHL_REDIRECT_URI: ${GHL_REDIRECT_URI:-https://${SCORELINE_DOMAIN:-app.scoreline.local}/api/auth/callback/gohighlevel}
+      GHL_REDIRECT_URI: ${GHL_REDIRECT_URI:-https://${SCORELINE_DOMAIN:-app.scoreline.local}/api/auth/callback/scoreline}
+      GHL_SCOPE: ${GHL_SCOPE:-locations.readonly offline_access}
       SCORELINE_APP_URL: ${SCORELINE_APP_URL:-https://${SCORELINE_DOMAIN:-app.scoreline.local}}
     volumes:
       - data:/data

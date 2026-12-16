@@ -1,0 +1,476 @@
+//! Live-preview bundles: the aligned timeline plus everything a browser
+//! needs to draw the overlay in real time while the recording plays.
+//!
+//! The server does the expensive shared work once per (score, recording)
+//! pair — OMR (already cached by content), chroma extraction, DTW
+//! alignment, and sheet-strip layout — and stores a JSON bundle plus two
+//! theme-neutral alpha masks ("ink" and "staff lines"). The browser then
+//! recolors, scrolls, highlights, and composites against the `<video>`
+//! clock at 60 fps, and the final export applies the same settings on
+//! the server.
+//!
+//! Bundle files are keyed by an FNV-1a hash of the two source assets
+//! (ids + storage keys + sizes) and cached under `previews/<key>/` in
+//! object storage. Theme/band/style/window are deliberately *not* in the
+//! key: changing them never rebuilds the bundle.
+
+use std::io::Cursor;
+use std::path::Path;
+
+use anyhow::{anyhow, bail, Context};
+use image::{DynamicImage, ImageFormat, RgbaImage};
+use serde::{Deserialize, Serialize};
+
+use scoreline_alignment::align;
+use scoreline_audio_features::extract_chroma_file;
+use scoreline_pdf_input::{
+    default_omr_backend, transcribe_score_with_progress, PageProgress, TranscribeOptions,
+};
+use scoreline_sheet::{
+    notes_with_printed_durations_with, SheetLayer, StripOptions, DEFAULT_BAND, PLAYHEAD_FRACTION,
+};
+
+/// Bumped whenever the bundle's JSON shape changes incompatibly.
+pub const BUNDLE_VERSION: u32 = 1;
+
+/// One aligned note in audio time — everything the falling-notes layout
+/// needs and the sheet view's timing checks use.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewNote {
+    pub pitch: u8,
+    pub audio_start: f64,
+    pub audio_end: f64,
+    pub score_start: f64,
+    pub score_end: f64,
+    pub track: u16,
+}
+
+/// One highlightable notehead on the sheet strip.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewHighlight {
+    pub audio_start: f64,
+    pub audio_end: f64,
+    /// Notehead center on the strip, strip pixels.
+    pub x: f32,
+    pub y: f32,
+    pub half_w: f32,
+    pub half_h: f32,
+    pub track: u16,
+    /// Exact ink pixels of the notehead in strip coordinates.
+    pub pixels: Vec<[i32; 2]>,
+}
+
+/// Sheet-scroll geometry and mask URLs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SheetPreview {
+    pub strip_width: u32,
+    pub strip_height: u32,
+    /// Alpha mask PNG of all non-staff-line ink (`alpha = ink coverage`).
+    pub ink_mask_url: String,
+    /// Alpha mask PNG of staff-line rows (`alpha = ink coverage`).
+    pub line_mask_url: String,
+    /// Audio time → strip x knots for the scroll map (`[time, x]`).
+    pub scroll_knots: Vec<[f64; 2]>,
+    pub highlights: Vec<PreviewHighlight>,
+    pub playhead_fraction: f32,
+    pub default_band: [f32; 4],
+    /// The build's lighting audit: does every proven-ink note light at
+    /// its onset? Absent on bundles built before this existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qa: Option<scoreline_sheet::qa::QaReport>,
+}
+
+/// The complete preview bundle returned by the API and cached on disk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewBundle {
+    pub version: u32,
+    pub audio_duration: f64,
+    pub sample_rate: u32,
+    pub confidence: f64,
+    pub notes: Vec<PreviewNote>,
+    pub sheet: SheetPreview,
+}
+
+/// Everything one bundle build produced.
+pub struct BuiltPreview {
+    pub bundle: PreviewBundle,
+    /// PNG alpha mask for non-line ink.
+    pub ink_png: Vec<u8>,
+    /// PNG alpha mask for staff-line rows.
+    pub line_png: Vec<u8>,
+}
+
+/// Which stage of a bundle build is running — the UI renders one line
+/// of stage text plus a bar from `page`/`pages`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewStage {
+    /// OMR is transcribing the score's pages.
+    Transcribing,
+    /// Chroma extraction, DTW and strip layout are running.
+    Aligning,
+}
+
+/// Live progress of a bundle build, published by the API for the
+/// browser's progress bar while the minutes-long OMR runs.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct PreviewProgress {
+    pub stage: PreviewStage,
+    /// 1-based page OMR is working on (equals `pages` while aligning).
+    pub page: usize,
+    /// Total score pages.
+    pub pages: usize,
+    /// Seconds of OMR work completed so far.
+    pub omr_seconds: f64,
+    /// Rough seconds to a finished bundle — `None` until the first
+    /// page's OMR has finished, when there's a per-page average to
+    /// extrapolate from.
+    pub eta_seconds: Option<f64>,
+}
+
+/// Rough wall time for chroma extraction + DTW + strip/masks after the
+/// last page transcribes. OMR dominates by orders of magnitude, so the
+/// constant barely moves the estimate — it mostly keeps the bar from
+/// parking at 100% while alignment runs.
+const ALIGN_STAGE_SECONDS: f64 = 12.0;
+
+/// Accumulates [`PageProgress`] events into [`PreviewProgress`]
+/// snapshots: the ETA is average seconds per finished page × pages
+/// left, plus the alignment-tail allowance.
+struct ProgressTracker<'a> {
+    sink: &'a mut dyn FnMut(PreviewProgress),
+    pages: usize,
+    pages_done: usize,
+    /// Pages whose OMR actually ran (cache hits finish instantly and
+    /// would drag the average toward zero).
+    real_pages_done: usize,
+    omr_seconds: f64,
+}
+
+impl<'a> ProgressTracker<'a> {
+    fn new(sink: &'a mut dyn FnMut(PreviewProgress)) -> Self {
+        Self {
+            sink,
+            pages: 0,
+            pages_done: 0,
+            real_pages_done: 0,
+            omr_seconds: 0.0,
+        }
+    }
+
+    fn emit(&mut self, progress: PreviewProgress) {
+        (self.sink)(progress);
+    }
+
+    fn snapshot(&self, stage: PreviewStage, page: usize) -> PreviewProgress {
+        let remaining = self.pages.saturating_sub(self.pages_done);
+        let eta_seconds = if self.real_pages_done > 0 {
+            Some(
+                self.omr_seconds / self.real_pages_done as f64 * remaining as f64
+                    + ALIGN_STAGE_SECONDS,
+            )
+        } else {
+            None
+        };
+        PreviewProgress {
+            stage,
+            page,
+            pages: self.pages,
+            omr_seconds: self.omr_seconds,
+            eta_seconds,
+        }
+    }
+
+    fn on_page(&mut self, update: PageProgress) {
+        match update {
+            PageProgress::Started { page, pages } => {
+                self.pages = pages;
+                self.emit(self.snapshot(PreviewStage::Transcribing, page + 1));
+            }
+            PageProgress::Finished {
+                page,
+                pages,
+                seconds,
+            } => {
+                self.pages = pages;
+                self.pages_done += 1;
+                self.omr_seconds += seconds;
+                if seconds > 0.0 {
+                    self.real_pages_done += 1;
+                }
+                self.emit(self.snapshot(PreviewStage::Transcribing, page + 1));
+            }
+        }
+    }
+}
+
+/// Deterministic cache key for one (score, recording) asset pair. Uses
+/// the asset ids plus storage keys and sizes so replacing either file is
+/// a different bundle. FNV-1a is enough here: the key only names cache
+/// files inside a tenant-scoped, validated store.
+pub fn preview_cache_key(
+    score_id: &str,
+    score_storage_key: &str,
+    score_size: i64,
+    recording_id: &str,
+    recording_storage_key: &str,
+    recording_size: i64,
+) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut absorb = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    absorb(b"scoreline-preview-bundle-v1");
+    for part in [
+        score_id,
+        score_storage_key,
+        recording_id,
+        recording_storage_key,
+    ] {
+        absorb(part.as_bytes());
+        absorb(&[0]);
+    }
+    absorb(&score_size.to_le_bytes());
+    absorb(&recording_size.to_le_bytes());
+    format!("{hash:016x}")
+}
+
+/// Runs the shared pipeline once and produces the bundle plus its two
+/// PNG masks. Blocking; callers run it on a blocking thread. OMR page
+/// progress streams out through `progress` — see [`PreviewProgress`]
+/// and the API's `preview-progress` endpoint.
+pub fn build_preview_bundle(
+    score_path: &Path,
+    recording_path: &Path,
+    omer_cache_dir: &Path,
+    ink_mask_url: String,
+    line_mask_url: String,
+    progress: &mut dyn FnMut(PreviewProgress),
+) -> anyhow::Result<BuiltPreview> {
+    if let Some(parent) = omer_cache_dir.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!("creating OMR cache parent {}", parent.display())
+        })?;
+    }
+    // Auto-select the strongest OMR engine available: Audiveris when
+    // its launcher is on PATH / `AUDIVERIS_BIN`, oemer otherwise — the
+    // same policy the CLI uses.
+    let options = TranscribeOptions {
+        cache_dir: Some(omer_cache_dir.to_path_buf()),
+        omr: default_omr_backend(),
+        ..TranscribeOptions::default()
+    };
+    let mut tracker = ProgressTracker::new(progress);
+    let score = transcribe_score_with_progress(score_path, &options, &mut |update| {
+        tracker.on_page(update)
+    })
+    .context("transcribing the score")?;
+    tracker.emit(PreviewProgress {
+        stage: PreviewStage::Aligning,
+        page: tracker.pages,
+        pages: tracker.pages,
+        omr_seconds: tracker.omr_seconds,
+        eta_seconds: Some(ALIGN_STAGE_SECONDS),
+    });
+    let strip_options = StripOptions {
+        uniform_measures: true,
+    };
+    let (notes, strip) =
+        notes_with_printed_durations_with(&score, score.staves_per_system, &strip_options)
+            .context("building the sheet strip")?;
+    if notes.is_empty() {
+        bail!("the score transcribed to no notes — is this really sheet music?");
+    }
+    let chroma =
+        extract_chroma_file(recording_path).context("extracting audio features")?;
+    let aligned = align(&notes, &chroma, Default::default()).context("aligning score to recording")?;
+    let confidence = aligned.overall_confidence();
+    let layer = SheetLayer::build_with_strip(&score, &aligned.timeline, strip)
+        .context("building the sheet layer")?;
+
+    let sheet = layer.strip();
+    let (ink_png, line_png) = build_masks(sheet)?;
+
+    let mut scroll_knots: Vec<[f64; 2]> = layer
+        .scroll_knots()
+        .iter()
+        .map(|knot| [knot.time, f64::from(knot.x)])
+        .collect();
+    // World-readable as plain arrays; keep sorted by time for the
+    // browser's binary search.
+    scroll_knots.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
+
+    let highlights = layer
+        .highlights()
+        .iter()
+        .map(|highlight| PreviewHighlight {
+            audio_start: highlight.audio_start,
+            audio_end: highlight.audio_end,
+            x: highlight.spot.x,
+            y: highlight.spot.y,
+            half_w: highlight.spot.half_w,
+            half_h: highlight.spot.half_h,
+            track: highlight.spot.track,
+            pixels: highlight
+                .spot
+                .pixels
+                .iter()
+                .map(|&(x, y)| [x, y])
+                .collect(),
+        })
+        .collect();
+
+    let preview_notes = aligned
+        .timeline
+        .notes
+        .iter()
+        .map(|note| PreviewNote {
+            pitch: note.pitch,
+            audio_start: note.audio_start,
+            audio_end: note.audio_end,
+            score_start: note.score_start,
+            score_end: note.score_end,
+            track: note.track,
+        })
+        .collect();
+
+    let bundle = PreviewBundle {
+        version: BUNDLE_VERSION,
+        audio_duration: aligned.timeline.audio_duration,
+        sample_rate: aligned.timeline.sample_rate,
+        confidence,
+        notes: preview_notes,
+        sheet: SheetPreview {
+            strip_width: sheet.width,
+            strip_height: sheet.height,
+            ink_mask_url,
+            line_mask_url,
+            scroll_knots,
+            highlights,
+            playhead_fraction: PLAYHEAD_FRACTION,
+            default_band: [
+                DEFAULT_BAND.x,
+                DEFAULT_BAND.y,
+                DEFAULT_BAND.width,
+                DEFAULT_BAND.height,
+            ],
+            qa: Some(layer.qa().clone()),
+        },
+    };
+    // The build audits itself: a bundle whose notes do not light says
+    // so here, in the build log, before any user ever plays it.
+    let qa = layer.qa();
+    tracing::info!(
+        proven = qa.proven_notes,
+        lit = qa.lit_notes,
+        repaired = qa.repaired_notes,
+        dark = qa.dark_notes.len(),
+        coverage = format!("{:.4}", qa.coverage),
+        "highlight QA: {} / {} proven-ink notes light at their onset; {} repaired, {} dark",
+        qa.lit_notes,
+        qa.proven_notes,
+        qa.repaired_notes,
+        qa.dark_notes.len()
+    );
+    for dark in qa.dark_notes.iter().take(12) {
+        tracing::warn!(
+            pitch = dark.pitch,
+            audio_time = dark.audio_time,
+            score_time = dark.score_time,
+            x = dark.x,
+            y = dark.y,
+            origin = %dark.origin,
+            "highlight QA: dark note at onset"
+        );
+    }
+    Ok(BuiltPreview {
+        bundle,
+        ink_png,
+        line_png,
+    })
+}
+
+/// Splits the strip's ink coverage into two alpha masks: staff-line rows
+/// (same ±1 px row band as `SheetLayer`) and everything else. Both keep
+/// the antialiased coverage as alpha so the browser can tint them with
+/// theme colors.
+fn build_masks(sheet: &scoreline_sheet::SheetStrip) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+    let width = sheet.width;
+    let height = sheet.height;
+    let mut line_rows = vec![false; height as usize];
+    for rows in &sheet.staff_rows {
+        for &row in rows {
+            let centre = row.round() as i64;
+            for delta in -1..=1 {
+                let row = centre + delta;
+                if row >= 0 && (row as usize) < line_rows.len() {
+                    line_rows[row as usize] = true;
+                }
+            }
+        }
+    }
+
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| anyhow!("strip dimensions overflow"))?;
+    let mut ink = vec![0u8; pixel_count * 4];
+    let mut lines = vec![0u8; pixel_count * 4];
+    for (y, is_line) in line_rows.iter().copied().enumerate() {
+        for x in 0..width as usize {
+            let source = (y * width as usize + x) * 4;
+            let coverage = 1.0
+                - f32::from(
+                    sheet.rgba[source]
+                        .min(sheet.rgba[source + 1])
+                        .min(sheet.rgba[source + 2]),
+                ) / 255.0;
+            let alpha = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let target = if is_line { &mut lines } else { &mut ink };
+            target[source + 3] = alpha;
+        }
+    }
+    Ok((
+        encode_mask_png(width, height, ink)?,
+        encode_mask_png(width, height, lines)?,
+    ))
+}
+
+/// Encodes an RGBA buffer (black RGB, coverage in alpha) as a PNG.
+fn encode_mask_png(width: u32, height: u32, pixels: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+    let image = RgbaImage::from_raw(width, height, pixels)
+        .ok_or_else(|| anyhow!("mask buffer does not match {width}x{height}"))?;
+    let mut cursor = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(image)
+        .write_to(&mut cursor, ImageFormat::Png)
+        .context("encoding mask PNG")?;
+    Ok(cursor.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_key_is_stable_and_content_sensitive() {
+        let key = preview_cache_key("s1", "assets/a.pdf", 10, "r1", "assets/b.mp4", 20);
+        assert_eq!(
+            key,
+            preview_cache_key("s1", "assets/a.pdf", 10, "r1", "assets/b.mp4", 20)
+        );
+        assert_ne!(
+            key,
+            preview_cache_key("s1", "assets/a.pdf", 11, "r1", "assets/b.mp4", 20)
+        );
+        assert_ne!(
+            key,
+            preview_cache_key("s2", "assets/a.pdf", 10, "r1", "assets/b.mp4", 20)
+        );
+        assert_eq!(key.len(), 16);
+    }
+}

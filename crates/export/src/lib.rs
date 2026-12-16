@@ -19,7 +19,7 @@ use scoreline_alignment::AlignmentError;
 use scoreline_audio_features::AudioError;
 use scoreline_compositing::{compose_video, ComposeParams, ComposeStats, CompositingError};
 use scoreline_core::{Rect, RenderConfig, StyleType, Theme};
-use scoreline_pdf_input::{transcribe_score, PdfInputError, TranscribeOptions};
+use scoreline_pdf_input::{default_omr_backend, transcribe_score, PdfInputError, TranscribeOptions};
 use scoreline_sheet::{
     notes_with_printed_durations_with, SheetError, SheetLayer, StripOptions, DEFAULT_BAND,
 };
@@ -68,7 +68,10 @@ impl Default for ExportJob {
             output: PathBuf::new(),
             style: StyleType::Horizontal,
             window: None,
-            transcribe: TranscribeOptions::default(),
+            transcribe: TranscribeOptions {
+                omr: default_omr_backend(),
+                ..TranscribeOptions::default()
+            },
             theme: None,
             band: None,
             opacity: None,
@@ -227,6 +230,7 @@ pub fn run_job(
                 style: StyleType::Falling,
                 position: Rect::default(),
                 theme: job.theme.clone().unwrap_or_default(),
+                opacity: job.opacity.unwrap_or(1.0),
                 ..RenderConfig::default()
             },
             None,

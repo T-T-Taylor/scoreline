@@ -412,6 +412,7 @@ async fn exchange_code(
         .await
         .map_err(|error| ApiError::Internal(format!("reading GHL token response: {error}")))?;
     if !status.is_success() {
+        tracing::error!(status = %status, body = %text, "GHL token exchange failed");
         return Err(ApiError::BadRequest(format!(
             "GHL token exchange returned {status}: {text}"
         )));
@@ -438,6 +439,7 @@ async fn fetch_userinfo(
         .await
         .map_err(|error| ApiError::Internal(format!("reading GHL userinfo response: {error}")))?;
     if !status.is_success() {
+        tracing::error!(status = %status, body = %text, "GHL userinfo failed");
         return Err(ApiError::BadRequest(format!(
             "GHL userinfo returned {status}: {text}"
         )));

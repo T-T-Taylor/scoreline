@@ -310,6 +310,94 @@ struct RawMeasure {
     length_q: f32,
 }
 
+/// The repeat structure one written measure carries, read from its
+/// `<barline>` children: forward/backward repeat signs, the backward
+/// sign's total pass count, and the ending numbers (1./2. volta) the
+/// measure belongs to.
+#[derive(Default, Clone, PartialEq, Debug)]
+struct MeasureRepeat {
+    forward: bool,
+    backward: bool,
+    /// Total passes the section plays when this measure ends one
+    /// (`<repeat times="N">`, default 2 = play twice).
+    times: u32,
+    /// Ending numbers covering this measure — empty when the measure
+    /// sits outside any volta bracket and plays on every pass.
+    endings: Vec<u32>,
+}
+
+/// Expands the written measure sequence into played order: backward
+/// repeats jump to the section's forward sign (or the piece start),
+/// replaying until the pass count is met; ending measures play only
+/// on the passes their numbers cover. Forward signs reset the pass
+/// and the section start; leaving an ending region resets the pass
+/// too, so a following repeat-less section's endings still work.
+fn build_played_sequence(repeats: &[MeasureRepeat]) -> Vec<usize> {
+    let count = repeats.len();
+    let mut played: Vec<usize> = Vec::with_capacity(count);
+    let mut repeat_start = 0usize;
+    let mut pass: u32 = 1;
+    let mut leaving_ending = false;
+    // A forward sign opened a section that hasn't closed yet. Reaching
+    // that sign again on a replay must NOT reset the pass — the pass
+    // belongs to the section, and resetting it on every loop is how a
+    // forward sign inside the repeated section repeats forever.
+    let mut section_open = false;
+    let mut i = 0usize;
+    let mut guard = 0usize;
+    while i < count {
+        guard += 1;
+        if guard > 10_000 {
+            // Pathological structure (malformed nesting): keep the
+            // written order rather than looping forever.
+            for index in i..count {
+                played.push(index);
+            }
+            break;
+        }
+        let repeat = &repeats[i];
+        if !repeat.endings.is_empty() && !repeat.endings.contains(&pass) {
+            // This volta doesn't play on the current pass.
+            i += 1;
+            continue;
+        }
+        if repeat.endings.is_empty() && leaving_ending {
+            // Out of the ending region: the next section's endings
+            // count passes from one again.
+            pass = 1;
+            leaving_ending = false;
+        }
+        if repeat.forward && !section_open {
+            repeat_start = i;
+            pass = 1;
+            section_open = true;
+        }
+        leaving_ending = !repeat.endings.is_empty();
+        played.push(i);
+        if repeat.backward {
+            let times = repeat.times.max(2);
+            if pass < times {
+                pass += 1;
+                i = repeat_start;
+                // The jump leaves the ending region behind — the plain
+                // measures at the section start must not read the old
+                // "just left an ending" state and reset the pass (that
+                // looped the section forever).
+                leaving_ending = false;
+                continue;
+            }
+            // Section closed: a following backward with no forward
+            // sign of its own repeats from just past here.
+            pass = 1;
+            leaving_ending = false;
+            section_open = false;
+            repeat_start = i + 1;
+        }
+        i += 1;
+    }
+    played
+}
+
 /// Reads the `<clef>` declarations of an `<attributes>` element into the
 /// walk's per-staff clef table.
 fn read_clefs(attributes: Node<'_, '_>, walk: &mut PartWalk) {
@@ -389,6 +477,11 @@ pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
     let mut tempos: Vec<TempoChange> = Vec::new();
     let mut raw: Vec<RawNote> = Vec::new();
     let mut raw_measures: Vec<RawMeasure> = Vec::new();
+    // Repeat structure, read from the score's first part (the same
+    // part whose measures drive the sheet geometry): one entry per
+    // written measure, in order.
+    let mut repeats: Vec<MeasureRepeat> = Vec::new();
+    let mut open_endings: Vec<u32> = Vec::new();
     let mut walked_measures: Vec<WalkedMeasure> = Vec::new();
     let mut has_ties = false;
     let mut max_staves = 1_usize;
@@ -418,6 +511,13 @@ pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
             .children()
             .filter(|node| node.tag_name().name() == "measure")
         {
+            // A measure's repeat marks: the ending region it inherits
+            // (a volta bracket spans measures) plus what its own
+            // barlines declare.
+            let mut measure_repeat = MeasureRepeat::default();
+            if part_index == 0 {
+                measure_repeat.endings.extend(open_endings.iter().copied());
+            }
             walk.measure_start_q = walk.abs_q;
             walk.measure_max_q = walk.abs_q;
             let measure_first_raw = raw.len();
@@ -486,6 +586,52 @@ pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
                         }
                         handle_note(element, &mut walk, base_track, &instrument, &mut raw);
                     }
+                    "barline" if part_index == 0 => {
+                        for child in element.children() {
+                            match child.tag_name().name() {
+                                "repeat" => match child.attribute("direction") {
+                                    Some("forward") => measure_repeat.forward = true,
+                                    Some("backward") => {
+                                        measure_repeat.backward = true;
+                                        if let Some(times) = child
+                                            .attribute("times")
+                                            .and_then(|text| text.trim().parse::<u32>().ok())
+                                            .filter(|times| *times >= 2)
+                                        {
+                                            measure_repeat.times = times;
+                                        }
+                                    }
+                                    _ => {}
+                                },
+                                "ending" => {
+                                    let numbers: Vec<u32> = child
+                                        .attribute("number")
+                                        .map(|text| {
+                                            text.split(',')
+                                                .filter_map(|part| part.trim().parse::<u32>().ok())
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    if numbers.is_empty() {
+                                        continue;
+                                    }
+                                    for &number in &numbers {
+                                        if !measure_repeat.endings.contains(&number) {
+                                            measure_repeat.endings.push(number);
+                                        }
+                                    }
+                                    match child.attribute("type") {
+                                        // The bracket closes after this measure.
+                                        Some("stop") | Some("discontinue") => {
+                                            open_endings.clear();
+                                        }
+                                        _ => open_endings = numbers,
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 walk.measure_max_q = walk.measure_max_q.max(walk.abs_q);
@@ -512,6 +658,7 @@ pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
                     .measure_len_q = length_q;
             }
             if part_index == 0 {
+                repeats.push(measure_repeat);
                 // Measures drive scroll geometry: the score's first part
                 // defines them.
                 raw_measures.push(RawMeasure {
@@ -553,11 +700,73 @@ pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
 
     // OMR timing repair runs before the tempo map, so note and measure
     // seconds derive from the repaired quarter positions.
-    let raw_measures = if has_ties {
+    let mut raw_measures = if has_ties {
         raw_measures
     } else {
         repair_timing(&mut raw, &raw_measures, &walked_measures)
     };
+
+    // Repeats: expand the written timeline into the played one, so the
+    // note list matches what the recording actually plays — the
+    // alignment maps played music, and every repeated pass gets its own
+    // note events pointing at the same printed ink. The scroll's
+    // measure windows inherit the expansion (one window per pass), so
+    // the playhead walks the printed strip once and jumps back at the
+    // repeat. Expansion is per page: a repeat section spanning a page
+    // turn replays from the next page's first measure.
+    let played = build_played_sequence(&repeats);
+    if std::env::var("SCORELINE_REPEAT_DEBUG").is_ok() && played.len() != repeats.len() {
+        eprintln!(
+            "repeat debug: written {} -> played {:?}",
+            repeats.len(),
+            &played[..played.len().min(60)]
+        );
+    }
+    if played.len() > raw_measures.len() {
+        let mut played_measures: Vec<RawMeasure> = Vec::with_capacity(played.len());
+        let mut played_tempos: Vec<TempoChange> = Vec::new();
+        let mut by_measure: std::collections::BTreeMap<u32, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (index, note) in raw.iter().enumerate() {
+            by_measure.entry(note.measure).or_default().push(index);
+        }
+        let mut expanded: Vec<RawNote> =
+            Vec::with_capacity(raw.len() * played.len() / raw_measures.len().max(1));
+        let mut played_cursor = 0.0f64;
+        for &written_index in &played {
+            let written = &raw_measures[written_index];
+            let span = (written.end_q - written.start_q).max(0.0);
+            played_measures.push(RawMeasure {
+                measure: written.measure,
+                start_q: played_cursor,
+                end_q: played_cursor + span,
+                length_q: written.length_q,
+            });
+            // A tempo inside the section fires on every pass.
+            for tempo in &tempos {
+                if tempo.quarters >= written.start_q - 1e-9
+                    && tempo.quarters <= written.end_q + 1e-9
+                {
+                    played_tempos.push(TempoChange {
+                        quarters: played_cursor + (tempo.quarters - written.start_q),
+                        bpm: tempo.bpm,
+                    });
+                }
+            }
+            if let Some(indexes) = by_measure.get(&written.measure) {
+                for &note_index in indexes {
+                    let note = &raw[note_index];
+                    let mut clone = note.clone();
+                    clone.start_q = played_cursor + (note.start_q - written.start_q);
+                    expanded.push(clone);
+                }
+            }
+            played_cursor += span;
+        }
+        raw = expanded;
+        raw_measures = played_measures;
+        tempos = played_tempos;
+    }
 
     tempos.sort_by(|a, b| {
         a.quarters
@@ -1146,6 +1355,79 @@ mod tests {
 
     fn starts(notes: &[NoteEvent]) -> Vec<f64> {
         notes.iter().map(|note| note.start_time).collect()
+    }
+
+    #[test]
+    fn a_section_between_repeat_signs_plays_twice() {
+        // m1 C4 | m2 :|| D4 | m3 E4 | m4 F4 :|| — the section m2..m4
+        // replays once. The forward sign sits INSIDE the replayed
+        // range: it must not reset the pass on every loop (that
+        // repeated the section forever).
+        let c4 = note_xml("C", 4, 4, "");
+        let d4 = note_xml("D", 4, 4, "");
+        let e4 = note_xml("E", 4, 4, "");
+        let f4 = note_xml("F", 4, 4, "");
+        let xml = score(&[
+            ("1", &format!("<attributes><divisions>4</divisions></attributes>{c4}")),
+            (
+                "2",
+                &format!(
+                    "<barline location=\"left\"><repeat direction=\"forward\"/></barline>{d4}"
+                ),
+            ),
+            ("3", &e4),
+            (
+                "4",
+                &format!(
+                    "{f4}<barline location=\"right\"><repeat direction=\"backward\"/></barline>"
+                ),
+            ),
+        ]);
+        let parsed = notes(&xml);
+        assert_eq!(
+            parsed.iter().map(|note| note.pitch).collect::<Vec<_>>(),
+            vec![60, 62, 64, 65, 62, 64, 65],
+            "m1, then m2..m4 twice"
+        );
+        assert_eq!(
+            starts(&parsed),
+            vec![0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0],
+            "the replay continues the timeline instead of rewinding it"
+        );
+    }
+
+    #[test]
+    fn endings_play_on_their_own_pass() {
+        // m1 C4 | m2 D4 (1. volta, backward) | m3 E4 (2. volta) —
+        // pass 1 plays m1, m2; pass 2 skips the 1. volta, plays m3.
+        let c4 = note_xml("C", 4, 4, "");
+        let d4 = note_xml("D", 4, 4, "");
+        let e4 = note_xml("E", 4, 4, "");
+        let xml = score(&[
+            ("1", &format!("<attributes><divisions>4</divisions></attributes>{c4}")),
+            (
+                "2",
+                &format!(
+                    "<barline location=\"right\"><ending number=\"1\" type=\"start\"/></barline>{d4}\
+                     <barline location=\"right\"><ending number=\"1\" type=\"stop\"/>\
+                     <repeat direction=\"backward\"/></barline>"
+                ),
+            ),
+            (
+                "3",
+                &format!(
+                    "<barline location=\"left\"><ending number=\"2\" type=\"start\"/></barline>{e4}\
+                     <barline location=\"right\"><ending number=\"2\" type=\"stop\"/></barline>"
+                ),
+            ),
+        ]);
+        let parsed = notes(&xml);
+        assert_eq!(
+            parsed.iter().map(|note| note.pitch).collect::<Vec<_>>(),
+            vec![60, 62, 60, 64],
+            "m1, m2; replay m1, skip the 1. volta, m3"
+        );
+        assert_eq!(starts(&parsed), vec![0.0, 0.5, 1.0, 1.5]);
     }
 
     #[test]

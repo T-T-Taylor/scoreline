@@ -1,7 +1,7 @@
 //! The Scoreline web API (axum). Surface:
 //!
 //! - `/health` — liveness for compose
-//! - `/api/auth/{login,callback/gohighlevel,dev,logout,me}` — sessions:
+//! - `/api/auth/{login,callback/scoreline,dev,logout,me}` — sessions:
 //!   GHL Marketplace OAuth (dormant until `GHL_CLIENT_ID` exists) plus
 //!   the env-gated dev login; session is an httpOnly JWT cookie.
 //! - projects (create/list) and assets (multipart upload, metadata)
@@ -20,7 +20,7 @@ use std::convert::Infallible;
 
 use axum::extract::multipart::Multipart;
 use axum::extract::{Extension, Path, Query, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -28,6 +28,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use sqlx::Row;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
 use scoreline_core::Theme;
@@ -36,6 +37,7 @@ use scoreline_feedback::{FeedbackReport, SCHEMA_VERSION};
 use scoreline_service::auth::{self, AuthContext};
 use scoreline_service::error::ApiError;
 use scoreline_service::models::{infer_kind, Asset, FeedbackRow, Project, Render, RenderInput};
+use scoreline_service::preview::{self, PreviewBundle};
 use scoreline_service::AppState;
 
 /// Generous cap for one uploaded file (recording videos are large).
@@ -47,7 +49,7 @@ pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .route("/api/auth/login", get(auth::login))
-        .route("/api/auth/callback/gohighlevel", get(auth::callback))
+        .route("/api/auth/callback/scoreline", get(auth::callback))
         .route("/api/auth/dev", post(auth::dev_login))
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/me", get(auth::me))
@@ -75,6 +77,22 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/projects/{project_id}/renders/{render_id}/output",
             get(download_output),
+        )
+        .route(
+            "/api/projects/{project_id}/preview-bundle",
+            post(create_preview_bundle),
+        )
+        .route(
+            "/api/projects/{project_id}/preview-bundle/masks/{mask}",
+            get(preview_mask),
+        )
+        .route(
+            "/api/projects/{project_id}/preview-progress",
+            get(preview_progress),
+        )
+        .route(
+            "/api/projects/{project_id}/preview-version",
+            get(preview_version),
         )
         .route("/api/assets/{asset_id}/file", get(download_asset))
         .route("/api/feedback", post(create_feedback).get(list_feedback))
@@ -235,6 +253,17 @@ async fn spa_fallback(State(state): State<AppState>, request: Request) -> Respon
             if let Ok(value) = header::HeaderValue::from_str(content_type) {
                 response.headers_mut().insert(header::CONTENT_TYPE, value);
             }
+            // Vite fingerprints everything under assets/, so those files
+            // are safe to cache forever; index.html must always revalidate
+            // so a deploy is picked up on the next load.
+            let cache = if relative.starts_with("assets/") {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            };
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, header::HeaderValue::from_static(cache));
             response
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
@@ -275,12 +304,19 @@ async fn create_project(
     Extension(ctx): Extension<AuthContext>,
     Json(body): Json<CreateProject>,
 ) -> Result<(StatusCode, Json<Project>), ApiError> {
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::BadRequest("project name is required".into()));
+    }
+    if name.chars().count() > 200 {
+        return Err(ApiError::BadRequest("project name is too long".into()));
+    }
     let row = sqlx::query_as::<_, Project>(
         "INSERT INTO projects (id, tenant_id, name) VALUES ($1, $2, $3) RETURNING *",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(ctx.tenant_id())
-    .bind(body.name.trim().to_string())
+    .bind(name)
     .fetch_one(&state.db)
     .await?;
     Ok((StatusCode::CREATED, Json(row)))
@@ -303,6 +339,17 @@ async fn list_projects(
 // Assets
 // ---------------------------------------------------------------------------
 
+/// Removes a scratch upload on error, or if the request is dropped
+/// mid-upload (client disconnect), so `tmp/uploads` never accumulates
+/// partial recordings.
+struct TempFileGuard(std::path::PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 async fn upload_asset(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthContext>,
@@ -311,78 +358,106 @@ async fn upload_asset(
 ) -> Result<(StatusCode, Json<Asset>), ApiError> {
     ensure_project(&state, ctx.tenant_id(), &project.project_id).await?;
 
-    let mut file_bytes: Option<Vec<u8>> = None;
-    let mut file_name: Option<String> = None;
-    let mut kind: Option<String> = None;
-
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|error| ApiError::BadRequest(format!("multipart error: {error}")))?
-    {
-        match field.name() {
-            Some("file") => {
-                file_name = field.file_name().map(str::to_owned);
-                let bytes = field
-                    .bytes()
-                    .await
-                    .map_err(|error| ApiError::BadRequest(format!("upload error: {error}")))?
-                    .to_vec();
-                if bytes.len() as u64 > MAX_UPLOAD_BYTES {
-                    return Err(ApiError::BadRequest("file too large".into()));
-                }
-                file_bytes = Some(bytes);
-            }
-            Some("kind") => {
-                kind = Some(
-                    field
-                        .text()
-                        .await
-                        .map_err(|error| ApiError::BadRequest(format!("kind field: {error}")))?,
-                );
-            }
-            _ => {}
-        }
-    }
-
-    let bytes = file_bytes.ok_or_else(|| ApiError::BadRequest("missing file field".into()))?;
-    let file_name = file_name
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| ApiError::BadRequest("missing file name".into()))?;
-    let extension = std::path::Path::new(&file_name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("");
-    let kind = kind.unwrap_or_else(|| infer_kind(extension).to_string());
-    if kind != "score" && kind != "recording" {
-        return Err(ApiError::BadRequest(format!("unknown asset kind: {kind}")));
-    }
-
     let id = uuid::Uuid::new_v4().to_string();
-    let storage_key = if extension.is_empty() {
-        format!("assets/{id}")
-    } else {
-        format!("assets/{id}.{extension}")
-    };
-    state
-        .storage
-        .put_bytes(&storage_key, &bytes)
-        .map_err(internal)?;
+    // Stream to a temp file under the shared volume instead of buffering
+    // the whole upload in memory: recordings are routinely hundreds of MB
+    // and the cap is 4 GiB.
+    let temp_path = state
+        .config
+        .data_dir
+        .join("tmp")
+        .join("uploads")
+        .join(format!("{id}.upload"));
+    let _cleanup = TempFileGuard(temp_path.clone());
 
-    let row = sqlx::query_as::<_, Asset>(
-        "INSERT INTO assets (id, tenant_id, project_id, kind, storage_key, original_name, size_bytes)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
-    )
-    .bind(&id)
-    .bind(ctx.tenant_id())
-    .bind(&project.project_id)
-    .bind(&kind)
-    .bind(&storage_key)
-    .bind(&file_name)
-    .bind(bytes.len() as i64)
-    .fetch_one(&state.db)
-    .await?;
-    Ok((StatusCode::CREATED, Json(row)))
+    let result: Result<(StatusCode, Json<Asset>), ApiError> = async {
+        let mut file_size: Option<u64> = None;
+        let mut file_name: Option<String> = None;
+        let mut kind: Option<String> = None;
+        let mut written = 0_u64;
+
+        while let Some(mut field) = multipart
+            .next_field()
+            .await
+            .map_err(|error| ApiError::BadRequest(format!("multipart error: {error}")))?
+        {
+            match field.name() {
+                Some("file") => {
+                    file_name = field.file_name().map(str::to_owned);
+                    if let Some(parent) = temp_path.parent() {
+                        tokio::fs::create_dir_all(parent).await.map_err(internal)?;
+                    }
+                    let mut file = tokio::fs::File::create(&temp_path).await.map_err(internal)?;
+                    while let Some(chunk) = field
+                        .chunk()
+                        .await
+                        .map_err(|error| ApiError::BadRequest(format!("upload error: {error}")))?
+                    {
+                        written += chunk.len() as u64;
+                        if written > MAX_UPLOAD_BYTES {
+                            return Err(ApiError::BadRequest("file too large".into()));
+                        }
+                        file.write_all(&chunk).await.map_err(internal)?;
+                    }
+                    file.flush().await.map_err(internal)?;
+                    file_size = Some(written);
+                }
+                Some("kind") => {
+                    kind = Some(
+                        field
+                            .text()
+                            .await
+                            .map_err(|error| ApiError::BadRequest(format!("kind field: {error}")))?,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        let size = file_size.ok_or_else(|| ApiError::BadRequest("missing file field".into()))?;
+        let file_name = file_name
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| ApiError::BadRequest("missing file name".into()))?;
+        let extension = std::path::Path::new(&file_name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .filter(|ext| !ext.is_empty() && ext.chars().all(|ch| ch.is_ascii_alphanumeric()))
+            .unwrap_or("");
+        let kind = kind.unwrap_or_else(|| infer_kind(extension).to_string());
+        if kind != "score" && kind != "recording" {
+            return Err(ApiError::BadRequest(format!("unknown asset kind: {kind}")));
+        }
+
+        let storage_key = if extension.is_empty() {
+            format!("assets/{id}")
+        } else {
+            format!("assets/{id}.{extension}")
+        };
+        let storage = state.storage.clone();
+        let tmp = temp_path.clone();
+        let key = storage_key.clone();
+        tokio::task::spawn_blocking(move || storage.put_file(&tmp, &key))
+            .await
+            .map_err(|error| ApiError::Internal(format!("upload store task: {error}")))?
+            .map_err(internal)?;
+
+        let row = sqlx::query_as::<_, Asset>(
+            "INSERT INTO assets (id, tenant_id, project_id, kind, storage_key, original_name, size_bytes)
+             VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
+        )
+        .bind(&id)
+        .bind(ctx.tenant_id())
+        .bind(&project.project_id)
+        .bind(&kind)
+        .bind(&storage_key)
+        .bind(&file_name)
+        .bind(size as i64)
+        .fetch_one(&state.db)
+        .await?;
+        Ok((StatusCode::CREATED, Json(row)))
+    }
+    .await;
+    result
 }
 
 async fn list_assets(
@@ -405,9 +480,18 @@ async fn download_asset(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthContext>,
     Path(ids): Path<(String,)>,
+    headers: HeaderMap,
+    Query(query): Query<DownloadQuery>,
 ) -> Result<Response, ApiError> {
     let asset = fetch_asset_owned(&state, ctx.tenant_id(), &ids.0).await?;
-    stream_file(&state, &asset.storage_key, &asset.original_name).await
+    stream_file(
+        &state,
+        &asset.storage_key,
+        &asset.original_name,
+        wants_download(&query),
+        range_header(&headers),
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -422,14 +506,25 @@ async fn create_render(
 ) -> Result<(StatusCode, Json<Render>), ApiError> {
     ensure_project(&state, ctx.tenant_id(), &project.project_id).await?;
 
-    let score_kind = fetch_asset_kind(&state, ctx.tenant_id(), &body.score_asset_id).await?;
+    let score_kind = fetch_asset_kind(
+        &state,
+        ctx.tenant_id(),
+        &project.project_id,
+        &body.score_asset_id,
+    )
+    .await?;
     if score_kind != "score" {
         return Err(ApiError::BadRequest(
             "score_asset_id must reference a PDF asset".into(),
         ));
     }
-    let recording_kind =
-        fetch_asset_kind(&state, ctx.tenant_id(), &body.recording_asset_id).await?;
+    let recording_kind = fetch_asset_kind(
+        &state,
+        ctx.tenant_id(),
+        &project.project_id,
+        &body.recording_asset_id,
+    )
+    .await?;
     if recording_kind != "recording" {
         return Err(ApiError::BadRequest(
             "recording_asset_id must reference a recording asset".into(),
@@ -447,6 +542,13 @@ async fn create_render(
         return Err(ApiError::BadRequest(
             "start_sec and end_sec go together".into(),
         ));
+    }
+    if let (Some(start), Some(end)) = (body.start_sec, body.end_sec) {
+        if !start.is_finite() || !end.is_finite() || start < 0.0 || end < start {
+            return Err(ApiError::BadRequest(
+                "window must satisfy 0 ≤ start_sec ≤ end_sec".into(),
+            ));
+        }
     }
     // Validate the overrides parse to real theme/band types rather than
     // storing user-supplied JSON the worker would choke on later.
@@ -548,6 +650,327 @@ async fn cancel_render(
         ApiError::BadRequest("render is not queued/running (already terminal or unknown)".into())
     })?;
     Ok(Json(row))
+}
+
+// ---------------------------------------------------------------------------
+// Live preview bundles
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct PreviewBundleRequest {
+    score_asset_id: String,
+    recording_asset_id: String,
+}
+
+#[derive(Deserialize)]
+struct PreviewQuery {
+    score_asset_id: String,
+    recording_asset_id: String,
+}
+
+/// Builds (or returns a cached) live-preview bundle for a score/recording
+/// pair: alignment timeline + sheet-strip geometry + mask URLs. The first
+/// call runs OMR/chroma/DTW/strip layout on a blocking thread; later calls
+/// read `previews/<key>/bundle.json` straight from storage.
+async fn create_preview_bundle(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(project): Path<ProjectId>,
+    Json(body): Json<PreviewBundleRequest>,
+) -> Result<Response, ApiError> {
+    ensure_project(&state, ctx.tenant_id(), &project.project_id).await?;
+    let (score, recording, cache_key) = resolve_preview_pair(
+        &state,
+        ctx.tenant_id(),
+        &project.project_id,
+        &body.score_asset_id,
+        &body.recording_asset_id,
+    )
+    .await?;
+
+    let bundle_key = format!("previews/{cache_key}/bundle.json");
+    let ink_key = format!("previews/{cache_key}/ink.png");
+    let line_key = format!("previews/{cache_key}/line.png");
+    if state.storage.exists(&bundle_key)
+        && state.storage.exists(&ink_key)
+        && state.storage.exists(&line_key)
+    {
+        if let Ok(path) = state.storage.read_path(&bundle_key) {
+            match tokio::fs::read(&path).await {
+                Ok(bytes) => match serde_json::from_slice::<PreviewBundle>(&bytes) {
+                    Ok(bundle) if bundle.version == preview::BUNDLE_VERSION => {
+                        // Serve the cached bytes verbatim: parsing then
+                        // re-serializing is slower and serde_json's default
+                        // float parser can shift a few f64s by one ulp.
+                        let mut response = Response::new(axum::body::Body::from(bytes));
+                        response.headers_mut().insert(
+                            header::CONTENT_TYPE,
+                            header::HeaderValue::from_static("application/json"),
+                        );
+                        attach_bundle_revision(&state, &bundle_key, &mut response).await;
+                        return Ok(response);
+                    }
+                    Ok(_) => {
+                        tracing::warn!("cached preview bundle version is stale; rebuilding");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "cached preview bundle is unreadable; rebuilding");
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(%error, "cached preview bundle disappeared; rebuilding");
+                }
+            }
+        }
+    }
+
+    let score_path = state
+        .storage
+        .read_path(&score.storage_key)
+        .map_err(|_| ApiError::NotFound)?;
+    let recording_path = state
+        .storage
+        .read_path(&recording.storage_key)
+        .map_err(|_| ApiError::NotFound)?;
+    let mask_base = format!(
+        "/api/projects/{}/preview-bundle/masks",
+        project.project_id
+    );
+    let query = format!(
+        "score_asset_id={}&recording_asset_id={}",
+        body.score_asset_id, body.recording_asset_id
+    );
+    let ink_url = format!("{mask_base}/ink?{query}");
+    let line_url = format!("{mask_base}/line?{query}");
+    let omer_cache_dir = state.config.omer_cache_dir.clone();
+
+    // The builder streams progress snapshots into storage as each OMR
+    // page starts/finishes; the browser polls `preview-progress` to
+    // draw its bar and ETA while this (long) POST is in flight.
+    tracing::info!(
+        score = %score.id,
+        recording = %recording.id,
+        project = %project.project_id,
+        "building live-preview bundle"
+    );
+    let progress_key = format!("previews/{cache_key}/progress.json");
+    let reporter_key = progress_key.clone();
+    let progress_storage = state.storage.clone();
+    let mut report_progress = move |update: preview::PreviewProgress| {
+        if let Ok(bytes) = serde_json::to_vec(&update) {
+            let _ = progress_storage.put_bytes(&reporter_key, &bytes);
+        }
+    };
+
+    let built = tokio::task::spawn_blocking(move || {
+        preview::build_preview_bundle(
+            &score_path,
+            &recording_path,
+            &omer_cache_dir,
+            ink_url,
+            line_url,
+            &mut report_progress,
+        )
+    })
+    .await
+    .map_err(|error| ApiError::Internal(format!("preview task failed: {error}")))
+    .and_then(|built| {
+        built.map_err(|error| {
+            // The HTTP body carries this to the browser, but nothing
+            // else does — log it so server-side operators see the same
+            // failure the user just hit, with the full error chain.
+            tracing::error!("preview bundle build failed: {error:#}");
+            ApiError::Internal(format!("preparing preview: {error:#}"))
+        })
+    });
+
+    // Runs on both the success and error path: the poller stops as soon
+    // as the POST resolves, and a stale snapshot must not linger for a
+    // later re-request.
+    let _ = state.storage.delete(&progress_key);
+
+    let built = built?;
+
+    let bundle_bytes = serde_json::to_vec(&built.bundle)
+        .map_err(|error| ApiError::Internal(format!("serializing preview bundle: {error}")))?;
+    let revision_key = bundle_key.clone();
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        storage.put_bytes(&ink_key, &built.ink_png)?;
+        storage.put_bytes(&line_key, &built.line_png)?;
+        storage.put_bytes(&bundle_key, &bundle_bytes)?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| ApiError::Internal(format!("preview store task failed: {error}")))?
+    .map_err(|error| ApiError::Internal(format!("storing preview bundle: {error}")))?;
+
+    let mut response = Json(built.bundle).into_response();
+    attach_bundle_revision(&state, &revision_key, &mut response).await;
+    Ok(response)
+}
+
+/// The bundle's build identity: the stored `bundle.json`'s modification
+/// time. The frontend compares it against `preview_version` when the
+/// tab regains visibility — a long-lived tab that loaded the bundle
+/// before a rebuild must not go on playing stale ink and stale
+/// highlights (the exact way a rebuild reached everything but the
+/// user's open page). Mask URLs get the revision appended client-side,
+/// so each rebuild's PNGs form their own cache entry.
+async fn attach_bundle_revision(
+    state: &AppState,
+    bundle_key: &str,
+    response: &mut Response,
+) {
+    if let Some(revision) = bundle_revision(state, bundle_key).await {
+        if let Ok(value) = header::HeaderValue::from_str(&revision) {
+            response
+                .headers_mut()
+                .insert(header::HeaderName::from_static("x-scoreline-revision"), value);
+        }
+    }
+}
+
+async fn bundle_revision(state: &AppState, bundle_key: &str) -> Option<String> {
+    let path = state.storage.read_path(bundle_key).ok()?;
+    let metadata = tokio::fs::metadata(&path).await.ok()?;
+    let modified = metadata.modified().ok()?;
+    let unix = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!("v{unix}"))
+}
+
+/// The cheap staleness probe: the bundle's build identity without the
+/// bundle itself. A 25 MB re-POST on every tab focus would be absurd;
+/// this is one stat call.
+async fn preview_version(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(project): Path<ProjectId>,
+    Query(query): Query<PreviewQuery>,
+) -> Result<Json<std::collections::BTreeMap<String, String>>, ApiError> {
+    ensure_project(&state, ctx.tenant_id(), &project.project_id).await?;
+    let (_, _, cache_key) = resolve_preview_pair(
+        &state,
+        ctx.tenant_id(),
+        &project.project_id,
+        &query.score_asset_id,
+        &query.recording_asset_id,
+    )
+    .await?;
+    let bundle_key = format!("previews/{cache_key}/bundle.json");
+    let mut body = std::collections::BTreeMap::new();
+    body.insert(
+        "revision".to_string(),
+        bundle_revision(&state, &bundle_key)
+            .await
+            .unwrap_or_default(),
+    );
+    Ok(Json(body))
+}
+
+/// Serves one of a cached preview bundle's mask PNGs.
+async fn preview_mask(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path((project_id, mask)): Path<(String, String)>,
+    Query(query): Query<PreviewQuery>,
+) -> Result<Response, ApiError> {
+    if !matches!(mask.as_str(), "ink" | "line") {
+        return Err(ApiError::NotFound);
+    }
+    ensure_project(&state, ctx.tenant_id(), &project_id).await?;
+    let (_, _, cache_key) = resolve_preview_pair(
+        &state,
+        ctx.tenant_id(),
+        &project_id,
+        &query.score_asset_id,
+        &query.recording_asset_id,
+    )
+    .await?;
+    let key = format!("previews/{cache_key}/{mask}.png");
+    let path = state
+        .storage
+        .read_path(&key)
+        .map_err(|_| ApiError::NotFound)?;
+    let bytes = tokio::fs::read(&path).await.map_err(internal)?;
+    let mut response = Response::new(axum::body::Body::from(bytes));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("image/png"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    Ok(response)
+}
+
+/// The live progress of a running preview-bundle build, if one is
+/// running: the builder writes `previews/<key>/progress.json` on every
+/// OMR page event and this relays it, so the browser can poll while
+/// the (long) `POST preview-bundle` call is in flight. 404 when no
+/// build is running or its progress file is gone — both mean "no bar".
+async fn preview_progress(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(project): Path<ProjectId>,
+    Query(query): Query<PreviewQuery>,
+) -> Result<Json<preview::PreviewProgress>, ApiError> {
+    ensure_project(&state, ctx.tenant_id(), &project.project_id).await?;
+    let (_, _, cache_key) = resolve_preview_pair(
+        &state,
+        ctx.tenant_id(),
+        &project.project_id,
+        &query.score_asset_id,
+        &query.recording_asset_id,
+    )
+    .await?;
+    let key = format!("previews/{cache_key}/progress.json");
+    let path = state
+        .storage
+        .read_path(&key)
+        .map_err(|_| ApiError::NotFound)?;
+    let bytes = tokio::fs::read(&path).await.map_err(|_| ApiError::NotFound)?;
+    serde_json::from_slice::<preview::PreviewProgress>(&bytes)
+        .map(Json)
+        .map_err(|_| ApiError::NotFound)
+}
+
+/// Validates both source assets belong to the project/tenant with the
+/// right kinds, and returns them plus the bundle cache key.
+async fn resolve_preview_pair(
+    state: &AppState,
+    tenant_id: &str,
+    project_id: &str,
+    score_asset_id: &str,
+    recording_asset_id: &str,
+) -> Result<(Asset, Asset, String), ApiError> {
+    let score = fetch_project_asset(state, tenant_id, project_id, score_asset_id).await?;
+    if score.kind != "score" {
+        return Err(ApiError::BadRequest(
+            "score_asset_id must reference a PDF asset".into(),
+        ));
+    }
+    let recording =
+        fetch_project_asset(state, tenant_id, project_id, recording_asset_id).await?;
+    if recording.kind != "recording" {
+        return Err(ApiError::BadRequest(
+            "recording_asset_id must reference a recording asset".into(),
+        ));
+    }
+    let key = preview::preview_cache_key(
+        &score.id,
+        &score.storage_key,
+        score.size_bytes,
+        &recording.id,
+        &recording.storage_key,
+        recording.size_bytes,
+    );
+    Ok((score, recording, key))
 }
 
 // ---------------------------------------------------------------------------
@@ -771,7 +1194,7 @@ async fn download_feedback_report(
     Path(ids): Path<FeedbackId>,
 ) -> Result<Response, ApiError> {
     let row = fetch_feedback_owned(&state, ctx.tenant_id(), &ids.feedback_id).await?;
-    stream_file(&state, &row.report_key, "report.json").await
+    stream_file(&state, &row.report_key, "report.json", true, None).await
 }
 
 async fn download_feedback_markdown(
@@ -780,7 +1203,7 @@ async fn download_feedback_markdown(
     Path(ids): Path<FeedbackId>,
 ) -> Result<Response, ApiError> {
     let row = fetch_feedback_owned(&state, ctx.tenant_id(), &ids.feedback_id).await?;
-    stream_file(&state, &row.markdown_key, "report.md").await
+    stream_file(&state, &row.markdown_key, "report.md", true, None).await
 }
 
 async fn download_feedback_screenshot(
@@ -790,7 +1213,7 @@ async fn download_feedback_screenshot(
 ) -> Result<Response, ApiError> {
     let row = fetch_feedback_owned(&state, ctx.tenant_id(), &ids.feedback_id).await?;
     let key = row.screenshot_key.ok_or(ApiError::NotFound)?;
-    stream_file(&state, &key, "screenshot.png").await
+    stream_file(&state, &key, "screenshot.png", false, None).await
 }
 
 async fn fetch_feedback_owned(
@@ -919,10 +1342,27 @@ async fn render_events(
 // Downloads
 // ---------------------------------------------------------------------------
 
+#[derive(Deserialize, Default)]
+struct DownloadQuery {
+    download: Option<String>,
+}
+
+fn wants_download(query: &DownloadQuery) -> bool {
+    matches!(query.download.as_deref(), Some("1") | Some("true") | Some("yes"))
+}
+
+fn range_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+}
+
 async fn download_output(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthContext>,
     Path(ids): Path<RenderIds>,
+    headers: HeaderMap,
+    Query(query): Query<DownloadQuery>,
 ) -> Result<Response, ApiError> {
     let render: Render = sqlx::query_as::<_, Render>(
         "SELECT * FROM renders WHERE id = $1 AND project_id = $2 AND tenant_id = $3",
@@ -936,42 +1376,164 @@ async fn download_output(
     let key = render
         .result_key
         .ok_or_else(|| ApiError::BadRequest("render has no output yet".into()))?;
-    stream_file(&state, &key, "annotated.mp4").await
+    let display_name = if render.preview {
+        "annotated-preview.mp4"
+    } else {
+        "annotated.mp4"
+    };
+    stream_file(
+        &state,
+        &key,
+        display_name,
+        wants_download(&query),
+        range_header(&headers),
+    )
+    .await
 }
 
+/// One parsed `Range` request against a known file length.
+#[derive(Debug, PartialEq, Eq)]
+enum ByteRange {
+    /// No usable range — serve the whole file with 200.
+    Full,
+    /// Inclusive `[start, end]` byte range — serve with 206.
+    Partial(u64, u64),
+    /// The header asked for bytes past the end — 416.
+    Unsatisfiable,
+}
+
+/// Parses a single `bytes=` range (RFC 9110 forms: `a-b`, `a-`, `-n`).
+/// Multi-range requests fall back to the full body rather than guessing.
+fn parse_range(header_value: Option<&str>, len: u64) -> ByteRange {
+    let Some(value) = header_value else {
+        return ByteRange::Full;
+    };
+    let Some(spec) = value.trim().strip_prefix("bytes=") else {
+        return ByteRange::Full;
+    };
+    if spec.contains(',') {
+        return ByteRange::Full;
+    }
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return ByteRange::Full;
+    };
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+    if len == 0 {
+        return ByteRange::Unsatisfiable;
+    }
+    if start_str.is_empty() {
+        // Suffix form `bytes=-N`: the final N bytes.
+        let Ok(suffix) = end_str.parse::<u64>() else {
+            return ByteRange::Full;
+        };
+        if suffix == 0 {
+            return ByteRange::Unsatisfiable;
+        }
+        let start = len.saturating_sub(suffix);
+        return ByteRange::Partial(start, len - 1);
+    }
+    let Ok(start) = start_str.parse::<u64>() else {
+        return ByteRange::Full;
+    };
+    let last = len - 1;
+    let end = if end_str.is_empty() {
+        last
+    } else {
+        match end_str.parse::<u64>() {
+            Ok(end) => end.min(last),
+            Err(_) => return ByteRange::Full,
+        }
+    };
+    if start > last || end < start {
+        return ByteRange::Unsatisfiable;
+    }
+    ByteRange::Partial(start, end)
+}
+
+fn media_content_type(key: &str) -> &'static str {
+    match std::path::Path::new(key)
+        .extension()
+        .and_then(|extension| extension.to_str())
+    {
+        Some("mp4") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("m4a") => "audio/mp4",
+        Some("flac") => "audio/flac",
+        Some("ogg") => "audio/ogg",
+        Some("pdf") => "application/pdf",
+        Some("json") => "application/json",
+        Some("md") => "text/markdown; charset=utf-8",
+        Some("png") => "image/png",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Streams a stored file with single-range support so `<video>` seeking
+/// works, plus inline/attachment disposition: viewing and playback stay
+/// inline; `?download=1` asks the browser to save the file.
 async fn stream_file(
     state: &AppState,
     key: &str,
     display_name: &str,
+    download: bool,
+    range: Option<&str>,
 ) -> Result<Response, ApiError> {
     let path = state
         .storage
         .read_path(key)
         .map_err(|_| ApiError::NotFound)?;
-    let file = tokio::fs::File::open(path)
+    let len = tokio::fs::metadata(&path)
         .await
-        .map_err(|error| ApiError::Internal(error.to_string()))?;
-    let body = axum::body::Body::from_stream(ReaderStream::new(file));
-    let mut response = Response::new(body);
-    let content_type = match std::path::Path::new(key)
-        .extension()
-        .and_then(|extension| extension.to_str())
-    {
-        Some("mp4") => "video/mp4",
-        Some("json") => "application/json",
-        Some("md") => "text/markdown; charset=utf-8",
-        Some("png") => "image/png",
-        _ => "application/octet-stream",
+        .map_err(internal)?
+        .len();
+    let mut file = tokio::fs::File::open(&path).await.map_err(internal)?;
+
+    let (status, start, end) = match parse_range(range, len) {
+        ByteRange::Full => (StatusCode::OK, 0, len.saturating_sub(1)),
+        ByteRange::Partial(start, end) => (StatusCode::PARTIAL_CONTENT, start, end),
+        ByteRange::Unsatisfiable => {
+            let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            if let Ok(value) = header::HeaderValue::from_str(&format!("bytes */{len}")) {
+                response.headers_mut().insert(header::CONTENT_RANGE, value);
+            }
+            return Ok(response);
+        }
     };
-    response.headers_mut().insert(
+    let body_len = if len == 0 { 0 } else { end - start + 1 };
+    if start > 0 {
+        file.seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(internal)?;
+    }
+    let body = axum::body::Body::from_stream(ReaderStream::new(file.take(body_len)));
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+
+    let headers = response.headers_mut();
+    headers.insert(
         header::CONTENT_TYPE,
-        header::HeaderValue::from_static(content_type),
+        header::HeaderValue::from_static(media_content_type(key)),
     );
-    let disposition = format!("attachment; filename=\"{}\"", percent_encoded(display_name));
+    headers.insert(header::ACCEPT_RANGES, header::HeaderValue::from_static("bytes"));
+    if let Ok(value) = header::HeaderValue::from_str(&body_len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
+    }
+    if status == StatusCode::PARTIAL_CONTENT {
+        if let Ok(value) =
+            header::HeaderValue::from_str(&format!("bytes {start}-{end}/{len}"))
+        {
+            headers.insert(header::CONTENT_RANGE, value);
+        }
+    }
+    let kind = if download { "attachment" } else { "inline" };
+    let disposition = format!("{kind}; filename=\"{}\"", percent_encoded(display_name));
     if let Ok(value) = header::HeaderValue::from_str(&disposition) {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_DISPOSITION, value);
+        headers.insert(header::CONTENT_DISPOSITION, value);
     }
     Ok(response)
 }
@@ -1021,14 +1583,39 @@ async fn fetch_asset_owned(state: &AppState, tenant_id: &str, id: &str) -> Resul
         .ok_or(ApiError::NotFound)
 }
 
-async fn fetch_asset_kind(state: &AppState, tenant_id: &str, id: &str) -> Result<String, ApiError> {
-    let kind: Option<String> =
-        sqlx::query_scalar("SELECT kind FROM assets WHERE id = $1 AND tenant_id = $2")
-            .bind(id)
-            .bind(tenant_id)
-            .fetch_optional(&state.db)
-            .await?;
+async fn fetch_asset_kind(
+    state: &AppState,
+    tenant_id: &str,
+    project_id: &str,
+    id: &str,
+) -> Result<String, ApiError> {
+    let kind: Option<String> = sqlx::query_scalar(
+        "SELECT kind FROM assets WHERE id = $1 AND tenant_id = $2 AND project_id = $3",
+    )
+    .bind(id)
+    .bind(tenant_id)
+    .bind(project_id)
+    .fetch_optional(&state.db)
+    .await?;
     kind.ok_or(ApiError::NotFound)
+}
+
+/// Fetches a full asset row scoped to the project/tenant.
+async fn fetch_project_asset(
+    state: &AppState,
+    tenant_id: &str,
+    project_id: &str,
+    id: &str,
+) -> Result<Asset, ApiError> {
+    sqlx::query_as::<_, Asset>(
+        "SELECT * FROM assets WHERE id = $1 AND tenant_id = $2 AND project_id = $3",
+    )
+    .bind(id)
+    .bind(tenant_id)
+    .bind(project_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(ApiError::NotFound)
 }
 
 /// Wraps a non-API error as an internal one.
@@ -1052,5 +1639,51 @@ fn validate_override<T: serde::de::DeserializeOwned + serde::Serialize>(
                 .map_err(|error| ApiError::Internal(format!("serializing {label}: {error}")))
         }
         None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_parsing_handles_the_standard_forms() {
+        assert_eq!(parse_range(None, 100), ByteRange::Full);
+        assert_eq!(parse_range(Some("bytes=0-9"), 100), ByteRange::Partial(0, 9));
+        assert_eq!(parse_range(Some("bytes=90-"), 100), ByteRange::Partial(90, 99));
+        assert_eq!(parse_range(Some("bytes=-10"), 100), ByteRange::Partial(90, 99));
+        assert_eq!(parse_range(Some("bytes=50-500"), 100), ByteRange::Partial(50, 99));
+        assert_eq!(parse_range(Some("bytes=-500"), 100), ByteRange::Partial(0, 99));
+        // Multi-range falls back to the full body.
+        assert_eq!(parse_range(Some("bytes=0-1,5-6"), 100), ByteRange::Full);
+        // Nonsense headers are ignored (serve full).
+        assert_eq!(parse_range(Some("items=0-1"), 100), ByteRange::Full);
+        assert_eq!(parse_range(Some("bytes=x-1"), 100), ByteRange::Full);
+    }
+
+    #[test]
+    fn range_parsing_reports_unsatisfiable_ranges() {
+        assert_eq!(parse_range(Some("bytes=100-"), 100), ByteRange::Unsatisfiable);
+        assert_eq!(parse_range(Some("bytes=50-10"), 100), ByteRange::Unsatisfiable);
+        assert_eq!(parse_range(Some("bytes=0-"), 0), ByteRange::Unsatisfiable);
+        assert_eq!(parse_range(Some("bytes=-0"), 100), ByteRange::Unsatisfiable);
+    }
+
+    #[test]
+    fn media_types_cover_uploads_and_outputs() {
+        assert_eq!(media_content_type("assets/x.pdf"), "application/pdf");
+        assert_eq!(media_content_type("outputs/x.mp4"), "video/mp4");
+        assert_eq!(media_content_type("outputs/x.preview.mp4"), "video/mp4");
+        assert_eq!(
+            media_content_type("feedback/x/report.md"),
+            "text/markdown; charset=utf-8"
+        );
+        assert_eq!(media_content_type("mystery"), "application/octet-stream");
+    }
+
+    #[test]
+    fn percent_encoded_escapes_header_breakers() {
+        assert_eq!(percent_encoded("My Score.pdf"), "My%20Score.pdf");
+        assert_eq!(percent_encoded("a\"b\\c%d"), "a%22b%5Cc%25d");
     }
 }

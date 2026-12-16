@@ -1,0 +1,1871 @@
+<script lang="ts">
+  // Live preview editor: the recording plays in a <video> while a
+  // transparent <canvas> overlays the sheet band (or falling notes) in
+  // real time. Theme, band, opacity and export window edits repaint
+  // immediately and feed the same RenderInput the server export takes.
+
+  import { onDestroy, untrack } from "svelte";
+  import {
+    assetFileUrl,
+    createFeedback,
+    createRender,
+    previewProgress,
+    previewVersion,
+    requestPreviewBundle,
+    type Asset,
+    type FeedbackActiveNote,
+    type FeedbackReport,
+    type FeedbackScreenshot,
+    type PreviewBundle,
+    type PreviewHighlight,
+    type PreviewProgress,
+    type Render,
+    type RenderInput,
+  } from "./api";
+
+  interface Props {
+    projectId: string;
+    scores: Asset[];
+    recordings: Asset[];
+    scoreAssetId: string;
+    recordingAssetId: string;
+    onSelectScore: (id: string) => void;
+    onSelectRecording: (id: string) => void;
+    onRenderCreated: (render: Render) => void;
+  }
+
+  let {
+    projectId,
+    scores,
+    recordings,
+    scoreAssetId,
+    recordingAssetId,
+    onSelectScore,
+    onSelectRecording,
+    onRenderCreated,
+  }: Props = $props();
+
+  type Style = "sheet" | "falling";
+  type BandHandle = "nw" | "ne" | "sw" | "se" | "n" | "e" | "s" | "w";
+  interface Band {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }
+  interface ThemeState {
+    background: string;
+    note_colors: string[];
+    active_color: string;
+    grid_color: string;
+    paper_color: string;
+    paper_opacity: number;
+    ink_color: string;
+    edge_fade: number;
+    smoke: number;
+  }
+  interface Rgba {
+    r: number;
+    g: number;
+    b: number;
+    a: number;
+  }
+  interface HighlightBounds {
+    minX: number;
+    minY: number;
+    width: number;
+    height: number;
+  }
+
+  const MIN_PITCH = 21;
+  const MAX_PITCH = 108;
+  const PITCH_COUNT = MAX_PITCH - MIN_PITCH + 1;
+  const STRIKE_LINE_FRACTION = 0.85;
+  const LOOKAHEAD_SECONDS = 3.4;
+  const ACTIVE_GLOW = 0.35;
+  const BAND_HANDLES: BandHandle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
+
+  function defaultTheme(): ThemeState {
+    return {
+      background: "#0E0E13",
+      note_colors: ["#41D1A7"],
+      active_color: "#FFFFFF",
+      grid_color: "#26262F",
+      paper_color: "#FFFFFF",
+      paper_opacity: 1,
+      ink_color: "#000000",
+      edge_fade: 0,
+      smoke: 0,
+    };
+  }
+
+  let bundle = $state<PreviewBundle | null>(null);
+  let bundleLoading = $state(false);
+  let bundleError = $state("");
+  /** Live server-side progress while the bundle builds; null between
+   * builds and before the first OMR page reports in. */
+  let bundleProgress = $state<PreviewProgress | null>(null);
+  let bundlePollTimer: number | null = null;
+
+  // Issue reporting from the live preview itself: paused frame, clock
+  // and sounding notes ride along with the report, so triage starts
+  // from what the user saw instead of a description from memory.
+  let feedbackOpen = $state(false);
+  let feedbackBusy = $state(false);
+  let feedbackNote = $state("");
+  let feedbackDescription = $state("");
+  let feedbackContact = $state("");
+  let feedbackWasPlaying = $state(false);
+  let style = $state<Style>("sheet");
+  let theme = $state<ThemeState>(defaultTheme());
+  let lineOverride = $state(false);
+  let lineColor = $state("#55555F");
+  let band = $state<Band>({ x: 0, y: 0, width: 1, height: 0.45 });
+  let opacity = $state(1);
+  let startSec = $state("");
+  let endSec = $state("");
+  let exporting = $state<"full" | "preview" | null>(null);
+  let editorError = $state("");
+  let exportNote = $state("");
+
+  let videoEl = $state<HTMLVideoElement | null>(null);
+  let canvasEl = $state<HTMLCanvasElement | null>(null);
+  let frameEl = $state<HTMLDivElement | null>(null);
+  let playing = $state(false);
+  let currentTime = $state(0);
+  let mediaDuration = $state(0);
+  let videoAspect = $state(16 / 9);
+
+  const canPreview = $derived(Boolean(scoreAssetId && recordingAssetId));
+  const duration = $derived.by(() => {
+    if (Number.isFinite(mediaDuration) && mediaDuration > 0) return mediaDuration;
+    return bundle?.audio_duration ?? 0;
+  });
+  const bandView = $derived(effectiveBand());
+  const trackIds = $derived.by(() => {
+    if (!bundle) return [0];
+    const tracks = new Set<number>();
+    for (const note of bundle.notes) tracks.add(note.track);
+    for (const highlight of bundle.sheet.highlights) tracks.add(highlight.track);
+    if (tracks.size === 0) tracks.add(0);
+    return [...tracks].sort((a, b) => a - b);
+  });
+
+  // Non-reactive render caches.
+  let loadSeq = 0;
+  let destroyed = false;
+  let inkImage: HTMLImageElement | null = null;
+  let lineImage: HTMLImageElement | null = null;
+  // Exact head-membership masks (opaque pixels) erase normal ink under
+  // active heads; coverage sprites carry the printed alpha so highlights
+  // keep antialiased edges.
+  let highlightMasks: (HTMLCanvasElement | null)[] = [];
+  let highlightSprites: (HTMLCanvasElement | null)[] = [];
+  let highlightBounds: (HighlightBounds | null)[] = [];
+  const spriteCache = new Map<string, HTMLCanvasElement>();
+  let bandCanvas: HTMLCanvasElement | null = null;
+  let bandCtx: CanvasRenderingContext2D | null = null;
+  let tintCanvas: HTMLCanvasElement | null = null;
+  let tintCtx: CanvasRenderingContext2D | null = null;
+  let weightMaskCanvas: HTMLCanvasElement | null = null;
+  let weightMaskCtx: CanvasRenderingContext2D | null = null;
+  let weightMaskKey = "";
+  let noiseField: Float32Array | null = null;
+  let noiseFieldW = 0;
+  let noiseFieldH = 0;
+  let noiseAlphaCanvas: HTMLCanvasElement | null = null;
+  let canvasDpr = 1;
+  let drawRaf: number | null = null;
+  let playRaf: number | null = null;
+
+  function clamp(value: number, lo: number, hi: number): number {
+    return Math.min(hi, Math.max(lo, value));
+  }
+
+  function round4(value: number): number {
+    return Math.round(value * 10000) / 10000;
+  }
+
+  function smoothstep(t: number): number {
+    const x = clamp(t, 0, 1);
+    return x * x * (3 - 2 * x);
+  }
+
+  function parseHexColor(value: string): Rgba {
+    const hex = value.trim().replace(/^#/, "");
+    if (hex.length === 3) {
+      const r = parseInt(hex[0] + hex[0], 16);
+      const g = parseInt(hex[1] + hex[1], 16);
+      const b = parseInt(hex[2] + hex[2], 16);
+      if ([r, g, b].every(Number.isFinite)) return { r: r / 255, g: g / 255, b: b / 255, a: 1 };
+    } else if (hex.length === 6 || hex.length === 8) {
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
+      if ([r, g, b, a].every(Number.isFinite)) return { r: r / 255, g: g / 255, b: b / 255, a };
+    }
+    return { r: 1, g: 1, b: 1, a: 1 };
+  }
+
+  function cssRgba(color: Rgba, alpha: number = color.a): string {
+    const r = Math.round(color.r * 255);
+    const g = Math.round(color.g * 255);
+    const b = Math.round(color.b * 255);
+    return `rgba(${r}, ${g}, ${b}, ${clamp(alpha, 0, 1)})`;
+  }
+
+  function lerpRgba(from: Rgba, to: Rgba, t: number): Rgba {
+    const amount = clamp(t, 0, 1);
+    return {
+      r: from.r + (to.r - from.r) * amount,
+      g: from.g + (to.g - from.g) * amount,
+      b: from.b + (to.b - from.b) * amount,
+      a: from.a + (to.a - from.a) * amount,
+    };
+  }
+
+  function trackColorHex(track: number): string {
+    const colors = theme.note_colors;
+    if (colors.length === 0) return theme.active_color;
+    const index = ((track % colors.length) + colors.length) % colors.length;
+    return colors[index] || theme.active_color;
+  }
+
+  function setTrackColor(track: number, value: string) {
+    const colors = [...theme.note_colors];
+    while (colors.length <= track) {
+      colors.push(colors[colors.length - 1] ?? "#41D1A7");
+    }
+    colors[track] = value;
+    theme.note_colors = colors;
+  }
+
+  function effectiveBand(): Band {
+    const rawWidth = Number.isFinite(band.width) ? band.width : 1;
+    const rawHeight = Number.isFinite(band.height) ? band.height : 0.45;
+    const width = clamp(rawWidth, 0.02, 1);
+    const height = clamp(rawHeight, 0.02, 1);
+    const x = clamp(Number.isFinite(band.x) ? band.x : 0, 0, 1 - width);
+    const y = clamp(Number.isFinite(band.y) ? band.y : 0, 0, 1 - height);
+    return { x, y, width, height };
+  }
+
+  function commitBandField(field: keyof Band, event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const value = Number(input.value);
+    if (!Number.isFinite(value)) {
+      input.value = String(round4(bandView[field]));
+      return;
+    }
+    const next = { ...effectiveBand() };
+    if (field === "x") {
+      next.x = clamp(value, 0, 1 - 0.02);
+      // Moving right on a full-width band trims the width to stay inside
+      // the frame, so typing X/Y/W/H in any order does what it says.
+      if (next.x + next.width > 1) next.width = 1 - next.x;
+    } else if (field === "y") {
+      next.y = clamp(value, 0, 1 - 0.02);
+      if (next.y + next.height > 1) next.height = 1 - next.y;
+    } else if (field === "width") {
+      next.width = clamp(value, 0.02, 1 - next.x);
+    } else {
+      next.height = clamp(value, 0.02, 1 - next.y);
+    }
+    band = {
+      x: round4(next.x),
+      y: round4(next.y),
+      width: round4(next.width),
+      height: round4(next.height),
+    };
+    const fixed = effectiveBand();
+    input.value = String(round4(fixed[field]));
+  }
+
+  function resetBand() {
+    const values = bundle?.sheet.default_band ?? [0, 0, 1, 0.45];
+    band = { x: values[0], y: values[1], width: values[2], height: values[3] };
+  }
+
+  function loadImage(url: string): Promise<HTMLImageElement> {
+    return new Promise((resolve, reject) => {
+      const image = new Image();
+      image.decoding = "async";
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error("Could not load the preview sheet image."));
+      image.src = url;
+    });
+  }
+
+  function buildHighlightMasks(
+    highlights: PreviewHighlight[],
+    ink: HTMLImageElement,
+    line: HTMLImageElement,
+  ) {
+    highlightMasks = [];
+    highlightSprites = [];
+    highlightBounds = [];
+    spriteCache.clear();
+    for (const highlight of highlights) {
+      if (!highlight.pixels || highlight.pixels.length === 0) {
+        highlightMasks.push(null);
+        highlightSprites.push(null);
+        highlightBounds.push(null);
+        continue;
+      }
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const [x, y] of highlight.pixels) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+      const width = maxX - minX + 1;
+      const height = maxY - minY + 1;
+      const membership = document.createElement("canvas");
+      membership.width = width;
+      membership.height = height;
+      const mctx = membership.getContext("2d");
+      if (!mctx) {
+        highlightMasks.push(null);
+        highlightSprites.push(null);
+        highlightBounds.push(null);
+        continue;
+      }
+      const maskImage = mctx.createImageData(width, height);
+      for (const [x, y] of highlight.pixels) {
+        const index = ((y - minY) * width + (x - minX)) * 4;
+        maskImage.data[index] = 255;
+        maskImage.data[index + 1] = 255;
+        maskImage.data[index + 2] = 255;
+        maskImage.data[index + 3] = 255;
+      }
+      mctx.putImageData(maskImage, 0, 0);
+
+      // The two masks are row-disjoint, so drawing both and clipping to
+      // exact membership gives the head's ink coverage.
+      const sprite = document.createElement("canvas");
+      sprite.width = width;
+      sprite.height = height;
+      const sctx = sprite.getContext("2d");
+      if (sctx) {
+        sctx.imageSmoothingEnabled = false;
+        sctx.drawImage(ink, minX, minY, width, height, 0, 0, width, height);
+        sctx.drawImage(line, minX, minY, width, height, 0, 0, width, height);
+        sctx.globalCompositeOperation = "destination-in";
+        sctx.drawImage(membership, 0, 0);
+        sctx.globalCompositeOperation = "source-over";
+      }
+      highlightMasks.push(membership);
+      highlightSprites.push(sctx ? sprite : null);
+      highlightBounds.push({ minX, minY, width, height });
+    }
+  }
+
+  function coloredHighlightSprite(index: number, color: string): HTMLCanvasElement | null {
+    const key = `${index}|${color}`;
+    const cached = spriteCache.get(key);
+    if (cached) return cached;
+    const raw = highlightSprites[index];
+    if (!raw) return null;
+    const canvas = document.createElement("canvas");
+    canvas.width = raw.width;
+    canvas.height = raw.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(raw, 0, 0);
+    ctx.globalCompositeOperation = "source-in";
+    ctx.fillStyle = color;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    if (spriteCache.size > 4000) spriteCache.clear();
+    spriteCache.set(key, canvas);
+    return canvas;
+  }
+
+  function stopProgressPoll() {
+    if (bundlePollTimer !== null) {
+      window.clearInterval(bundlePollTimer);
+      bundlePollTimer = null;
+    }
+    bundleProgress = null;
+  }
+
+  async function loadBundle(project: string, scoreId: string, recordingId: string) {
+    const seq = ++loadSeq;
+    bundle = null;
+    bundleError = "";
+    bundleLoading = false;
+    editorError = "";
+    exportNote = "";
+    inkImage = null;
+    lineImage = null;
+    highlightMasks = [];
+    highlightSprites = [];
+    highlightBounds = [];
+    spriteCache.clear();
+    pauseVideo();
+    resetTime();
+    mediaDuration = 0;
+    stopProgressPoll();
+    if (!project || !scoreId || !recordingId) return;
+    bundleLoading = true;
+    // The POST blocks until the whole bundle exists, so the bar's data
+    // comes from a 1 Hz poll of the API's progress side channel.
+    bundlePollTimer = window.setInterval(() => {
+      void previewProgress(project, scoreId, recordingId).then((update) => {
+        if (seq === loadSeq && update) bundleProgress = update;
+      });
+    }, 1000);
+    try {
+      // The build identity rides along before the masks load: mask URLs
+      // get it appended, so each rebuild's PNGs form their own cache
+      // entry instead of colliding with a year-long immutable one.
+      bundleRevision = (await previewVersion(project, scoreId, recordingId)) ?? "";
+      if (seq !== loadSeq) return;
+      const result = await requestPreviewBundle(project, scoreId, recordingId);
+      if (seq !== loadSeq) return;
+      const [ink, line] = await Promise.all([
+        loadImage(withCacheBust(result.sheet.ink_mask_url, bundleRevision)),
+        loadImage(withCacheBust(result.sheet.line_mask_url, bundleRevision)),
+      ]);
+      if (seq !== loadSeq) return;
+      buildHighlightMasks(result.sheet.highlights, ink, line);
+      inkImage = ink;
+      lineImage = line;
+      bundle = result;
+      band = {
+        x: result.sheet.default_band[0],
+        y: result.sheet.default_band[1],
+        width: result.sheet.default_band[2],
+        height: result.sheet.default_band[3],
+      };
+      bundleLoading = false;
+      scheduleDraw();
+    } catch (error) {
+      if (seq !== loadSeq) return;
+      bundleLoading = false;
+      bundle = null;
+      bundleError = error instanceof Error ? error.message : String(error);
+    } finally {
+      if (seq === loadSeq) stopProgressPoll();
+    }
+  }
+
+  function retryBundle() {
+    void loadBundle(projectId, scoreAssetId, recordingAssetId);
+  }
+
+  // The bundle the tab holds vs the bundle the server holds. When they
+  // drift — a rebuild landed while this page stayed open — reload, so
+  // the user never reports defects that were already fixed.
+  let bundleRevision = $state("");
+
+  function withCacheBust(url: string, revision: string): string {
+    if (!revision) return url;
+    return `${url}&v=${encodeURIComponent(revision)}`;
+  }
+
+  async function checkBundleStale() {
+    if (document.visibilityState !== "visible") return;
+    if (!bundle || bundleLoading || !projectId) return;
+    const current = bundleRevision;
+    if (!current) return;
+    const fresh = await previewVersion(projectId, scoreAssetId, recordingAssetId);
+    if (!fresh || fresh === current) return;
+    if (!bundle || bundleLoading || bundleRevision !== current) return;
+    const resumeAt = currentTime;
+    void loadBundle(projectId, scoreAssetId, recordingAssetId).then(() => {
+      seekTo(resumeAt);
+    });
+  }
+
+  // OMR pages own the first 90% of the bar (one page ≈ minutes); the
+  // in-flight page's halfway credit keeps the bar moving within a
+  // page; alignment gets the last 10%.
+  const bundleBarFraction = $derived.by(() => {
+    const progress = bundleProgress;
+    if (!progress || progress.pages === 0) return null;
+    if (progress.stage === "aligning") return 0.95;
+    const pageFraction = (progress.page - 0.5) / progress.pages;
+    return Math.min(0.9, Math.max(0.02, 0.9 * pageFraction));
+  });
+
+  const bundleStageText = $derived.by(() => {
+    const progress = bundleProgress;
+    if (!progress) return "Building live preview…";
+    if (progress.stage === "aligning") return "Aligning score to recording…";
+    return progress.pages > 1
+      ? `Transcribing page ${progress.page} of ${progress.pages}…`
+      : "Transcribing the score…";
+  });
+
+  const bundleEtaText = $derived.by(() => {
+    const progress = bundleProgress;
+    if (!progress) return null;
+    if (progress.stage === "aligning") {
+      return "Almost there — building the sheet strip.";
+    }
+    if (progress.eta_seconds === null) {
+      return "Timing the first page — a few minutes per page is normal.";
+    }
+    return `~${formatTime(Math.round(progress.eta_seconds))} remaining`;
+  });
+
+  const NOTE_NAMES = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"];
+  function pitchName(pitch: number): string {
+    return NOTE_NAMES[((pitch % 12) + 12) % 12];
+  }
+
+  function captureFrame(video: HTMLVideoElement | null): FeedbackScreenshot | undefined {
+    // The user flags what the composite shows — recording under the
+    // sheet overlay — so capture both layers onto one canvas. The
+    // stage canvas already matches the frame at device-pixel size;
+    // the video stretches across the same box.
+    const stage = canvasEl;
+    if (!stage || !stage.width || !stage.height) return undefined;
+    const out = document.createElement("canvas");
+    out.width = stage.width;
+    out.height = stage.height;
+    const ctx = out.getContext("2d");
+    if (!ctx) return undefined;
+    try {
+      if (video && video.videoWidth && video.videoHeight) {
+        ctx.drawImage(video, 0, 0, stage.width, stage.height);
+      } else {
+        ctx.fillStyle = "#000";
+        ctx.fillRect(0, 0, stage.width, stage.height);
+      }
+      ctx.drawImage(stage, 0, 0);
+      const data = out.toDataURL("image/png").split(",", 2)[1];
+      return { mime: "image/png", width: stage.width, height: stage.height, data_base64: data };
+    } catch {
+      // Tainted canvas or no decoded frame yet; the report files
+      // without a screenshot.
+      return undefined;
+    }
+  }
+
+  function activeNotesAt(now: number): FeedbackActiveNote[] {
+    if (!bundle) return [];
+    return bundle.notes
+      .filter((note) => note.audio_start <= now && now < note.audio_end)
+      .slice(0, 12)
+      .map((note) => ({
+        pitch: note.pitch,
+        pitch_name: pitchName(note.pitch),
+        audio_start: note.audio_start,
+        audio_end: note.audio_end,
+        score_start: note.score_start,
+        score_end: note.score_end,
+        confidence: bundle!.confidence,
+        velocity: 0,
+        track: note.track,
+      }));
+  }
+
+  function openIssueReport() {
+    // Pause before reading the clock so the captured frame and the
+    // timestamp are the same instant.
+    feedbackWasPlaying = videoEl ? !videoEl.paused : false;
+    videoEl?.pause();
+    feedbackDescription = "";
+    feedbackContact = "";
+    feedbackNote = "";
+    feedbackOpen = true;
+  }
+
+  function closeIssueReport() {
+    feedbackOpen = false;
+    if (feedbackWasPlaying) videoEl?.play().catch(() => {});
+  }
+
+  async function submitFeedback() {
+    if (!feedbackDescription.trim()) {
+      feedbackNote = "Describe what went wrong first.";
+      return;
+    }
+    feedbackBusy = true;
+    feedbackNote = "";
+    const now = videoEl?.currentTime ?? currentTime;
+    const report: FeedbackReport = {
+      schema: 1,
+      id: crypto.randomUUID(),
+      kind: "issue",
+      created_at: new Date().toISOString(),
+      title: `Issue at ${now.toFixed(2)} s`,
+      description: feedbackDescription.trim(),
+      ...(feedbackContact.trim() ? { contact: feedbackContact.trim() } : {}),
+      app: {
+        name: "Scoreline",
+        version: "web",
+        surface: "live-preview",
+        os: navigator.platform || "browser",
+        arch: "wasm",
+      },
+      source: {
+        ...(projectId ? { project_id: projectId } : {}),
+      },
+      playback: {
+        time: now,
+        ...(mediaDuration > 0 ? { duration: mediaDuration } : {}),
+        // Where the playhead sits on the printed strip right now —
+        // lets triage jump straight to the flagged pixels.
+        ...(bundle
+          ? {
+              paper_x: scrollXAt(now, bundle.sheet.scroll_knots),
+              playhead_fraction: bundle.sheet.playhead_fraction,
+            }
+          : {}),
+        paused: true,
+        active_notes: activeNotesAt(now),
+        controls: {
+          band: { ...band },
+          opacity,
+        },
+      },
+      diagnostics: {
+        user_agent: navigator.userAgent,
+        viewport: `${window.innerWidth}×${window.innerHeight}`,
+        device_pixel_ratio: window.devicePixelRatio,
+        page: window.location.href,
+        score_asset_id: scoreAssetId,
+        recording_asset_id: recordingAssetId,
+        bundle: bundle
+          ? {
+              version: bundle.version,
+              confidence: bundle.confidence,
+              notes: bundle.notes.length,
+              strip: `${bundle.sheet.strip_width}×${bundle.sheet.strip_height}`,
+              audio_duration: bundle.audio_duration,
+            }
+          : null,
+      },
+      ...(captureFrame(videoEl) ? { screenshot: captureFrame(videoEl) } : {}),
+    };
+    try {
+      await createFeedback(report);
+      feedbackOpen = false;
+      if (feedbackWasPlaying) videoEl?.play().catch(() => {});
+    } catch (error) {
+      feedbackNote = error instanceof Error ? error.message : String(error);
+    } finally {
+      feedbackBusy = false;
+    }
+  }
+
+  $effect(() => {
+    const project = projectId;
+    const score = scoreAssetId;
+    const recording = recordingAssetId;
+    untrack(() => {
+      void loadBundle(project, score, recording);
+    });
+  });
+
+  // A rebuild must reach an already-open page: check the bundle's
+  // build identity whenever the tab comes back into view or the
+  // window regains focus.
+  $effect(() => {
+    const onVisible = () => void checkBundleStale();
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
+    };
+  });
+
+  onDestroy(() => {
+    destroyed = true;
+    loadSeq++;
+    if (drawRaf !== null) cancelAnimationFrame(drawRaf);
+    if (playRaf !== null) cancelAnimationFrame(playRaf);
+    videoEl?.pause();
+  });
+
+  // ---- playback -------------------------------------------------------
+
+  function pauseVideo() {
+    if (videoEl) {
+      try {
+        videoEl.pause();
+      } catch {
+        /* ignore */
+      }
+    }
+    playing = false;
+    if (playRaf !== null) {
+      cancelAnimationFrame(playRaf);
+      playRaf = null;
+    }
+  }
+
+  function resetTime() {
+    currentTime = 0;
+    if (videoEl) {
+      try {
+        videoEl.currentTime = 0;
+      } catch {
+        /* metadata may not be ready yet */
+      }
+    }
+  }
+
+  function onVideoMeta() {
+    const video = videoEl;
+    if (!video) return;
+    mediaDuration = Number.isFinite(video.duration) ? video.duration : 0;
+    if (video.videoWidth > 0 && video.videoHeight > 0) {
+      videoAspect = video.videoWidth / video.videoHeight;
+    } else {
+      videoAspect = 16 / 9;
+    }
+    scheduleDraw();
+  }
+
+  function handleVideoError() {
+    editorError = "The recording could not be loaded for live preview.";
+  }
+
+  function handlePlay() {
+    playing = true;
+    startPlayLoop();
+  }
+
+  function handlePause() {
+    playing = false;
+    syncTime();
+    scheduleDraw();
+  }
+
+  function handleEnded() {
+    playing = false;
+    syncTime();
+    scheduleDraw();
+  }
+
+  function handleSeeked() {
+    syncTime();
+    scheduleDraw();
+  }
+
+  function syncTime() {
+    const video = videoEl;
+    if (!video) return;
+    const time = video.currentTime;
+    if (Number.isFinite(time) && Math.abs(currentTime - time) > 0.005) {
+      currentTime = time;
+    }
+  }
+
+  function togglePlay() {
+    const video = videoEl;
+    if (!video || !bundle) return;
+    editorError = "";
+    if (video.paused) {
+      video.play().catch((error) => {
+        editorError = error instanceof Error ? error.message : "Playback could not start.";
+      });
+    } else {
+      video.pause();
+    }
+  }
+
+  function seekTo(value: number) {
+    const time = clamp(Number.isFinite(value) ? value : 0, 0, Math.max(0, duration));
+    currentTime = time;
+    if (videoEl) {
+      try {
+        videoEl.currentTime = time;
+      } catch {
+        /* ignore */
+      }
+    }
+    scheduleDraw();
+  }
+
+  function handleScrub(event: Event) {
+    seekTo(Number((event.currentTarget as HTMLInputElement).value));
+  }
+
+  function startPlayLoop() {
+    if (playRaf !== null) return;
+    const tick = () => {
+      const video = videoEl;
+      if (!video || video.paused || video.ended) {
+        playRaf = null;
+        syncTime();
+        scheduleDraw();
+        return;
+      }
+      syncTime();
+      drawFrame();
+      playRaf = requestAnimationFrame(tick);
+    };
+    playRaf = requestAnimationFrame(tick);
+  }
+
+  function formatTime(seconds: number): string {
+    if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+    const total = Math.floor(seconds);
+    const minutes = Math.floor(total / 60);
+    const rest = total % 60;
+    return `${minutes}:${rest.toString().padStart(2, "0")}`;
+  }
+
+  // ---- canvas drawing -------------------------------------------------
+
+  function scheduleDraw() {
+    if (typeof requestAnimationFrame === "undefined" || drawRaf !== null) return;
+    drawRaf = requestAnimationFrame(() => {
+      drawRaf = null;
+      drawFrame();
+    });
+  }
+
+  $effect(() => {
+    const container = frameEl;
+    const canvas = canvasEl;
+    if (!container || !canvas) return;
+    const resize = () => {
+      const rect = container.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvasDpr = dpr;
+      const width = Math.max(1, Math.round(rect.width * dpr));
+      const height = Math.max(1, Math.round(rect.height * dpr));
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      scheduleDraw();
+    };
+    const observer = new ResizeObserver(resize);
+    observer.observe(container);
+    resize();
+    return () => observer.disconnect();
+  });
+
+  $effect(() => {
+    // Touch every visual input so any edit repaints immediately while paused.
+    const watched = [
+      style,
+      bundle,
+      opacity,
+      band.x,
+      band.y,
+      band.width,
+      band.height,
+      theme.active_color,
+      theme.grid_color,
+      theme.paper_color,
+      theme.paper_opacity,
+      theme.ink_color,
+      theme.edge_fade,
+      theme.smoke,
+      lineOverride,
+      lineColor,
+      videoAspect,
+      theme.note_colors.length,
+      ...theme.note_colors,
+    ];
+    void watched;
+    scheduleDraw();
+  });
+
+  function ensureBandCanvases(width: number, height: number) {
+    if (!bandCanvas) {
+      bandCanvas = document.createElement("canvas");
+      bandCtx = bandCanvas.getContext("2d");
+    }
+    if (bandCanvas.width !== width || bandCanvas.height !== height) {
+      bandCanvas.width = width;
+      bandCanvas.height = height;
+    }
+    if (!tintCanvas) {
+      tintCanvas = document.createElement("canvas");
+      tintCtx = tintCanvas.getContext("2d");
+    }
+    if (tintCanvas.width !== width || tintCanvas.height !== height) {
+      tintCanvas.width = width;
+      tintCanvas.height = height;
+    }
+  }
+
+  function scrollXAt(t: number, knots: [number, number][]): number {
+    if (knots.length === 0) return 0;
+    if (t <= knots[0][0]) return knots[0][1];
+    const last = knots[knots.length - 1];
+    if (t >= last[0]) return last[1];
+    let lo = 0;
+    let hi = knots.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (knots[mid][0] < t) lo = mid + 1;
+      else hi = mid;
+    }
+    const upper = Math.max(1, lo);
+    const left = knots[upper - 1];
+    const right = knots[upper];
+    const span = right[0] - left[0];
+    if (span <= 0) return right[1];
+    const frac = clamp((t - left[0]) / span, 0, 1);
+    return left[1] + (right[1] - left[1]) * frac;
+  }
+
+  function noiseLattice(ix: number, iy: number): number {
+    let n = (Math.imul(ix, 374761393) + Math.imul(iy, 668265263)) | 0;
+    n = Math.imul(n ^ (n >> 13), 1274126177);
+    n ^= n >> 16;
+    return (n & 0xffff) / 65535;
+  }
+
+  function noise2(x: number, y: number): number {
+    const xi = Math.floor(x);
+    const yi = Math.floor(y);
+    const xf = x - xi;
+    const yf = y - yi;
+    const u = xf * xf * (3 - 2 * xf);
+    const v = yf * yf * (3 - 2 * yf);
+    const a = noiseLattice(xi, yi);
+    const b = noiseLattice(xi + 1, yi);
+    const c = noiseLattice(xi, yi + 1);
+    const d = noiseLattice(xi + 1, yi + 1);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+  }
+
+  /// Precomputes the renderer's value-noise field over the whole stage
+  /// canvas, anchored to absolute canvas pixels like `SheetLayer::draw`.
+  function ensureNoiseField(width: number, height: number): boolean {
+    if (
+      noiseField &&
+      noiseFieldW === width &&
+      noiseFieldH === height &&
+      noiseAlphaCanvas
+    ) {
+      return true;
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return false;
+    const field = new Float32Array(width * height);
+    const image = ctx.createImageData(width, height);
+    const data = image.data;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const n = noise2(x / 24, y / 24);
+        const pixel = y * width + x;
+        field[pixel] = n;
+        const index = pixel * 4;
+        data[index] = 255;
+        data[index + 1] = 255;
+        data[index + 2] = 255;
+        data[index + 3] = Math.round(n * 255);
+      }
+    }
+    ctx.putImageData(image, 0, 0);
+    noiseField = field;
+    noiseFieldW = width;
+    noiseFieldH = height;
+    noiseAlphaCanvas = canvas;
+    return true;
+  }
+
+  /// Applies the renderer's per-row weight in the band: edge fade
+  /// (smoothstep from the band's top/bottom edges) plus smoke thinning,
+  /// which grows in the fade zone exactly like `SheetLayer::draw`.
+  function applyWeightMask(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    offsetX: number,
+    offsetY: number,
+    stageWidth: number,
+    stageHeight: number,
+    smoke: number,
+    fade: number,
+  ) {
+    const geometry =
+      smoke > 0
+        ? `${width}x${height}@${offsetX},${offsetY}/${stageWidth}x${stageHeight}`
+        : `${width}x${height}`;
+    const key = `${geometry}|${smoke.toFixed(4)}|${fade.toFixed(4)}`;
+    if (!weightMaskCanvas) {
+      weightMaskCanvas = document.createElement("canvas");
+      weightMaskCtx = weightMaskCanvas.getContext("2d");
+    }
+    if (!weightMaskCanvas || !weightMaskCtx) return;
+    if (weightMaskCanvas.width !== width || weightMaskCanvas.height !== height) {
+      weightMaskCanvas.width = width;
+      weightMaskCanvas.height = height;
+      weightMaskKey = "";
+    }
+    if (
+      smoke > 0 &&
+      (!noiseField || noiseFieldW !== stageWidth || noiseFieldH !== stageHeight)
+    ) {
+      if (!ensureNoiseField(stageWidth, stageHeight)) return;
+    }
+    if (weightMaskKey !== key) {
+      const image = weightMaskCtx.createImageData(width, height);
+      const data = image.data;
+      const field = smoke > 0 ? noiseField : null;
+      const fadePx = Math.max(1, fade * height);
+      for (let y = 0; y < height; y++) {
+        let fadeFrac = 1;
+        if (fade > 0) {
+          const fromTop = (y + 1) / fadePx;
+          const fromBottom = (height - y) / fadePx;
+          const raw = clamp(Math.min(fromTop, fromBottom), 0, 1);
+          fadeFrac = smoothstep(raw);
+        }
+        for (let x = 0; x < width; x++) {
+          let alpha = fadeFrac;
+          if (smoke > 0) {
+            const n = field
+              ? field[(offsetY + y) * stageWidth + (offsetX + x)] ?? 0
+              : 0;
+            alpha *= 1 - smoke * 0.5 * n * (1 - fadeFrac);
+          }
+          const index = (y * width + x) * 4;
+          data[index] = 255;
+          data[index + 1] = 255;
+          data[index + 2] = 255;
+          data[index + 3] = Math.round(clamp(alpha, 0, 1) * 255);
+        }
+      }
+      weightMaskCtx.putImageData(image, 0, 0);
+      weightMaskKey = key;
+    }
+    ctx.save();
+    ctx.globalCompositeOperation = "destination-in";
+    ctx.drawImage(weightMaskCanvas, 0, 0);
+    ctx.restore();
+  }
+
+  function drawFrame() {
+    const canvas = canvasEl;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const width = canvas.width;
+    const height = canvas.height;
+    if (width <= 0 || height <= 0) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    ctx.clearRect(0, 0, width, height);
+    const current = bundle;
+    if (!current) return;
+    const video = videoEl;
+    const now =
+      video && Number.isFinite(video.currentTime) ? video.currentTime : currentTime;
+    if (style === "sheet") {
+      if (!inkImage || !lineImage) return;
+      drawSheet(ctx, width, height, now, current.sheet, inkImage, lineImage);
+    } else {
+      drawFalling(ctx, width, height, now, current);
+    }
+  }
+
+  function drawSheet(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    now: number,
+    sheet: PreviewBundle["sheet"],
+    ink: HTMLImageElement,
+    line: HTMLImageElement,
+  ) {
+    const region = effectiveBand();
+    const bx = Math.max(0, Math.min(width - 1, Math.round(region.x * width)));
+    const by = Math.max(0, Math.min(height - 1, Math.round(region.y * height)));
+    const bw = Math.max(1, Math.min(width - bx, Math.round(region.width * width)));
+    const bh = Math.max(1, Math.min(height - by, Math.round(region.height * height)));
+    const stripW = sheet.strip_width;
+    const stripH = sheet.strip_height;
+    if (stripW <= 0 || stripH <= 0) return;
+    ensureBandCanvases(bw, bh);
+    if (!bandCanvas || !bandCtx || !tintCanvas || !tintCtx) return;
+    const bctx = bandCtx;
+    const tctx = tintCtx;
+    bctx.setTransform(1, 0, 0, 1, 0, 0);
+    bctx.globalAlpha = 1;
+    bctx.globalCompositeOperation = "source-over";
+    bctx.clearRect(0, 0, bw, bh);
+
+    const paper = parseHexColor(theme.paper_color);
+    const paperOpacity = clamp(theme.paper_opacity, 0, 1);
+    if (paperOpacity > 0) {
+      bctx.fillStyle = cssRgba(paper, paper.a * paperOpacity);
+      bctx.fillRect(0, 0, bw, bh);
+    }
+    const smoke = clamp(theme.smoke, 0, 1);
+    const noiseReady = smoke > 0 ? ensureNoiseField(width, height) : true;
+    const smokeAmount = noiseReady ? smoke : 0;
+    if (
+      smokeAmount > 0 &&
+      paperOpacity > 0 &&
+      noiseAlphaCanvas
+    ) {
+      // Paper thins with the noise field everywhere; ink stays crisp.
+      bctx.save();
+      bctx.globalCompositeOperation = "destination-out";
+      bctx.globalAlpha = smokeAmount * 0.3;
+      bctx.drawImage(noiseAlphaCanvas, bx, by, bw, bh, 0, 0, bw, bh);
+      bctx.restore();
+    }
+
+    const scale = bh / stripH;
+    const invScale = 1 / Math.max(scale, 1e-6);
+    const playheadX = bx + bw * sheet.playhead_fraction;
+    const scrollX = scrollXAt(now, sheet.scroll_knots);
+    const scrollLeft = scrollX - (playheadX - bx) * invScale;
+    const srcX0 = Math.max(0, Math.floor(scrollLeft));
+    const srcX1 = Math.min(stripW, Math.ceil(scrollLeft + bw * invScale));
+
+    const active: {
+      index: number;
+      dx: number;
+      dy: number;
+      dw: number;
+      dh: number;
+    }[] = [];
+    const highlights = sheet.highlights;
+    for (let index = 0; index < highlights.length; index++) {
+      const highlight = highlights[index];
+      if (highlight.audio_start <= now && now < highlight.audio_end) {
+        const bounds = highlightBounds[index];
+        if (!bounds || !highlightMasks[index]) continue;
+        const dx = (bounds.minX - scrollLeft) * scale;
+        const dy = bounds.minY * scale;
+        const dw = bounds.width * scale;
+        const dh = bounds.height * scale;
+        if (dx + dw < 0 || dx > bw || dy + dh < 0 || dy > bh) continue;
+        active.push({ index, dx, dy, dw, dh });
+      }
+    }
+
+    const drawMask = (image: HTMLImageElement, color: string) => {
+      if (srcX1 <= srcX0) return;
+      const dx = (srcX0 - scrollLeft) * scale;
+      const dw = (srcX1 - srcX0) * scale;
+      tctx.setTransform(1, 0, 0, 1, 0, 0);
+      tctx.globalAlpha = 1;
+      tctx.globalCompositeOperation = "source-over";
+      tctx.clearRect(0, 0, bw, bh);
+      tctx.fillStyle = color;
+      tctx.fillRect(0, 0, bw, bh);
+      tctx.globalCompositeOperation = "destination-in";
+      tctx.imageSmoothingEnabled = true;
+      tctx.drawImage(image, srcX0, 0, srcX1 - srcX0, stripH, dx, 0, dw, bh);
+      if (active.length > 0) {
+        // Sounding heads take their track color outright: clear the
+        // ordinary ink underneath before painting the tinted coverage.
+        tctx.globalCompositeOperation = "destination-out";
+        for (const item of active) {
+          const membership = highlightMasks[item.index];
+          if (membership) {
+            tctx.drawImage(membership, item.dx, item.dy, item.dw, item.dh);
+          }
+        }
+      }
+      tctx.globalCompositeOperation = "source-over";
+      bctx.drawImage(tintCanvas as HTMLCanvasElement, 0, 0);
+    };
+    drawMask(ink, theme.ink_color);
+    drawMask(line, lineOverride ? lineColor : theme.ink_color);
+
+    // Sounding heads: earliest highlight wins when two claim one pixel.
+    bctx.imageSmoothingEnabled = true;
+    for (let at = active.length - 1; at >= 0; at--) {
+      const item = active[at];
+      const highlight = highlights[item.index];
+      const sprite = coloredHighlightSprite(item.index, trackColorHex(highlight.track));
+      if (sprite) bctx.drawImage(sprite, item.dx, item.dy, item.dw, item.dh);
+    }
+
+    const fade = clamp(theme.edge_fade, 0, 0.45);
+    if (fade > 0 || smokeAmount > 0) {
+      applyWeightMask(bctx, bw, bh, bx, by, width, height, smokeAmount, fade);
+    }
+
+    const bandOpacity = clamp(opacity, 0, 1);
+    ctx.save();
+    ctx.globalAlpha = bandOpacity;
+    ctx.drawImage(bandCanvas as HTMLCanvasElement, bx, by);
+    ctx.restore();
+
+    // The 2 px playhead is blended at 0.35 toward grid_color over the
+    // whole band, unaffected by band opacity or edge fade.
+    ctx.save();
+    ctx.globalAlpha = 0.35;
+    ctx.fillStyle = theme.grid_color;
+    ctx.fillRect(Math.ceil(playheadX), by, Math.max(1, 2 * canvasDpr), bh);
+    ctx.restore();
+  }
+
+  function drawFalling(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    now: number,
+    current: PreviewBundle,
+  ) {
+    const overlayOpacity = clamp(opacity, 0, 1);
+    const active = parseHexColor(theme.active_color);
+    const grid = parseHexColor(theme.grid_color);
+    const pxPerSecond = (height * STRIKE_LINE_FRACTION) / LOOKAHEAD_SECONDS;
+    const lineY = height * STRIKE_LINE_FRACTION;
+    const pitchWidth = width / PITCH_COUNT;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, width, height);
+    ctx.clip();
+    ctx.fillStyle = cssRgba(grid);
+    ctx.fillRect(0, lineY - 1.5 * canvasDpr, width, 3 * canvasDpr);
+    const xAt = (pitch: number) => {
+      const clamped = Math.min(MAX_PITCH, Math.max(MIN_PITCH, pitch));
+      return (clamped - MIN_PITCH) * pitchWidth;
+    };
+    for (const note of current.notes) {
+      const yBottom = lineY + (now - note.audio_start) * pxPerSecond;
+      const yTop = lineY + (now - note.audio_end) * pxPerSecond;
+      if (yTop >= height || yBottom <= 0) continue;
+      const base = parseHexColor(trackColorHex(note.track));
+      const alpha = base.a * overlayOpacity;
+      const x = xAt(note.pitch);
+      if (note.audio_end <= now) {
+        const top = Math.max(yTop, 0);
+        const bottom = Math.min(yBottom, height);
+        if (bottom > top) {
+          ctx.fillStyle = cssRgba(base, alpha);
+          ctx.fillRect(x, top, pitchWidth, bottom - top);
+        }
+        continue;
+      }
+      const sounding = note.audio_start <= now;
+      const painted = sounding ? lerpRgba(base, active, ACTIVE_GLOW) : base;
+      const bodyTop = Math.max(yTop, 0);
+      const bodyBottom = Math.min(yBottom, lineY);
+      if (bodyBottom > bodyTop) {
+        ctx.fillStyle = cssRgba(painted, alpha);
+        ctx.fillRect(x, bodyTop, pitchWidth, bodyBottom - bodyTop);
+      }
+      if (sounding) {
+        const tipTop = Math.max(lineY, 0);
+        const tipBottom = Math.min(yBottom, height);
+        if (tipBottom > tipTop) {
+          ctx.fillStyle = cssRgba(active, alpha);
+          ctx.fillRect(x, tipTop, pitchWidth, tipBottom - tipTop);
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  // ---- band dragging --------------------------------------------------
+
+  function startBandDrag(event: PointerEvent, mode: "move" | BandHandle) {
+    event.preventDefault();
+    event.stopPropagation();
+    const frame = frameEl;
+    if (!frame) return;
+    const rect = frame.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const target = event.currentTarget as HTMLElement;
+    const pointerId = event.pointerId;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const startBand = { ...effectiveBand() };
+    try {
+      target.setPointerCapture(pointerId);
+    } catch {
+      /* ignore */
+    }
+    const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== pointerId) return;
+      const dx = (moveEvent.clientX - startX) / rect.width;
+      const dy = (moveEvent.clientY - startY) / rect.height;
+      const min = 0.02;
+      let { x, y, width, height } = startBand;
+      if (mode === "move") {
+        x = clamp(startBand.x + dx, 0, 1 - width);
+        y = clamp(startBand.y + dy, 0, 1 - height);
+      } else {
+        if (mode.includes("w")) {
+          const right = startBand.x + startBand.width;
+          x = clamp(startBand.x + dx, 0, right - min);
+          width = right - x;
+        }
+        if (mode.includes("e")) {
+          width = clamp(startBand.width + dx, min, 1 - startBand.x);
+        }
+        if (mode.includes("n")) {
+          const bottom = startBand.y + startBand.height;
+          y = clamp(startBand.y + dy, 0, bottom - min);
+          height = bottom - y;
+        }
+        if (mode.includes("s")) {
+          height = clamp(startBand.height + dy, min, 1 - startBand.y);
+        }
+      }
+      band = { x: round4(x), y: round4(y), width: round4(width), height: round4(height) };
+    };
+    const onUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== pointerId) return;
+      target.removeEventListener("pointermove", onMove);
+      target.removeEventListener("pointerup", onUp);
+      target.removeEventListener("pointercancel", onUp);
+      try {
+        target.releasePointerCapture(pointerId);
+      } catch {
+        /* ignore */
+      }
+    };
+    target.addEventListener("pointermove", onMove);
+    target.addEventListener("pointerup", onUp);
+    target.addEventListener("pointercancel", onUp);
+  }
+
+  function resetLook() {
+    theme = defaultTheme();
+    lineOverride = false;
+    lineColor = "#55555F";
+    opacity = 1;
+    resetBand();
+  }
+
+  // ---- export ---------------------------------------------------------
+
+  function parseOptionalSeconds(text: string): number | undefined | null {
+    const trimmed = text.trim();
+    if (!trimmed) return undefined;
+    const value = Number(trimmed);
+    return Number.isFinite(value) ? value : null;
+  }
+
+  function buildThemePayload() {
+    return {
+      background: theme.background,
+      note_colors: [...theme.note_colors],
+      active_color: theme.active_color,
+      grid_color: theme.grid_color,
+      paper_color: theme.paper_color,
+      paper_opacity: clamp(theme.paper_opacity, 0, 1),
+      ink_color: theme.ink_color,
+      line_color: lineOverride ? lineColor : null,
+      edge_fade: clamp(theme.edge_fade, 0, 0.45),
+      smoke: clamp(theme.smoke, 0, 1),
+    };
+  }
+
+  async function exportRender(mode: "full" | "preview") {
+    if (!bundle || !scoreAssetId || !recordingAssetId) return;
+    editorError = "";
+    exportNote = "";
+    const start = parseOptionalSeconds(startSec);
+    const end = parseOptionalSeconds(endSec);
+    if (start === null || end === null) {
+      editorError = "Start and end must be numbers.";
+      return;
+    }
+    if ((start === undefined) !== (end === undefined)) {
+      editorError = "Set both start and end seconds, or leave both empty.";
+      return;
+    }
+    if (start !== undefined && end !== undefined) {
+      if (start < 0) {
+        editorError = "Start must be 0 or greater.";
+        return;
+      }
+      if (end <= start) {
+        editorError = "End must be after start.";
+        return;
+      }
+    }
+    const input: RenderInput = {
+      score_asset_id: scoreAssetId,
+      recording_asset_id: recordingAssetId,
+      style,
+      theme: buildThemePayload(),
+      opacity: clamp(opacity, 0, 1),
+      ...(start !== undefined && end !== undefined ? { start_sec: start, end_sec: end } : {}),
+      ...(style === "sheet" ? { band: effectiveBand() } : {}),
+      ...(mode === "preview" ? { preview: true } : {}),
+    };
+    exporting = mode;
+    try {
+      const render = await createRender(projectId, input);
+      if (destroyed) return;
+      onRenderCreated(render);
+      exportNote =
+        mode === "preview"
+          ? "Quick draft queued — progress appears under Renders below."
+          : "Export queued — progress appears under Renders below.";
+    } catch (error) {
+      editorError = error instanceof Error ? error.message : String(error);
+    } finally {
+      exporting = null;
+    }
+  }
+
+</script>
+
+<section class="card editor-stage-card">
+  <div class="editor-toolbar">
+    <label class="inline-field">
+      <span>Score</span>
+      <select
+        value={scoreAssetId}
+        onchange={(event: Event) =>
+          onSelectScore((event.currentTarget as HTMLSelectElement).value)}
+      >
+        {#if scores.length === 0}<option value="">No scores yet</option>{/if}
+        {#each scores as score (score.id)}
+          <option value={score.id}>{score.original_name}</option>
+        {/each}
+      </select>
+    </label>
+    <label class="inline-field">
+      <span>Recording</span>
+      <select
+        value={recordingAssetId}
+        onchange={(event: Event) =>
+          onSelectRecording((event.currentTarget as HTMLSelectElement).value)}
+      >
+        {#if recordings.length === 0}<option value="">No recordings yet</option>{/if}
+        {#each recordings as recording (recording.id)}
+          <option value={recording.id}>{recording.original_name}</option>
+        {/each}
+      </select>
+    </label>
+    {#if bundle}
+      <span class="editor-meta">
+        {bundle.notes.length} notes · {bundle.sheet.highlights.length} noteheads · confidence {bundle.confidence.toFixed(2)}
+      </span>
+    {/if}
+  </div>
+
+  {#if !canPreview}
+    <div class="editor-placeholder hint">
+      Upload a score PDF and a recording, then pick them here to open the live preview.
+    </div>
+  {:else}
+    <div class="stage">
+      <div
+        class="stage-frame"
+        bind:this={frameEl}
+        style={`--aspect: ${videoAspect}; aspect-ratio: ${videoAspect};`}
+      >
+        {#if recordingAssetId}
+          <!-- svelte-ignore a11y_media_has_caption -->
+          <video
+            bind:this={videoEl}
+            src={assetFileUrl(recordingAssetId)}
+            playsinline
+            preload="metadata"
+            onloadedmetadata={onVideoMeta}
+            onloadeddata={handleSeeked}
+            onseeked={handleSeeked}
+            onplay={handlePlay}
+            onpause={handlePause}
+            onended={handleEnded}
+            onerror={handleVideoError}
+          ></video>
+        {/if}
+        <canvas bind:this={canvasEl} class="stage-canvas"></canvas>
+        {#if style === "sheet" && bundle}
+          <div class="band-overlay">
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class="band-box"
+              style={`left:${bandView.x * 100}%; top:${bandView.y * 100}%; width:${bandView.width * 100}%; height:${bandView.height * 100}%;`}
+              onpointerdown={(event: PointerEvent) => startBandDrag(event, "move")}
+            >
+              {#each BAND_HANDLES as handle (handle)}
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <span
+                  class={`band-handle ${handle}`}
+                  onpointerdown={(event: PointerEvent) => startBandDrag(event, handle)}
+                ></span>
+              {/each}
+            </div>
+          </div>
+        {/if}
+        {#if bundleLoading}
+          <div class="stage-loading">
+            <div class="spinner"></div>
+            <p>{bundleStageText}</p>
+            {#if bundleBarFraction !== null}
+              <div class="bundle-progress">
+                <div
+                  class="bundle-progress-fill"
+                  style={`width: ${Math.round(bundleBarFraction * 100)}%`}
+                ></div>
+              </div>
+            {/if}
+            <p class="hint">
+              {#if bundleEtaText}
+                {bundleEtaText}
+              {:else}
+                The first run transcribes the score and aligns the recording. Later loads are instant.
+              {/if}
+            </p>
+          </div>
+        {:else if bundleError}
+          <div class="stage-loading stage-error">
+            <p class="error">{bundleError}</p>
+            <button class="ghost small" onclick={retryBundle}>Try again</button>
+          </div>
+        {/if}
+      </div>
+    </div>
+
+    {#if bundle}
+      <div class="transport">
+        <button
+          class="primary small play-button"
+          onclick={togglePlay}
+          aria-label={playing ? "Pause" : "Play"}
+        >
+          {playing ? "Pause" : "Play"}
+        </button>
+        <button
+          class="ghost small"
+          onclick={openIssueReport}
+          title="Report a problem with the preview — pauses and captures the current frame"
+        >
+          ⚑ Flag issue
+        </button>
+        <span class="time-readout">{formatTime(currentTime)} / {formatTime(duration)}</span>
+        <input
+          class="scrub"
+          type="range"
+          min="0"
+          max={Math.max(0.01, duration)}
+          step="0.01"
+          value={currentTime}
+          oninput={handleScrub}
+          aria-label="Playback position"
+        />
+      </div>
+    {/if}
+  {/if}
+
+  {#if canPreview}
+    <div class="export-bar">
+      <label class="export-field">
+        <span>Start (s)</span>
+        <input
+          type="number"
+          min="0"
+          step="0.1"
+          placeholder="0"
+          value={startSec}
+          oninput={(event: Event) =>
+            (startSec = (event.currentTarget as HTMLInputElement).value)}
+        />
+      </label>
+      <label class="export-field">
+        <span>End (s)</span>
+        <input
+          type="number"
+          min="0"
+          step="0.1"
+          placeholder={duration > 0 ? duration.toFixed(1) : "full"}
+          value={endSec}
+          oninput={(event: Event) =>
+            (endSec = (event.currentTarget as HTMLInputElement).value)}
+        />
+      </label>
+      <div class="export-actions">
+        <button
+          class="ghost"
+          onclick={() => void exportRender("preview")}
+          disabled={!bundle || bundleLoading || exporting !== null}
+          title="A fast 480p draft of this window (first 15 s when no window is set)"
+        >
+          {exporting === "preview" ? "Starting draft…" : "Quick draft"}
+        </button>
+        <button
+          class="primary"
+          onclick={() => void exportRender("full")}
+          disabled={!bundle || bundleLoading || exporting !== null}
+        >
+          {exporting === "full" ? "Starting export…" : "Export video"}
+        </button>
+      </div>
+    </div>
+    {#if exportNote}<p class="hint export-note">{exportNote}</p>{/if}
+    <p class="hint">
+      The preview and the export use these same settings — style, theme, band, opacity
+      and time window. Leave the window empty for the whole recording.
+    </p>
+  {/if}
+
+  {#if editorError}<p class="error">{editorError}</p>{/if}
+</section>
+
+{#if canPreview}
+  <section class="card editor-panel">
+    <div class="panel-section">
+      <div class="field-label">
+        <span>Style</span>
+        <button class="ghost tiny" onclick={resetLook}>Reset look</button>
+      </div>
+      <div class="segmented" role="group" aria-label="Visualization style">
+        <button
+          class:active={style === "sheet"}
+          aria-pressed={style === "sheet"}
+          onclick={() => (style = "sheet")}
+        >
+          Sheet scroll
+        </button>
+        <button
+          class:active={style === "falling"}
+          aria-pressed={style === "falling"}
+          onclick={() => (style = "falling")}
+        >
+          Falling notes
+        </button>
+      </div>
+    </div>
+
+    <div class="panel-section">
+      <span class="field-label"><span>Track colors</span></span>
+      {#each trackIds as track (track)}
+        <label class="color-field">
+          <input
+            type="color"
+            value={trackColorHex(track)}
+            oninput={(event: Event) =>
+              setTrackColor(track, (event.currentTarget as HTMLInputElement).value)}
+          />
+          <span>Track {track + 1}</span>
+          <code class="color-code">{trackColorHex(track)}</code>
+        </label>
+      {/each}
+      <label class="color-field">
+        <input
+          type="color"
+          value={theme.active_color}
+          oninput={(event: Event) =>
+            (theme.active_color = (event.currentTarget as HTMLInputElement).value)}
+        />
+        <span>{style === "falling" ? "Active note" : "Fallback active"}</span>
+        <code class="color-code">{theme.active_color}</code>
+      </label>
+      <label class="color-field">
+        <input
+          type="color"
+          value={theme.grid_color}
+          oninput={(event: Event) =>
+            (theme.grid_color = (event.currentTarget as HTMLInputElement).value)}
+        />
+        <span>{style === "falling" ? "Strike line" : "Playhead"}</span>
+        <code class="color-code">{theme.grid_color}</code>
+      </label>
+    </div>
+
+    {#if style === "sheet"}
+      <div class="panel-section">
+        <span class="field-label"><span>Sheet theme</span></span>
+        <label class="color-field">
+          <input
+            type="color"
+            value={theme.paper_color}
+            oninput={(event: Event) =>
+              (theme.paper_color = (event.currentTarget as HTMLInputElement).value)}
+          />
+          <span>Paper</span>
+          <code class="color-code">{theme.paper_color}</code>
+        </label>
+        <label class="color-field">
+          <input
+            type="color"
+            value={theme.ink_color}
+            oninput={(event: Event) =>
+              (theme.ink_color = (event.currentTarget as HTMLInputElement).value)}
+          />
+          <span>Ink</span>
+          <code class="color-code">{theme.ink_color}</code>
+        </label>
+        <label class="check-field">
+          <input
+            type="checkbox"
+            checked={lineOverride}
+            onchange={(event: Event) =>
+              (lineOverride = (event.currentTarget as HTMLInputElement).checked)}
+          />
+          <span>Override staff-line color</span>
+        </label>
+        {#if lineOverride}
+          <label class="color-field">
+            <input
+              type="color"
+              value={lineColor}
+              oninput={(event: Event) =>
+                (lineColor = (event.currentTarget as HTMLInputElement).value)}
+            />
+            <span>Staff lines</span>
+            <code class="color-code">{lineColor}</code>
+          </label>
+        {/if}
+        <label class="slider-field">
+          <span class="field-label">
+            <span>Paper opacity</span><span>{theme.paper_opacity.toFixed(2)}</span>
+          </span>
+          <input
+            type="range"
+            min="0"
+            max="1"
+            step="0.01"
+            value={theme.paper_opacity}
+            oninput={(event: Event) =>
+              (theme.paper_opacity = Number((event.currentTarget as HTMLInputElement).value))}
+          />
+        </label>
+        <label class="slider-field">
+          <span class="field-label">
+            <span>Edge fade</span><span>{theme.edge_fade.toFixed(2)}</span>
+          </span>
+          <input
+            type="range"
+            min="0"
+            max="0.45"
+            step="0.01"
+            value={theme.edge_fade}
+            oninput={(event: Event) =>
+              (theme.edge_fade = Number((event.currentTarget as HTMLInputElement).value))}
+          />
+        </label>
+        <label class="slider-field">
+          <span class="field-label">
+            <span>Smoke</span><span>{theme.smoke.toFixed(2)}</span>
+          </span>
+          <input
+            type="range"
+            min="0"
+            max="1"
+            step="0.01"
+            value={theme.smoke}
+            oninput={(event: Event) =>
+              (theme.smoke = Number((event.currentTarget as HTMLInputElement).value))}
+          />
+        </label>
+      </div>
+    {/if}
+
+    <div class="panel-section">
+      <label class="slider-field">
+        <span class="field-label">
+          <span>{style === "sheet" ? "Band opacity" : "Overlay opacity"}</span>
+          <span>{opacity.toFixed(2)}</span>
+        </span>
+        <input
+          type="range"
+          min="0"
+          max="1"
+          step="0.01"
+          value={opacity}
+          oninput={(event: Event) =>
+            (opacity = Number((event.currentTarget as HTMLInputElement).value))}
+        />
+      </label>
+    </div>
+
+    {#if style === "sheet"}
+      <div class="panel-section">
+        <div class="field-label">
+          <span>Band region</span>
+          <button class="ghost tiny" onclick={resetBand}>Reset</button>
+        </div>
+        <div class="band-inputs">
+          <label>
+            X
+            <input
+              type="number"
+              min="0"
+              max="1"
+              step="0.01"
+              value={round4(bandView.x)}
+              onchange={(event: Event) => commitBandField("x", event)}
+            />
+          </label>
+          <label>
+            Y
+            <input
+              type="number"
+              min="0"
+              max="1"
+              step="0.01"
+              value={round4(bandView.y)}
+              onchange={(event: Event) => commitBandField("y", event)}
+            />
+          </label>
+          <label>
+            W
+            <input
+              type="number"
+              min="0.02"
+              max="1"
+              step="0.01"
+              value={round4(bandView.width)}
+              onchange={(event: Event) => commitBandField("width", event)}
+            />
+          </label>
+          <label>
+            H
+            <input
+              type="number"
+              min="0.02"
+              max="1"
+              step="0.01"
+              value={round4(bandView.height)}
+              onchange={(event: Event) => commitBandField("height", event)}
+            />
+          </label>
+        </div>
+        <p class="hint">Drag the box or its handles on the preview to reposition the sheet.</p>
+      </div>
+    {/if}
+  </section>
+{/if}
+
+{#if feedbackOpen}
+  <div class="modal-backdrop">
+    <div class="modal">
+      <h2>Flag an issue</h2>
+      <p class="hint">
+        The paused frame (sheet + video), the playback position, the strip
+        location and the notes sounding there are captured automatically.
+      </p>
+      <label>
+        <span>What went wrong?</span>
+        <textarea
+          rows="4"
+          bind:value={feedbackDescription}
+          placeholder="e.g. the sheet stops lining up with the recording here"
+        ></textarea>
+      </label>
+      <label>
+        <span>Contact (optional)</span>
+        <input bind:value={feedbackContact} placeholder="email, if you want a reply" />
+      </label>
+      {#if feedbackNote}<p class="hint">{feedbackNote}</p>{/if}
+      <div class="modal-actions">
+        <button class="ghost small" onclick={closeIssueReport} disabled={feedbackBusy}>
+          Cancel
+        </button>
+        <button class="primary small" onclick={() => void submitFeedback()} disabled={feedbackBusy}>
+          {feedbackBusy ? "Filing…" : "Send report"}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}

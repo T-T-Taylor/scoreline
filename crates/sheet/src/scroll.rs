@@ -237,6 +237,23 @@ impl ScrollMap {
                 .partial_cmp(&b.0.time)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        // A rewind floor: how far back a knot must jump to count as a
+        // repeat boundary rather than a stray anchor. A shared head
+        // sits within a notehead of its neighbor; a repeat jumps back
+        // at least a full printed measure. The median box width is
+        // that measure's footprint.
+        let mut widths: Vec<f32> = boxes
+            .iter()
+            .map(|box_| box_.x1 - box_.x0)
+            .filter(|width| *width > 1.0)
+            .collect();
+        widths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let rewind_floor = widths
+            .get(widths.len() / 2)
+            .copied()
+            .unwrap_or(120.0)
+            .max(60.0);
+
         let mut knots: Vec<ScrollKnot> = Vec::with_capacity(candidates.len());
         let mut index = 0;
         while index < candidates.len() {
@@ -251,6 +268,33 @@ impl ScrollMap {
             }
             let group = &candidates[index..=last_in_group];
             let last_x = knots.last().map_or(f32::NEG_INFINITY, |knot| knot.x);
+            // Repeat boundary: a box edge whose x jumps back past a
+            // full measure is the playhead returning to the section
+            // start — the printed strip stays single-pass, the
+            // playhead scrolls back and walks it again. Keep the
+            // rewind (the following pass advances from there) instead
+            // of dropping it as non-advancing.
+            let rewind = group
+                .iter()
+                .filter(|(knot, edge)| *edge && knot.x < last_x - rewind_floor)
+                .map(|(knot, _)| knot.x)
+                .fold(f32::INFINITY, f32::min);
+            if rewind.is_finite() {
+                let time = group
+                    .iter()
+                    .filter(|(knot, edge)| *edge && knot.x < last_x - rewind_floor)
+                    .map(|(knot, _)| knot.time)
+                    .fold(f64::INFINITY, f64::min)
+                    .max(knots.last().map_or(f64::NEG_INFINITY, |knot| knot.time));
+                // Hold the paper at the section end until the boundary
+                // instant, then jump back: two knots at one instant
+                // make the switch exact — x_at reads the old column up
+                // to the boundary and the rewound one from it on.
+                knots.push(ScrollKnot { time, x: last_x });
+                knots.push(ScrollKnot { time, x: rewind });
+                index = last_in_group + 1;
+                continue;
+            }
             let advancing: Vec<&(ScrollKnot, bool)> = group
                 .iter()
                 .filter(|(knot, _)| knot.x > last_x + MIN_STEP_PX)
@@ -308,8 +352,22 @@ impl ScrollMap {
         // anchor position exact (the playhead is on each head when it
         // sounds) and turns the speed steps into a continuous
         // accel/decel.
-        let knots = smooth_velocity_curve(&knots);
-        ScrollMap { knots }
+        // Pace the curve per monotone stretch. The rewind makes the
+        // timeline run backwards in x, and both pacing stages assume
+        // monotone input — the smoother clamps every sample to the
+        // running maximum and the velocity tracker never moves back.
+        // Each stretch is paced on its own; the joins are the
+        // boundary's own hold-then-jump pairs.
+        let mut paced: Vec<ScrollKnot> = Vec::with_capacity(knots.len() * 2);
+        let mut segment_start = 0;
+        for index in 1..knots.len() {
+            if knots[index].x < knots[index - 1].x {
+                paced.extend(smooth_velocity_curve(&knots[segment_start..index]));
+                segment_start = index;
+            }
+        }
+        paced.extend(smooth_velocity_curve(&knots[segment_start..]));
+        ScrollMap { knots: paced }
     }
 
     /// Holds the paper on the final printed event: from `time` onward
@@ -353,6 +411,38 @@ impl ScrollMap {
     /// windows (and any strip-position-derived timing) must use: the
     /// map the playhead actually follows, so a highlight starting at a
     /// printed column lights exactly when the playhead reaches it.
+    /// The time the paper last sits on column `x` at or before `t`.
+    ///
+    /// With repeats the map runs backwards, so a column is read once
+    /// per pass. The honest reading for a stranded light near `t` is
+    /// *this pass's* crossing — the first visit belongs to an earlier
+    /// pass and would drag the light seconds back into it. Linear
+    /// scan: stranded groups are rare.
+    pub fn t_at_before(&self, x: f32, t: f64) -> f64 {
+        let knots = &self.knots;
+        if knots.is_empty() {
+            return 0.0;
+        }
+        let horizon = t + 0.05;
+        let target = f64::from(x);
+        let mut best: Option<f64> = None;
+        for pair in knots.windows(2) {
+            let (left, right) = (pair[0], pair[1]);
+            if left.time > horizon {
+                break;
+            }
+            let (x0, x1) = (f64::from(left.x), f64::from(right.x));
+            if (x0 - target) * (x1 - target) <= 0.0 && x0 != x1 {
+                let frac = ((target - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                let crossing = left.time + (right.time - left.time) * frac;
+                if crossing <= horizon {
+                    best = Some(crossing);
+                }
+            }
+        }
+        best.unwrap_or_else(|| self.t_at(x))
+    }
+
     pub fn t_at(&self, x: f32) -> f64 {
         let knots = &self.knots;
         if knots.is_empty() {
@@ -365,14 +455,23 @@ impl ScrollMap {
         if x >= last.x {
             return last.time;
         }
-        let upper = knots.partition_point(|knot| knot.x < x).max(1);
-        let (left, right) = (knots[upper - 1], knots[upper]);
-        let span = right.x - left.x;
-        if span <= 0.0 {
-            return left.time;
+        // The map runs backwards at repeat boundaries, so x is not
+        // sorted and cannot be binary-searched. The honest reading of
+        // a column is the print order's: the first time the paper
+        // reaches it.
+        let mut previous = &knots[0];
+        for knot in &knots[1..] {
+            if previous.x < x && knot.x >= x {
+                let span = knot.x - previous.x;
+                if span <= 0.0 {
+                    return knot.time;
+                }
+                let frac = f64::from(((x - previous.x) / span).clamp(0.0, 1.0));
+                return previous.time + (knot.time - previous.time) * frac;
+            }
+            previous = knot;
         }
-        let frac = f64::from(((x - left.x) / span).clamp(0.0, 1.0));
-        left.time + (right.time - left.time) * frac
+        return knots[knots.len() - 1].time;
     }
 }
 
@@ -415,6 +514,14 @@ fn smooth_velocity_curve(knots: &[ScrollKnot]) -> Vec<ScrollKnot> {
     m[0] = delta[0];
     m[n - 1] = delta[n - 2];
     for i in 1..n - 1 {
+        // A direction change (a repeat boundary's rewind) is a cusp:
+        // the averaged slope would point the wrong way and overshoot
+        // the jump in both directions. The playhead stops, jumps, and
+        // accelerates out.
+        if delta[i - 1] * delta[i] < 0.0 {
+            m[i] = 0.0;
+            continue;
+        }
         m[i] = (delta[i - 1] + delta[i]) * 0.5;
     }
     for i in 0..n - 1 {
@@ -706,6 +813,48 @@ mod tests {
         );
         // And the score's end (4s → 8s audio) reaches the end anchor.
         assert!((map.x_at(8.0) - 200.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn a_repeat_scrolls_the_playhead_back_for_the_second_pass() {
+        // m1..m3 print once; the section m1..m2 plays a second pass —
+        // its boxes share the printed columns but carry the later
+        // played window. The playhead must jump back at the boundary,
+        // walk the section again, then continue into m4's columns.
+        let measures = vec![
+            box_at(0, 0.0, 300.0, 0.0, 1.0),
+            box_at(1, 300.0, 600.0, 1.0, 2.0),
+            box_at(2, 600.0, 900.0, 2.0, 3.0),
+            // Second pass of m1..m2: same printed columns.
+            box_at(3, 0.0, 300.0, 3.0, 4.0),
+            box_at(4, 300.0, 600.0, 4.0, 5.0),
+            // Post-repeat music continues from the printed position.
+            box_at(5, 900.0, 1200.0, 5.0, 6.0),
+        ];
+        let map = ScrollMap::build(&measures, &identity_timeline(8));
+
+        // Just past the boundary the playhead is back at the section's
+        // start — the jump is exact, not a glide.
+        let x = map.x_at(3.2);
+        assert!(x > 0.0 && x < 300.0, "jump lands on the section: {x}");
+        // Mid second pass it is still on the repeated columns (the
+        // tracker may run a notehead past a knot, but never back into
+        // the post-repeat print).
+        let x = map.x_at(4.0);
+        assert!(x < 600.0, "second pass stays on the section: {x}");
+        // Between the passes the paper sits at the section's end (m3's
+        // columns — an edges-only map holds the left edge).
+        let end_of_first = map.x_at(2.5);
+        assert!(
+            (550.0..650.0).contains(&end_of_first),
+            "before the boundary the paper is on the printed continue: {end_of_first}"
+        );
+        // After the repeat the playhead walks the printed continuation.
+        let x = map.x_at(5.5);
+        assert!(
+            x > 850.0,
+            "post-repeat music advances past the section: {x}"
+        );
     }
 
     #[test]

@@ -61,7 +61,7 @@ sheet-band loops are many times slower in a debug build:
 | `SCORELINE_STATIC_DIR` | — | if set, API serves the built frontend `dist/` |
 | `SCORELINE_APP_URL` | `http://localhost:5173` | where the browser lands post-login |
 | `GHL_CLIENT_ID` / `GHL_CLIENT_SECRET` | — | marketplace app — set to enable GHL login |
-| `GHL_REDIRECT_URI` | `http://localhost:5173/api/auth/callback/gohighlevel` | |
+| `GHL_REDIRECT_URI` | `http://localhost:5173/api/auth/callback/scoreline` | |
 | `GHL_AUTHORIZE_URL` | `https://marketplace.leadconnectorhq.com` | chooselocation base |
 | `GHL_TOKEN_URL` | `https://services.leadconnectorhq.com/oauth/token` | |
 | `GHL_API_BASE` | `https://services.leadconnectorhq.com` | `GET /oauth/userinfo` |
@@ -85,7 +85,7 @@ two.
 
 ```
 GET   /api/auth/login                       → { url } (GHL authorize URL; sets CSRF state cookie)
-GET   /api/auth/callback/gohighlevel        ← code+state+location → session cookie, redirect to app
+GET   /api/auth/callback/scoreline          ← code+state+location → session cookie, redirect to app
 POST  /api/auth/dev                         (SCORELINE_AUTH_DEV=true) → session cookie
 POST  /api/auth/logout                      → clears session cookie
 GET   /api/auth/me                          → { auth, user, tenant } — 401 when logged out
@@ -93,7 +93,7 @@ POST  /api/projects                         { name } → project
 GET   /api/projects                         → [project]
 POST  /api/projects/{p}/assets              multipart (file[, kind]) → asset
 GET   /api/projects/{p}/assets              → [asset]
-GET   /api/assets/{id}/file                 → bytes
+GET   /api/assets/{id}/file                 → bytes (inline; ?download=1 saves; supports Range)
 POST  /api/projects/{p}/renders             { score_asset_id, recording_asset_id,
                                               style: "sheet"|"falling", theme?, band?,
                                               start_sec?, end_sec?, opacity?,
@@ -103,7 +103,8 @@ GET   /api/projects/{p}/renders/{r}         → render (status, progress_json, e
 POST  /api/projects/{p}/renders/{r}/cancel  → render (status: cancelling)
 GET   /api/projects/{p}/renders/{r}/events  → SSE: event "progress" (Progress JSON),
                                               event "status" (final render), then close
-GET   /api/projects/{p}/renders/{r}/output  → annotated MP4 (when completed)
+GET   /api/projects/{p}/renders/{r}/output  → annotated MP4 (when completed; inline for <video>,
+                                              supports Range; ?download=1 saves)
 
 POST  /api/feedback                         { FeedbackReport } → feedback row
 GET   /api/feedback?project_id=&kind=       → [feedback row]
@@ -122,7 +123,9 @@ posts from the browser session. `preview: true` asks for a 480p
 progress events are indistinguishable.
 
 Every project/asset/render query is scoped by the authenticated tenant —
-foreign rows read as 404, never as a leak.
+foreign rows read as 404, never as a leak. Uploads stream to a temp file
+under the shared volume and are moved into place (no whole-file buffering);
+served media supports single-range requests so `<video>` seeking works.
 
 ### GHL OAuth flow
 

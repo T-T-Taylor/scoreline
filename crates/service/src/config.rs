@@ -101,7 +101,7 @@ impl Config {
             ghl_client_secret: std::env::var("GHL_CLIENT_SECRET").ok().filter(|v| !v.is_empty()),
             ghl_redirect_uri: env_or(
                 "GHL_REDIRECT_URI",
-                "http://localhost:5173/api/auth/callback/gohighlevel",
+                "http://localhost:5173/api/auth/callback/scoreline",
             ),
             ghl_marketplace_base: env_or(
                 "GHL_AUTHORIZE_URL",

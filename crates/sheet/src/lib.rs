@@ -25,6 +25,7 @@ pub mod detect;
 pub mod duration;
 pub mod ink;
 pub mod layer;
+pub mod qa;
 pub mod scroll;
 pub mod strip;
 

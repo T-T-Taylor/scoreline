@@ -342,6 +342,28 @@ impl Placement {
 /// detector's ink window is already correct, and adding a duplicate
 /// would let the matcher pair two notes to one printed head. The
 /// glyph path supplies exactly the heads the detector missed.
+/// The glyph-informed header cut for born-digital scores: the header
+/// ends just before the system's first notehead-shaped glyph. Clefs
+/// and key accidentals shape far from the gate below (clefs are much
+/// taller than a head, accidentals are narrow), so the cut drops the
+/// whole header while the first note keeps its ink.
+fn glyph_header_cut(glyphs: &[scoreline_pdf_input::pdf::PageGlyph], system: &System) -> Option<f32> {
+    let space = system.staves.first()?.space;
+    let top = system.staves.first()?.lines[0];
+    let bottom = system.staves.last()?.lines[4];
+    let first_head = glyphs
+        .iter()
+        .filter(|glyph| glyph.y >= top && glyph.y <= bottom)
+        .find(|glyph| {
+            let width = (glyph.right - glyph.left).max(0.0);
+            let height = (glyph.bottom - glyph.top).max(0.0);
+            (0.9..=1.8).contains(&(width / space))
+                && (0.6..=1.35).contains(&(height / space))
+                && width >= height * 0.95
+        })?;
+    Some((first_head.left - 0.6 * space).max(0.0))
+}
+
 fn add_glyph_heads(
     objects: &[ink::InkObject],
     heads: &mut Vec<Head>,
@@ -698,7 +720,15 @@ pub fn build_strip_with(
                 let boxes = system.measure_boxes();
                 let cut = boxes
                     .first()
-                    .and_then(|&(left, right)| header_cut(image, system, left, right));
+                    .and_then(|&(left, right)| header_cut(image, system, left, right))
+                    // Tight engraving chains clef→key→first note with
+                    // gaps under the walk's threshold, and then no cut
+                    // lands at all — clefs printed on every band. The
+                    // glyph table is the ground truth for born-digital
+                    // scores: the header ends just before the system's
+                    // first notehead-shaped glyph (the same shape gate
+                    // the head pass trusts; clefs are far taller).
+                    .or_else(|| glyph_header_cut(&score.pages[page].glyphs, system));
                 if let Some(cut) = cut {
                     crop_left = cut;
                     header_cut_applied = true;
@@ -809,6 +839,18 @@ pub fn build_strip_with(
                 sy,
                 space,
             });
+            // Optional diagnostics: dump every band's pre-overlay canvas
+            // and placement arithmetic (SCORELINE_STRIP_DEBUG_DIR=/tmp/...).
+            if let Ok(dir) = std::env::var("SCORELINE_STRIP_DEBUG_DIR") {
+                let path = std::path::Path::new(&dir).join(format!("band-{band_index:03}.png"));
+                let _ = resized.save(&path);
+                eprintln!(
+                    "band {band_index}: page {page} system {system_index} x_offset {x_offset} \
+                     scaled_width {scaled_width} crop_left {crop_left} crop_width {crop_width} \
+                     y0 {y0} y1 {y1} sx {sx:.4} sy {sy:.4} right_pad {right_pad} \
+                     overlap {overlap} header_cut {header_cut_applied}",
+                );
+            }
             placement_staff_rows.push(
                 system
                     .staves
@@ -850,8 +892,25 @@ pub fn build_strip_with(
     let mut measure_offset = 0_u32;
     let mut span_base = 0_usize;
     let mut placement_base = 0_usize;
+    // Per page: written page-local measure -> global id of its first
+    // occurrence. Note placement addresses printed columns, and every
+    // occurrence of a written measure shares them — a later
+    // occurrence's id would send the notes printed after the repeat
+    // back onto the repeated section's ink.
+    let mut first_occurrence: Vec<std::collections::BTreeMap<u32, u32>> =
+        Vec::with_capacity(score.pages.len());
+
     for (page, systems) in page_systems.iter().enumerate() {
         measure_offsets.push(measure_offset);
+        if systems.is_empty() {
+            first_occurrence.push(std::collections::BTreeMap::new());
+            // A staff-less page (front/back matter the OMR gate
+            // skipped) owns no systems, no boxes and no measure spans
+            // — nothing to place. Skip it before the DP reads
+            // `placements[placement_base]`: after the book's last
+            // music page that index already sits at placements' end.
+            continue;
+        }
         // Time windows come from the score's global measure table: the
         // per-page lists restart at 0:00 on every page (their documented
         // contract), which would wind the scroll clock back to each
@@ -905,6 +964,45 @@ pub fn build_strip_with(
         // late and predictions aimed at the wrong measure's ink.
         // Width (the duration's share of the page's engraved width)
         // only breaks ties between equal-count allocations.
+        //
+        // Played occurrences: the repeat expansion lists a written
+        // measure once per pass, so this page's spans can hold the
+        // same written measure several times. The DP allocates the
+        // page's printed boxes over the *written* measures (the
+        // printed bars are the same ink on every pass); each
+        // allocation then emits one box per occurrence, all sharing
+        // the printed columns, each carrying its own played window —
+        // the playhead walks the strip once and jumps back at the
+        // repeat.
+        let page_measures = &score.pages[page].measures;
+        let mut written_order: Vec<u32> = Vec::new();
+        let mut occurrences: std::collections::BTreeMap<u32, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (index, span) in spans.iter().enumerate() {
+            let written = page_measures
+                .get(index)
+                .map_or(span.measure, |local| local.measure);
+            let entry = occurrences
+                .entry(written)
+                .or_insert_with(|| {
+                    written_order.push(written);
+                    Vec::new()
+                });
+            entry.push(index);
+        }
+        first_occurrence.push(
+            occurrences
+                .iter()
+                .map(|(&written, occs)| (written, measure_offset + occs[0] as u32))
+                .collect(),
+        );
+
+        let page_spans = spans;
+        let unique_spans: Vec<&scoreline_core::MeasureSpan> = written_order
+            .iter()
+            .map(|&written| &spans[occurrences[&written][0]])
+            .collect();
+        let spans = &unique_spans[..];
         let mut sorted_q: Vec<f64> = spans
             .iter()
             .map(|span| f64::from(span.length_q))
@@ -1026,7 +1124,7 @@ pub fn build_strip_with(
         }
 
         let mut first = 0_usize;
-        for (span, taken) in spans.iter().zip(&takes) {
+        for (&written, &taken) in written_order.iter().zip(&takes) {
             let last = first + taken;
             let (run_x0, run_x1) = if first < last {
                 (boxes[first].0, boxes[last - 1].1)
@@ -1036,48 +1134,66 @@ pub fn build_strip_with(
             } else {
                 boxes.last().map_or((0.0, 0.0), |box_| (box_.1, box_.1))
             };
-            measure_runs.push(MeasureRun {
-                measure: span.measure,
-                system: system_of.get(first).copied().unwrap_or(0),
-                x0: run_x0,
-                x1: run_x1,
-            });
+            let run_system = system_of.get(first).copied().unwrap_or(0);
+            // One run and one box set per played occurrence — the same
+            // printed columns, one score-time window each.
+            for &span_index in &occurrences[&written] {
+                let span = &page_spans[span_index];
+                measure_runs.push(MeasureRun {
+                    measure: span.measure,
+                    system: run_system,
+                    x0: run_x0,
+                    x1: run_x1,
+                });
 
-            // The measure's boxes, each carrying its slice of the
-            // measure's score-time window, weighted by box width.
-            if first < last {
-                let run_width: f32 = boxes[first..last].iter().map(|(x0, x1)| x1 - x0).sum();
-                let mut before = 0.0_f32;
-                for (index, (x0, x1)) in boxes[first..last].iter().enumerate() {
-                    let width = x1 - x0;
-                    let f0 = if run_width > 0.0 {
-                        before / run_width
-                    } else {
-                        0.0
-                    };
-                    before += width;
-                    let f1 = if run_width > 0.0 {
-                        before / run_width
-                    } else {
-                        1.0
-                    };
-                    measures.push(MeasureBox {
-                        measure: span.measure,
-                        x0: *x0,
-                        x1: *x1,
-                        score_start: span.start_time + f64::from(f0) * span.duration,
-                        score_end: span.start_time + f64::from(f1) * span.duration,
-                        band: placement_base + system_of[first + index],
-                    });
+                // The measure's boxes, each carrying its slice of the
+                // measure's score-time window, weighted by box width.
+                if first < last {
+                    let run_width: f32 = boxes[first..last].iter().map(|(x0, x1)| x1 - x0).sum();
+                    let mut before = 0.0_f32;
+                    for (index, (x0, x1)) in boxes[first..last].iter().enumerate() {
+                        let width = x1 - x0;
+                        let f0 = if run_width > 0.0 {
+                            before / run_width
+                        } else {
+                            0.0
+                        };
+                        before += width;
+                        let f1 = if run_width > 0.0 {
+                            before / run_width
+                        } else {
+                            1.0
+                        };
+                        measures.push(MeasureBox {
+                            measure: span.measure,
+                            x0: *x0,
+                            x1: *x1,
+                            score_start: span.start_time + f64::from(f0) * span.duration,
+                            score_end: span.start_time + f64::from(f1) * span.duration,
+                            band: placement_base + system_of[first + index],
+                        });
+                    }
                 }
             }
             first = last;
         }
 
-        measure_offset += spans.len() as u32;
+        // The page's global ids are the merge's consecutive numbering
+        // over its PLAYED spans (every occurrence), so the next page's
+        // base advances by the played count — the unique count would
+        // slide every later page's notes onto earlier pages' ink.
+        measure_offset += span_count as u32;
         placement_base += systems.len();
     }
     measure_offsets.push(measure_offset);
+
+    // Played order: sequential occurrence ids ascend in played order,
+    // so sorting by id puts the runs and boxes back in the order the
+    // music plays — the scroll map walks them as a timeline, and the
+    // placement lookups binary-search. Stable, so a merged measure's
+    // several boxes keep their left-to-right order.
+    measure_runs.sort_by_key(|run| run.measure);
+    measures.sort_by_key(|box_| box_.measure);
 
     // Header false-positive zone per band: every head left of the
     // band's first measure box edge is clef/key/time ink and never a
@@ -1150,6 +1266,9 @@ pub fn build_strip_with(
             &score.pages[placement.page].glyphs,
             band_height,
         );
+        // Stacked chord heads that print touching come out as one
+        // candidate; splitting them lets both chord members light.
+        split_fused_heads(&mut band_heads, placement.space);
         objects.extend(band_objects);
         heads_per_band.push(band_heads);
         rejected_cores.extend(band_rejects.into_iter().map(|reject| RejectedCore {
@@ -1187,7 +1306,7 @@ pub fn build_strip_with(
             &measures,
             &placement_staff_rows,
             &page_systems,
-            &measure_offsets,
+            &first_occurrence,
         ) {
             Some((x, y, space, band)) => {
                 predictions[index] = Some((x, y, space));
@@ -1517,6 +1636,21 @@ pub fn build_strip_with(
         if anchors.is_empty() {
             continue;
         }
+        if std::env::var("SCORELINE_CHORD_DEBUG").is_ok() {
+            eprintln!(
+                "chord debug: group start {:.3} members {:?} anchors {:?}",
+                score.notes[members[0]].start_time,
+                members
+                    .iter()
+                    .map(|&index| (
+                        index,
+                        score.notes[index].pitch,
+                        notes[index].as_ref().map(|s| (s.origin, s.x, s.y))
+                    ))
+                    .collect::<Vec<_>>(),
+                anchors,
+            );
+        }
         // How many ink-backed members share each spot: a member
         // riding a mate's exact spot took ink that is not its own.
         let mut spot_counts: std::collections::BTreeMap<(i64, i64), usize> =
@@ -1563,6 +1697,13 @@ pub fn build_strip_with(
             .collect();
         for &index in &members {
             let Some((_, py, space)) = predictions[index] else {
+                if std::env::var("SCORELINE_CHORD_DEBUG").is_ok() {
+                    eprintln!(
+                        "chord debug: member {index} pitch {} no prediction, spot {:?}",
+                        score.notes[index].pitch,
+                        notes[index].as_ref().map(|s| (s.x, s.y, s.origin)),
+                    );
+                }
                 continue;
             };
             let (Some(spot), track) = (
@@ -1619,6 +1760,12 @@ pub fn build_strip_with(
             // keeps whatever ink gets gathered honest.
             let member_track = score.notes.get(index).map_or(0, |n| n.track);
             if mate_track == member_track && (py - mate_y).abs() > space * CHORD_GUARD_Y_SPACES {
+                if std::env::var("SCORELINE_CHORD_DEBUG").is_ok() {
+                    eprintln!(
+                        "chord debug: member {index} pitch {} guard skip py {py:.1} mate_y {mate_y:.1} space {space:.1}",
+                        score.notes[index].pitch,
+                    );
+                }
                 continue;
             }
             let band = note_band[index];
@@ -1643,11 +1790,27 @@ pub fn build_strip_with(
                 (spot.x - mate_x).abs() <= space * 0.4 && (spot.y - mate_y).abs() <= space * 0.6
             });
             let completed = if snap_rode_mate {
-                chord_force_ink(&canvas, mate_x, py, space)
+                let forced = chord_force_ink(&canvas, mate_x, py, space);
+                probe_second_head(forced, mate_x, mate_y, py, space, &canvas)
             } else {
                 snap_hit.expect("snap_rode_mate implies a snap hit")
             };
             if completed.pixels.is_empty() {
+                if std::env::var("SCORELINE_CHORD_DEBUG").is_ok() {
+                    let raw = chord_force_ink_raw(&canvas, mate_x, py, space);
+                    let stats = head_ink_shape_stats(&raw, space);
+                    eprintln!(
+                        "chord debug: member {index} pitch {} completion empty at mate ({mate_x:.1}, {py:.1}) \
+                         raw {} px, shape w {:.2} h {:.2} fill {:.2} centre {:.2} passed {}",
+                        score.notes[index].pitch,
+                        raw.len(),
+                        stats.width_sp,
+                        stats.height_sp,
+                        stats.fill,
+                        stats.centre_fill,
+                        stats.passed,
+                    );
+                }
                 continue;
             }
             let mut pixels = completed.pixels;
@@ -1879,6 +2042,19 @@ impl XMap {
 /// measure among full ones. Genuine anacrusis measures (well under half
 /// a bar) keep their printed width.
 const WARP_SNAP_RATIO: f32 = 0.6;
+/// How far the warp may stretch or squeeze one box relative to its
+/// printed width. Beyond this the scroll spacing gives up on exact
+/// duration proportionality — a degenerate box (a barline sliver
+/// misread as a measure, with a full bar's duration) would otherwise
+/// pull a full cell and smear its printed columns across it: the
+/// fading black bar at band joins.
+const WARP_MAX_STRETCH: f32 = 2.5;
+const WARP_MIN_STRETCH: f32 = 0.5;
+/// How far a whitespace run may stretch inside its box. Ink runs stay
+/// rigid; capping the gaps keeps a misread sliver of white from
+/// opening into a wide hole, with the box keeping whatever width its
+/// runs actually produced.
+const WARP_MAX_GAP_STRETCH: f32 = 4.0;
 
 /// Pixel average below which a column counts as printed ink in the
 /// warp's profile. The same threshold the head detector uses.
@@ -2029,31 +2205,70 @@ fn warp_uniform_measures(
     push_knot(&mut olds, &mut news, first.x0, first.x0);
     let mut cursor = first.x0;
     let mut previous_x1 = first.x0;
-    for (box_, &target) in measures.iter().zip(&targets) {
-        let target = target.max(0.0);
-        cursor += (box_.x0 - previous_x1).max(0.0);
-        push_knot(&mut olds, &mut news, box_.x0, cursor);
-        let source = box_.x1 - box_.x0;
+    // Played occurrences share printed columns: a repeated measure
+    // contributes one box per pass, all with the same x range. The
+    // printed ink lays out ONCE — the first occurrence lays out the
+    // columns; later occurrences only carry their own time window
+    // (remapped with the shared columns below).
+    let mut laid_out: std::collections::BTreeSet<(i64, i64)> = std::collections::BTreeSet::new();
+    for (box_, &wanted) in measures.iter().zip(&targets) {
+        if !laid_out.insert(((box_.x0 * 4.0).round() as i64, (box_.x1 * 4.0).round() as i64)) {
+            continue;
+        }
+        // Detection's boxes can overlap (imprecise barlines, trimmed
+        // leads) — on this book by hundreds of pixels. The map must
+        // stay monotone in both coordinates, so this box owns only the
+        // columns past where the previous one stopped; the shared
+        // columns already carry their mapping from the previous box.
+        let x0 = box_.x0.max(previous_x1);
+        let x1 = box_.x1.max(x0);
+        let source = x1 - x0;
+        let target = wanted
+            .max(0.0)
+            .clamp(source * WARP_MIN_STRETCH, source * WARP_MAX_STRETCH);
+        cursor += (x0 - previous_x1).max(0.0);
+        push_knot(&mut olds, &mut news, x0, cursor);
         if source <= 0.0 || target <= 0.0 {
             cursor += source;
-            previous_x1 = box_.x1;
+            previous_x1 = x1;
             continue;
         }
 
         // Classify the box's integer columns, then normalise the run
         // widths to the box's exact (fractional) width.
         let mut runs: Vec<(f32, bool)> = Vec::new();
-        let c0 = box_.x0.round() as i64;
-        let c1 = box_.x1.round() as i64;
+        let c0 = x0.round() as i64;
+        let c1 = x1.round() as i64;
         if c1 > c0 && c0 >= 0 && c1 as usize <= column_dark.len() {
             let slice = &column_dark[c0 as usize..c1 as usize];
             let baseline =
                 median(&slice.iter().map(|&count| count as f32).collect::<Vec<_>>()).unwrap_or(0.0);
-            let mut ink = slice[0] as f32 > baseline;
+            // Glyph edges: a run boundary can fall mid-glyph (a
+            // notehead's anti-aliased fringe reads light against the
+            // box's median), and stretching those columns mangles the
+            // glyph — the deformed noteheads. Widen every ink run by a
+            // guard on each side so boundaries land in whitespace.
+            const WARP_INK_GUARD: usize = 2;
+            let raw: Vec<bool> = slice.iter().map(|&count| count as f32 > baseline).collect();
+            let mut guarded = raw.clone();
+            for (index, inked) in raw.iter().enumerate() {
+                if !inked {
+                    continue;
+                }
+                for delta in 1..=WARP_INK_GUARD {
+                    if index >= delta {
+                        guarded[index - delta] = true;
+                    }
+                    if index + delta < guarded.len() {
+                        guarded[index + delta] = true;
+                    }
+                }
+            }
+            let mut ink = guarded[0];
             let mut start = 0_usize;
-            for index in 1..=slice.len() {
-                let next = index < slice.len() && slice[index] as f32 > baseline;
-                if index == slice.len() || next != ink {
+            for index in 1..=guarded.len() {
+                let next = index < guarded.len() && guarded[index];
+                if index == guarded.len() || next != ink {
                     runs.push(((index - start) as f32, ink));
                     start = index;
                     ink = next;
@@ -2062,9 +2277,9 @@ fn warp_uniform_measures(
         }
         let covered: f32 = runs.iter().map(|(run, _)| *run).sum();
         if covered <= 0.0 {
-            push_knot(&mut olds, &mut news, box_.x1, cursor + target);
+            push_knot(&mut olds, &mut news, x1, cursor + target);
             cursor += target;
-            previous_x1 = box_.x1;
+            previous_x1 = x1;
             continue;
         }
         let norm = source / covered;
@@ -2076,10 +2291,16 @@ fn warp_uniform_measures(
         let gap = source - rigid;
         // If the ink alone is wider than the target (a very dense
         // measure squeezed into one cell), fall back to a uniform
-        // scale; otherwise every white gap shares the change equally.
+        // scale; otherwise every white gap shares the change equally —
+        // capped, so a misread sliver of white cannot open into a wide
+        // hole (whatever the cap costs in width comes back below).
         let uniform = gap <= 0.5 || target <= rigid + 0.5;
-        let gap_scale = if uniform { 1.0 } else { (target - rigid) / gap };
-        let mut old_at = box_.x0;
+        let gap_scale = if uniform {
+            1.0
+        } else {
+            ((target - rigid) / gap).min(WARP_MAX_GAP_STRETCH)
+        };
+        let mut old_at = x0;
         let mut new_at = cursor;
         for (run, ink) in &runs {
             let run = *run * norm;
@@ -2094,17 +2315,53 @@ fn warp_uniform_measures(
             new_at += new;
             push_knot(&mut olds, &mut news, old_at, new_at);
         }
+        // The width the runs actually produced: with the gap cap in
+        // force this can fall short of the wanted cell — honor it
+        // rather than forcing the remainder through the box-edge pin,
+        // which would smear the last run instead.
+        let target = (new_at - cursor).min(target);
         // Pin the box edge exactly even when the last run's rounded
         // width left a fraction.
-        if (old_at - box_.x1).abs() < 0.05 {
+        if (old_at - x1).abs() < 0.05 {
             if let Some(last_new) = news.last_mut() {
                 *last_new = cursor + target;
             }
         } else {
-            push_knot(&mut olds, &mut news, box_.x1, cursor + target);
+            push_knot(&mut olds, &mut news, x1, cursor + target);
+        }
+        if let Ok(dir) = std::env::var("SCORELINE_STRIP_DEBUG_DIR") {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(std::path::Path::new(&dir).join("boxes.txt"))
+                .unwrap();
+            let _ = writeln!(
+                file,
+                "measure {} x {:.2}..{:.2} source {source:.2} wanted {wanted:.2} target {target:.2} \
+                 rigid {rigid:.2} gap {gap:.2} uniform {uniform} covered {covered:.2} cursor {cursor:.2}",
+                box_.measure, box_.x0, box_.x1,
+            );
         }
         cursor += target;
-        previous_x1 = box_.x1;
+        previous_x1 = x1;
+    }
+    // Optional diagnostics: dump the warp's knot table — each segment's
+    // old→new interval and its stretch ratio (SCORELINE_STRIP_DEBUG_DIR).
+    if let Ok(dir) = std::env::var("SCORELINE_STRIP_DEBUG_DIR") {
+        use std::io::Write;
+        let path = std::path::Path::new(&dir).join("xmap.txt");
+        if let Ok(mut file) = std::fs::File::create(&path) {
+            for pair in olds.windows(2).zip(news.windows(2)) {
+                let (old_span, new_span) = (pair.0[1] - pair.0[0], pair.1[1] - pair.1[0]);
+                let ratio = if old_span > 0.01 { new_span / old_span } else { f32::INFINITY };
+                let _ = writeln!(
+                    file,
+                    "old {:.2} -> {:.2}   new {:.2} -> {:.2}   ratio {ratio:.3}",
+                    pair.0[0], pair.0[1], pair.1[0], pair.1[1]
+                );
+            }
+        }
     }
     let map = XMap { olds, news };
 
@@ -2288,10 +2545,15 @@ fn place_note(
     boxes: &[MeasureBox],
     staff_rows: &[Vec<f32>],
     page_systems: &[Vec<System>],
-    measure_offsets: &[u32],
+    first_occurrence: &[std::collections::BTreeMap<u32, u32>],
 ) -> Option<(f32, f32, f32, usize)> {
     let page = meta.page as usize;
-    let id = measure_offsets.get(page).copied()? + meta.measure;
+    // The note's written page-local measure, addressed through its
+    // first played occurrence — every occurrence prints the same ink.
+    let id = first_occurrence
+        .get(page)
+        .and_then(|map| map.get(&meta.measure))
+        .copied()?;
     let run = runs
         .binary_search_by(|run| run.measure.cmp(&id))
         .ok()
@@ -2530,10 +2792,78 @@ fn snap_spot_to_ink(
 /// ring's box and fails the very shape gate that keeps beams dark. A
 /// head printed directly on a line therefore needs the line gone
 /// before its walls can read as a ring.
-fn chord_force_ink(canvas: &RgbaImage, x: f32, y: f32, space: f32) -> SnappedSpot {
-    let half_w = space * CHORD_HALF_WIDTH_SPACES;
+/// Completes a chord member whose own head prints *beside* its mate —
+/// a horizontal second. Two heads a second apart touch, so the force
+/// gather at the mate's column either straddles both and fails the
+/// width gate, or the member's head sits farther out than the gather's
+/// reach and nothing is caught. Probe half-head and full-head offsets
+/// to either side of the column at the member's predicted row: a
+/// gather that passes the same shape gate there is the member's own
+/// head. Probes whose ink still sits on the mate are refused — the
+/// mate is already lit, and re-lighting it changes nothing.
+fn probe_second_head(
+    forced: SnappedSpot,
+    mate_x: f32,
+    mate_y: f32,
+    py: f32,
+    space: f32,
+    canvas: &RgbaImage,
+) -> SnappedSpot {
+    // A gather already sitting at the member's predicted row is its
+    // own head; the recentred centre makes that test honest.
+    let at_members_row = !forced.pixels.is_empty()
+        && (forced.y - py).abs() <= space * 0.55;
+    if at_members_row {
+        return forced;
+    }
+    let mut best: Option<SnappedSpot> = None;
+    let mut best_distance = space * 0.5;
+    for &offset in &[
+        space * 1.3,
+        -(space * 1.3),
+        space * 0.65,
+        -(space * 0.65),
+    ] {
+        let probe = chord_force_ink(canvas, mate_x + offset, py, space);
+        if probe.pixels.is_empty() {
+            continue;
+        }
+        let distance =
+            ((probe.x - mate_x).powi(2) + (probe.y - mate_y).powi(2)).sqrt();
+        if distance > best_distance {
+            best_distance = distance;
+            best = Some(probe);
+        }
+    }
+    best.unwrap_or(forced)
+}
+
+fn chord_force_ink(canvas: &RgbaImage, x: f32, y: f32, space: f32) -> SnappedSpot {    let half_w = space * CHORD_HALF_WIDTH_SPACES;
     let half_h = space * CHORD_HALF_HEIGHT_SPACES;
     let pixels = chord_force_ink_raw(canvas, x, y, space);
+    // The gather's ellipse can straddle a fused stack (two heads
+    // a second apart print touching): the blob then spans both
+    // heads, reads taller than wide, and the aspect gate below
+    // would refuse it — the member stays dark. Split a two-hump
+    // span and keep the half nearest the predicted row: that is
+    // this note's own head.
+    let pixels = match split_two_humps(&pixels, space) {
+        Some((top, bottom)) => {
+            let centroid_y = |pixels: &[(i32, i32)]| -> f32 {
+                let (sum, count) =
+                    pixels.iter().fold((0.0f64, 0u64), |(s, n), &(_, y)| (s + y as f64, n + 1));
+                (sum / count as f64) as f32
+            };
+            let top_y = centroid_y(&top);
+            let bottom_y = centroid_y(&bottom);
+            if (top_y - y).abs() <= (bottom_y - y).abs() {
+                top
+            } else {
+                bottom
+            }
+        }
+        None => pixels,
+    };
     if !head_ink_shape(&pixels, space) {
         return SnappedSpot {
             x,
@@ -2543,9 +2873,18 @@ fn chord_force_ink(canvas: &RgbaImage, x: f32, y: f32, space: f32) -> SnappedSpo
             pixels: Vec::new(),
         };
     }
+    // The spot's centre is where the ink actually sits, not where the
+    // gather was asked to look: a second-interval member gathered at
+    // its mate's column owns ink half a head to the side, and a centre
+    // still on the mate makes the two members' highlights coincide —
+    // the second head then reads as lit-by-its-mate while staying dark.
+    let (sum_x, sum_y, count) = pixels.iter().fold(
+        (0.0f64, 0.0f64, 0u64),
+        |(sx, sy, n), &(px, py)| (sx + px as f64, sy + py as f64, n + 1),
+    );
     SnappedSpot {
-        x,
-        y,
+        x: (sum_x / count as f64) as f32,
+        y: (sum_y / count as f64) as f32,
         half_w,
         half_h,
         pixels,
@@ -2728,6 +3067,116 @@ fn head_ink_shape_stats(pixels: &[(i32, i32)], space: f32) -> HeadShape {
         fill,
         centre_fill,
         passed,
+    }
+}
+
+/// Fused stacked chord heads: two heads a second apart print touching
+/// (one component, one erosion core), so detection yields one
+/// candidate spanning both — the matcher then rides both notes on one
+/// head's ink and the lower member never lights ("one of the notes in
+/// the chord failed to light"). Split a candidate that spans ~two
+/// head heights with a two-hump vertical ink profile: partition at
+/// the profile's valley and keep the split only when both halves pass
+/// the same shape gate a real head must — that rejects head+stem and
+/// head+ledger fusions, whose thin or flat halves fail the floors.
+fn split_fused_heads(heads: &mut Vec<Head>, space: f32) {
+    if heads.is_empty() {
+        return;
+    }
+    let mut out: Vec<Head> = Vec::with_capacity(heads.len() + 2);
+    for head in heads.drain(..) {
+        match split_two_humps(&head.pixels, space) {
+            Some((top, bottom)) => {
+                let centroid = |pixels: &[(i32, i32)]| -> (f32, f32) {
+                    let (sum_x, sum_y, count) = pixels.iter().fold(
+                        (0.0f64, 0.0f64, 0u64),
+                        |(sx, sy, n), &(x, y)| (sx + x as f64, sy + y as f64, n + 1),
+                    );
+                    (
+                        (sum_x / count as f64) as f32,
+                        (sum_y / count as f64) as f32,
+                    )
+                };
+                let (tx, ty) = centroid(&top);
+                let (bx, by) = centroid(&bottom);
+                out.push(Head {
+                    object_index: head.object_index,
+                    pixels: top,
+                    cx: tx,
+                    cy: ty,
+                    kind: head.kind,
+                    matched: false,
+                });
+                out.push(Head {
+                    object_index: head.object_index,
+                    pixels: bottom,
+                    cx: bx,
+                    cy: by,
+                    kind: head.kind,
+                    matched: false,
+                });
+            }
+            None => out.push(head),
+        }
+    }
+    *heads = out;
+}
+
+/// Partitions an ink set at its two-hump vertical valley when it
+/// spans ~two head heights: `Some((upper, lower))`, each half shape
+/// gate-approved, or `None` when the ink is one element (no clear
+/// valley, or a half fails the gate — a head fused with a stem or
+/// ledger line).
+fn split_two_humps(pixels: &[(i32, i32)], space: f32) -> Option<(Vec<(i32, i32)>, Vec<(i32, i32)>)> {
+    if pixels.is_empty() {
+        return None;
+    }
+    let (min_y, max_y) = pixels.iter().fold(
+        (i32::MAX, i32::MIN),
+        |(lo, hi), &(_, y)| (lo.min(y), hi.max(y)),
+    );
+    let rows = (max_y - min_y + 1) as usize;
+    if (rows as f32) < space * 1.45 {
+        return None;
+    }
+    let mut counts = vec![0usize; rows];
+    for &(_, y) in pixels {
+        counts[(y - min_y) as usize] += 1;
+    }
+    // Valley: the lightest row in the middle half of the span.
+    let lo = (rows as f32 * 0.3) as usize;
+    let hi = ((rows as f32 * 0.7) as usize).max(lo);
+    let (valley_row, valley) = counts[lo..=hi.min(rows - 1)]
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, count)| **count)
+        .map(|(index, count)| (index + lo, *count))
+        .unwrap_or((0, 0));
+    let peak = counts.iter().max().copied().unwrap_or(0);
+    if peak == 0 || valley * 3 > peak * 2 {
+        // No clear valley: one tall element, not two heads.
+        return None;
+    }
+    let cut = min_y + valley_row as i32;
+    let mut top: Vec<(i32, i32)> = Vec::new();
+    let mut bottom: Vec<(i32, i32)> = Vec::new();
+    for &(x, y) in pixels {
+        if y < cut {
+            top.push((x, y));
+        } else {
+            bottom.push((x, y));
+        }
+    }
+    if top.is_empty() || bottom.is_empty() {
+        return None;
+    }
+    let shapes_ok = [&top[..], &bottom[..]]
+        .into_iter()
+        .all(|pixels| head_ink_shape_stats(pixels, space).passed);
+    if shapes_ok {
+        Some((top, bottom))
+    } else {
+        None
     }
 }
 
@@ -4624,5 +5073,87 @@ mod tests {
         for pair in warped.measures.windows(2) {
             assert_eq!(pair[1].x0, pair[0].x1, "boxes meet at their barline");
         }
+    }
+
+    /// Two filled heads a second apart — side by side, touching, the
+    /// engraving every adjacent-note chord prints.
+    fn seconds_canvas() -> RgbaImage {
+        let mut canvas = RgbaImage::from_pixel(200, 100, Rgba([255, 255, 255, 255]));
+        // space = 12 px: a head is ~1.3 × 1.0 spaces.
+        fill_ellipse(&mut canvas, 100.0, 50.0, 8.0, 6.0); // the mate
+        fill_ellipse(&mut canvas, 113.0, 56.0, 8.0, 6.0); // the second, beside it
+        canvas
+    }
+
+    #[test]
+    fn force_gathers_recentre_on_their_ink() {
+        // The gather is asked to look at one point but must report
+        // where the ink actually is: a member completed at its mate's
+        // column while its own head prints half a head to the side
+        // would otherwise carry its mate's centre, and the two
+        // highlights coincide — the second head reads lit while dark.
+        let mut canvas = RgbaImage::from_pixel(200, 100, Rgba([255, 255, 255, 255]));
+        fill_ellipse(&mut canvas, 113.0, 56.0, 8.0, 6.0); // the member's head
+        // Gather requested off the head (as completion does — at the
+        // mate's column), with the whole head inside the ellipse: the
+        // reported centre must follow the ink, not the request.
+        let forced = chord_force_ink(&canvas, 110.0, 56.0, 12.0);
+        assert!(
+            !forced.pixels.is_empty(),
+            "the member's head is within the gather's reach"
+        );
+        assert!(
+            (forced.x - 113.0).abs() < 2.0,
+            "centre follows the ink, not the request: {}",
+            forced.x
+        );
+        assert!(
+            (forced.y - 56.0).abs() < 2.0,
+            "the centre sits on the head's row: {}",
+            forced.y
+        );
+    }
+
+    #[test]
+    fn a_second_beside_its_mate_probes_for_its_own_head() {
+        // A gather that came back empty — or on the mate's row — must
+        // probe the offsets: the member's head prints beside its mate,
+        // and refusing the probe leaves the head dark for the whole
+        // chord (the reported "half a chord lights" defect).
+        let canvas = seconds_canvas();
+        let forced = SnappedSpot {
+            x: 100.0,
+            y: 50.0,
+            half_w: 12.0 * CHORD_HALF_WIDTH_SPACES,
+            half_h: 12.0 * CHORD_HALF_HEIGHT_SPACES,
+            pixels: Vec::new(),
+        };
+        let completed = probe_second_head(forced, 100.0, 50.0, 56.0, 12.0, &canvas);
+        assert!(!completed.pixels.is_empty(), "the probe found the head");
+        assert!(
+            (completed.x - 113.0).abs() < 6.0,
+            "the probe sits on the member's own head, not the mate: {}",
+            completed.x
+        );
+        // And a gather already at the member's row is kept as-is.
+        let good = chord_force_ink(&canvas, 113.0, 56.0, 12.0);
+        let kept = probe_second_head(
+            SnappedSpot {
+                x: good.x,
+                y: good.y,
+                half_w: good.half_w,
+                half_h: good.half_h,
+                pixels: good.pixels.clone(),
+            },
+            100.0,
+            50.0,
+            56.0,
+            12.0,
+            &canvas,
+        );
+        assert!(
+            (kept.x - good.x).abs() < 1e-4 && kept.pixels.len() == good.pixels.len(),
+            "a gather at the member's row needs no probe"
+        );
     }
 }

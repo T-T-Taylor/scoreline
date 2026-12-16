@@ -45,9 +45,12 @@ pub struct VideoEncoderOptions {
 ///
 /// 1. [`VideoEncoder::create`] — opens the output, registers and opens
 ///    the video encoder.
-/// 2. [`VideoEncoder::pass_audio_through`] (optional) — copies the codec
-///    *parameters* of a source file's first audio stream into a second
-///    output stream. Must be called before the first frame.
+/// 2. [`VideoEncoder::pass_audio_through`] (or
+///    [`VideoEncoder::pass_audio_through_window`], optional) — copies the
+///    codec *parameters* of a source file's first audio stream into a
+///    second output stream; the windowed variant trims the copy and
+///    rebases its timestamps to zero. Must be called before the first
+///    frame.
 /// 3. [`VideoEncoder::write_frame`] per composited frame — timestamps in
 ///    seconds, monotonic (that is the output frame order).
 /// 4. [`VideoEncoder::finish`] — flushes encoder + audio, writes the
@@ -82,6 +85,11 @@ struct AudioPassthrough {
     /// Pulled but held back: its PTS runs ahead of the video.
     pending: Option<ffmpeg::Packet>,
     exhausted: bool,
+    /// Source-time window `[window_start, window_end]` copied; `None`
+    /// end means through the end of the source. Output timestamps are
+    /// shifted so `window_start` becomes zero.
+    window_start: f64,
+    window_end: Option<f64>,
 }
 
 impl VideoEncoder {
@@ -186,9 +194,36 @@ impl VideoEncoder {
     /// exist yet). A source without an audio track is not an error —
     /// nothing is muxed.
     pub fn pass_audio_through(&mut self, source: impl AsRef<Path>) -> Result<(), VideoError> {
+        self.register_audio(source.as_ref(), None)
+    }
+
+    /// Registers a windowed audio passthrough: only source packets whose
+    /// timestamps fall in `[start, end]` are copied, and output
+    /// timestamps are shifted so `start` maps to zero. Pair this with
+    /// video frames passed to [`Self::write_frame`] on the same rebased
+    /// timeline. A source without an audio track is not an error.
+    pub fn pass_audio_through_window(
+        &mut self,
+        source: impl AsRef<Path>,
+        start: f64,
+        end: f64,
+    ) -> Result<(), VideoError> {
+        if !start.is_finite() || !end.is_finite() || start < 0.0 || end < start {
+            return Err(VideoError::Ffmpeg(format!(
+                "invalid audio passthrough window {start}..{end}"
+            )));
+        }
+        self.register_audio(source.as_ref(), Some((start, end)))
+    }
+
+    fn register_audio(
+        &mut self,
+        source: &Path,
+        window: Option<(f64, f64)>,
+    ) -> Result<(), VideoError> {
         if self.header_written {
             return Err(VideoError::Ffmpeg(
-                "pass_audio_through must be called before the first \
+                "audio passthrough must be registered before the first \
                  write_frame (the header is already written)"
                     .to_string(),
             ));
@@ -197,7 +232,7 @@ impl VideoEncoder {
             return Ok(());
         }
 
-        let ictx = ffmpeg::format::input(source.as_ref()).map_err(ff)?;
+        let ictx = ffmpeg::format::input(source).map_err(ff)?;
         let Some(audio) = ictx.streams().best(ffmpeg::media::Type::Audio) else {
             // Silent source: nothing to pass through.
             return Ok(());
@@ -205,6 +240,10 @@ impl VideoEncoder {
 
         let stream_index = audio.index();
         let time_base = audio.time_base();
+        let (window_start, window_end) = match window {
+            Some((start, end)) => (start, Some(end)),
+            None => (0.0, None),
+        };
         let mut stream = self.octx.add_stream(codec::Id::None).map_err(ff)?;
         stream.set_parameters(audio.parameters());
         unsafe {
@@ -224,6 +263,8 @@ impl VideoEncoder {
             ost_time_base: time_base,
             pending: None,
             exhausted: false,
+            window_start,
+            window_end,
         });
         Ok(())
     }
@@ -377,8 +418,10 @@ impl Drop for VideoEncoder {
 }
 
 impl AudioPassthrough {
-    /// Copies source-audio packets whose PTS (seconds) is at or before
-    /// `video_time`; one further-ahead packet is held in `pending`.
+    /// Copies source-audio packets whose rebased PTS (seconds) is at or
+    /// before `video_time`; one further-ahead packet is held in
+    /// `pending`. Packets before the window start are dropped and any
+    /// at/after the window end stops the copy.
     fn copy_up_to(
         &mut self,
         octx: &mut format::context::Output,
@@ -390,7 +433,16 @@ impl AudioPassthrough {
             };
 
             let seconds = packet_seconds(packet.pts().unwrap_or(0), self.time_base);
-            if seconds > video_time {
+            if seconds < self.window_start {
+                continue;
+            }
+            if let Some(end) = self.window_end {
+                if seconds > end {
+                    self.exhausted = true;
+                    return Ok(());
+                }
+            }
+            if seconds > self.window_start + video_time {
                 self.pending = Some(packet);
                 return Ok(());
             }
@@ -398,12 +450,19 @@ impl AudioPassthrough {
         }
     }
 
-    /// Copies every remaining source-audio packet into the output.
+    /// Copies every remaining source-audio packet in the window into the
+    /// output.
     fn copy_rest(&mut self, octx: &mut format::context::Output) -> Result<(), VideoError> {
-        if let Some(held) = self.pending.take() {
-            self.write(octx, held)?;
-        }
         while let Some(packet) = self.next() {
+            let seconds = packet_seconds(packet.pts().unwrap_or(0), self.time_base);
+            if seconds < self.window_start {
+                continue;
+            }
+            if let Some(end) = self.window_end {
+                if seconds > end {
+                    break;
+                }
+            }
             self.write(octx, packet)?;
         }
         Ok(())
@@ -447,6 +506,18 @@ impl AudioPassthrough {
         packet.set_position(-1);
         packet.set_stream(self.ost_index);
         packet.rescale_ts(self.time_base, self.ost_time_base);
+        if self.window_start > 0.0 {
+            let tb = self.ost_time_base;
+            let shift = (self.window_start * f64::from(tb.denominator())
+                / f64::from(tb.numerator()))
+            .round() as i64;
+            if let Some(pts) = packet.pts() {
+                packet.set_pts(Some(pts - shift));
+            }
+            if let Some(dts) = packet.dts() {
+                packet.set_dts(Some(dts - shift));
+            }
+        }
         packet.write_interleaved(octx).map_err(ff)?;
         Ok(())
     }
@@ -479,6 +550,7 @@ fn fps_to_rational(fps: f64) -> Rational {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::probe::probe;
 
     #[test]
     fn fps_to_rational_prefers_simple_values() {
@@ -625,8 +697,7 @@ mod tests {
                 .iter_mut()
                 .enumerate()
             {
-                *sample = 0.5
-                    * (std::f32::consts::TAU * 440.0 * offset as f32 / RATE as f32).sin();
+                *sample = 0.5 * (std::f32::consts::TAU * 440.0 * offset as f32 / RATE as f32).sin();
             }
         }
         write_test_aac(&source, &samples, RATE);
@@ -671,5 +742,79 @@ mod tests {
             );
         }
     }
-}
 
+    #[test]
+    fn windowed_passthrough_trims_and_rebases_audio() {
+        // A composition window is a real clip: both tracks span only the
+        // window and start at zero, never the whole source timeline.
+        let dir = std::env::temp_dir().join(format!(
+            "scoreline-passthrough-window-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.m4a");
+        let output = dir.join("output.mp4");
+
+        const RATE: u32 = 48_000;
+        const SECONDS: usize = 4;
+        let mut samples = vec![0.0_f32; SECONDS * RATE as usize];
+        for second in 0..SECONDS {
+            let start = second * RATE as usize;
+            for (offset, sample) in samples[start..start + RATE as usize / 10]
+                .iter_mut()
+                .enumerate()
+            {
+                *sample = 0.5 * (std::f32::consts::TAU * 440.0 * offset as f32 / RATE as f32).sin();
+            }
+        }
+        write_test_aac(&source, &samples, RATE);
+
+        let mut encoder = VideoEncoder::create(
+            &output,
+            (64, 64),
+            VideoEncoderOptions {
+                codec: None,
+                fps: Some(30.0),
+                preset: Some("ultrafast".to_string()),
+                crf: Some(40),
+            },
+        )
+        .expect("encoder opens");
+        encoder
+            .pass_audio_through_window(&source, 1.0, 3.0)
+            .expect("windowed audio registered");
+        for frame in 0..60 {
+            let rgba = vec![128_u8; 64 * 64 * 4];
+            encoder
+                .write_frame(&rgba, frame as f64 / 30.0)
+                .expect("frame writes");
+        }
+        encoder.finish().expect("finish");
+
+        let info = probe(&output).expect("probe output");
+        assert!(
+            info.duration > 1.5 && info.duration < 2.5,
+            "windowed output duration {:.2}s is not the 2s clip",
+            info.duration
+        );
+
+        let decoded = scoreline_audio_features::decode_file(&output).expect("output decodes");
+        let out_seconds = decoded.samples.len() as f64 / f64::from(decoded.sample_rate);
+        assert!(
+            out_seconds > 1.5 && out_seconds < 2.5,
+            "audio track {out_seconds:.2}s is not trimmed to the window"
+        );
+        // Source bursts at 1.0s and 2.0s become output bursts at 0.0s
+        // and 1.0s; the source's 3.0s burst must not leak in past 2.0s.
+        for shift in [0.0_f64, 1.0] {
+            let mid = ((shift + 0.05) * f64::from(decoded.sample_rate)) as usize;
+            let window = &decoded.samples[mid - RATE as usize / 40..mid + RATE as usize / 40];
+            let peak = window.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+            assert!(
+                peak > 0.05,
+                "rebased burst at t={shift}s missing (peak {peak:.3})"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -270,8 +270,123 @@ export function uploadAsset(
   });
 }
 
-export function assetFileUrl(assetId: string): string {
-  return `/api/assets/${assetId}/file`;
+export function assetFileUrl(assetId: string, download = false): string {
+  return `/api/assets/${assetId}/file${download ? "?download=1" : ""}`;
+}
+
+// ---------------------------------------------------------------------------
+// Live preview bundles
+// ---------------------------------------------------------------------------
+
+export interface PreviewNote {
+  pitch: number;
+  audio_start: number;
+  audio_end: number;
+  score_start: number;
+  score_end: number;
+  track: number;
+}
+
+export interface PreviewHighlight {
+  audio_start: number;
+  audio_end: number;
+  /** Notehead centre on the strip, strip pixels. */
+  x: number;
+  y: number;
+  half_w: number;
+  half_h: number;
+  track: number;
+  /** Exact ink pixels of the notehead in strip coordinates. */
+  pixels: [number, number][];
+}
+
+export interface SheetPreview {
+  strip_width: number;
+  strip_height: number;
+  ink_mask_url: string;
+  line_mask_url: string;
+  scroll_knots: [number, number][];
+  highlights: PreviewHighlight[];
+  playhead_fraction: number;
+  default_band: [number, number, number, number];
+}
+
+export interface PreviewBundle {
+  version: number;
+  audio_duration: number;
+  sample_rate: number;
+  confidence: number;
+  notes: PreviewNote[];
+  sheet: SheetPreview;
+}
+
+/** Builds (or returns a cached) live-preview bundle: alignment timeline,
+ * strip geometry, highlight sprites, and mask URLs. */
+export function requestPreviewBundle(
+  projectId: string,
+  scoreAssetId: string,
+  recordingAssetId: string,
+): Promise<PreviewBundle> {
+  return request<PreviewBundle>(`/api/projects/${projectId}/preview-bundle`, {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify({
+      score_asset_id: scoreAssetId,
+      recording_asset_id: recordingAssetId,
+    }),
+  });
+}
+
+/** Live progress of a preview-bundle build, as published by the API
+ * while the (long) `requestPreviewBundle` POST is in flight. */
+export interface PreviewProgress {
+  stage: "transcribing" | "aligning";
+  /** 1-based page OMR is working on. */
+  page: number;
+  pages: number;
+  /** Seconds of OMR work completed so far. */
+  omr_seconds: number;
+  /** Rough seconds remaining, or null before the first page's OMR
+   * finishes (no per-page average to extrapolate from yet). */
+  eta_seconds: number | null;
+}
+
+/** The loaded bundle's build identity (the server's `bundle.json`
+ * mtime). A long-lived tab must notice when a rebuild replaced the
+ * bundle out from under it — stale ink and stale highlights are how a
+ * rebuild reaches everything except the user's open page. */
+export async function previewVersion(
+  projectId: string,
+  scoreAssetId: string,
+  recordingAssetId: string,
+): Promise<string | null> {
+  const query = `score_asset_id=${encodeURIComponent(scoreAssetId)}&recording_asset_id=${encodeURIComponent(recordingAssetId)}`;
+  try {
+    const body = await request<{ revision: string }>(
+      `/api/projects/${projectId}/preview-version?${query}`,
+    );
+    return body.revision || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Polls the running preview-bundle build's progress. Returns null
+ * when no build is running (404 — the normal case between builds);
+ * transport hiccups also read as "no bar", since this side channel
+ * must never distract from the POST that actually builds the bundle. */export async function previewProgress(
+  projectId: string,
+  scoreAssetId: string,
+  recordingAssetId: string,
+): Promise<PreviewProgress | null> {
+  const query = `score_asset_id=${encodeURIComponent(scoreAssetId)}&recording_asset_id=${encodeURIComponent(recordingAssetId)}`;
+  try {
+    return await request<PreviewProgress>(
+      `/api/projects/${projectId}/preview-progress?${query}`,
+    );
+  } catch {
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -290,14 +405,18 @@ export function listRenders(projectId: string): Promise<Render[]> {
   return request<Render[]>(`/api/projects/${projectId}/renders`);
 }
 
+export function getRender(projectId: string, renderId: string): Promise<Render> {
+  return request<Render>(`/api/projects/${projectId}/renders/${renderId}`);
+}
+
 export function cancelRender(projectId: string, renderId: string): Promise<Render> {
   return request<Render>(`/api/projects/${projectId}/renders/${renderId}/cancel`, {
     method: "POST",
   });
 }
 
-export function outputUrl(projectId: string, renderId: string): string {
-  return `/api/projects/${projectId}/renders/${renderId}/output`;
+export function outputUrl(projectId: string, renderId: string, download = false): string {
+  return `/api/projects/${projectId}/renders/${renderId}/output${download ? "?download=1" : ""}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -342,14 +461,19 @@ export function feedbackScreenshotUrl(feedbackId: string): string {
 
 /** Subscribes to a render's typed progress stream; returns the source
  * so callers can close it. Auto-closes when the terminal `status`
- * event arrives. */
+ * event arrives. Pass `after` (the highest event id already seen) to
+ * resume without replaying earlier progress after a reconnect. */
 export function openRenderStream(
   projectId: string,
   renderId: string,
+  after: number,
   onProgress: (message: SseProgressMessage) => void,
   onStatus: (render: Render) => void,
 ): EventSource {
-  const source = new EventSource(`/api/projects/${projectId}/renders/${renderId}/events`);
+  const query = after > 0 ? `?after=${after}` : "";
+  const source = new EventSource(
+    `/api/projects/${projectId}/renders/${renderId}/events${query}`,
+  );
   source.addEventListener("progress", (event) => {
     try {
       const message = JSON.parse((event as MessageEvent).data) as SseProgressMessage;

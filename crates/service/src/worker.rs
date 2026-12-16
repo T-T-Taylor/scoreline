@@ -16,7 +16,7 @@ use sqlx::PgPool;
 
 use scoreline_core::{Rect, StyleType, Theme};
 use scoreline_export::{run_job, CancelToken, ExportError, ExportJob, Progress};
-use scoreline_pdf_input::TranscribeOptions;
+use scoreline_pdf_input::{default_omr_backend, TranscribeOptions};
 
 use crate::models::{Render, STATUS_CANCELLING, STATUS_QUEUED, STATUS_RUNNING};
 use crate::AppState;
@@ -94,6 +94,9 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
         window,
         transcribe: TranscribeOptions {
             cache_dir: Some(app.config.omer_cache_dir.clone()),
+            // Auto-select the strongest OMR engine available (same
+            // policy as the CLI and the preview bundles).
+            omr: default_omr_backend(),
             ..TranscribeOptions::default()
         },
         theme,
@@ -158,7 +161,7 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
 
     match result {
         Ok(Ok(_stats)) => {
-            app.storage.copy_file(&output_tmp, &output_key)?;
+            app.storage.put_file(&output_tmp, &output_key)?;
             sqlx::query(
                 "UPDATE renders SET status = 'completed', result_key = $2, error = NULL, \
                  updated_at = now() WHERE id = $1",
@@ -169,6 +172,7 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
             .await?;
         }
         Ok(Err(ExportError::Cancelled)) => {
+            let _ = std::fs::remove_file(&output_tmp);
             sqlx::query(
                 "UPDATE renders SET status = 'cancelled', updated_at = now() WHERE id = $1",
             )
@@ -177,6 +181,7 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
             .await?;
         }
         Ok(Err(error)) => {
+            let _ = std::fs::remove_file(&output_tmp);
             sqlx::query(
                 "UPDATE renders SET status = 'failed', error = $2, updated_at = now() \
                  WHERE id = $1",
@@ -188,6 +193,7 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
         }
         Err(error) => {
             // Panicked or aborted inside the blocking thread.
+            let _ = std::fs::remove_file(&output_tmp);
             anyhow::bail!("render thread failed: {error}");
         }
     }

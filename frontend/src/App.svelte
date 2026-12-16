@@ -1,22 +1,23 @@
 <script lang="ts">
   // Scoreline web app — login (GHL OAuth / dev), dashboard, project
-  // workspace with uploads, render form, live progress (SSE), download.
+  // workspace with uploads, live-preview editor, live progress (SSE), download.
   //
   // Replaces the Tauri GUI's `invoke`/`listen` bridge with the API
   // client in `./lib/api` (fetch + EventSource).
 
   import { onMount } from "svelte";
   import {
+    assetFileUrl,
     cancelRender,
     createFeedback,
     createProject,
-    createRender,
     describeProgress,
     describeRender,
     devLogin,
     feedbackMarkdownUrl,
     feedbackScreenshotUrl,
     formatBytes,
+    getRender,
     ghlLoginUrl,
     isTerminal,
     listAssets,
@@ -39,6 +40,7 @@
     type Project,
     type Render,
   } from "./lib/api";
+  import Editor from "./lib/Editor.svelte";
 
   type View = "login" | "dashboard" | "project";
 
@@ -59,18 +61,11 @@
   let recordingFile = $state<File | null>(null);
   let scoreAssetId = $state("");
   let recordingAssetId = $state("");
-  let style = $state<"sheet" | "falling">("sheet");
-  let startSec = $state("");
-  let endSec = $state("");
-  let bandX = $state("");
-  let bandY = $state("");
-  let bandW = $state("");
-  let bandH = $state("");
-  let opacity = $state("");
   let busy = $state(false);
   let liveRenderId = $state<string | null>(null);
   let liveEvents = $state<{ at: string; text: string }[]>([]);
-  let previewBusy = $state(false);
+  let scoreInput = $state<HTMLInputElement | null>(null);
+  let recordingInput = $state<HTMLInputElement | null>(null);
 
   // Feedback: the frozen-frame issue form and the project's filed
   // reports. The shape matches the desktop preview's local bundle, so
@@ -93,6 +88,9 @@
   let feedbackNote = $state("");
 
   let stream: EventSource | null = null;
+  let reconnectTimer: number | undefined;
+  /** Bumped whenever the watched render changes; stale reconnects stop. */
+  let watchSeq = 0;
 
   const scores = $derived(assets.filter((a) => a.kind === "score"));
   const recordings = $derived(assets.filter((a) => a.kind === "recording"));
@@ -111,6 +109,11 @@
   async function openDashboard() {
     view = "dashboard";
     project = null;
+    assets = [];
+    renders = [];
+    feedbackRows = [];
+    liveEvents = [];
+    message = "";
     closeStream();
     try {
       projects = await listProjects();
@@ -144,8 +147,6 @@
   }
 
   async function signOut() {
-    stream?.close();
-    stream = null;
     closeStream();
     try {
       await logout();
@@ -176,6 +177,10 @@
     view = "project";
     assets = [];
     renders = [];
+    feedbackRows = [];
+    liveEvents = [];
+    scoreAssetId = "";
+    recordingAssetId = "";
     message = "";
     closeStream();
     try {
@@ -209,9 +214,11 @@
       if (kind === "score") {
         scoreAssetId = scoreAssetId || asset.id;
         scoreFile = null;
+        if (scoreInput) scoreInput.value = "";
       } else {
         recordingAssetId = recordingAssetId || asset.id;
         recordingFile = null;
+        if (recordingInput) recordingInput.value = "";
       }
     } catch (error) {
       message = error instanceof Error ? error.message : String(error);
@@ -220,50 +227,9 @@
     }
   }
 
-  function parseOpt(text: string): number | undefined {
-    if (!text.trim()) return undefined;
-    const value = Number(text);
-    return Number.isFinite(value) ? value : undefined;
-  }
-
-  async function submitRender(preview = false) {
-    if (!project) return;
-    if (!scoreAssetId || !recordingAssetId) {
-      message = "Pick a score and a recording first.";
-      return;
-    }
-    message = "";
-    if (preview) previewBusy = true;
-    else busy = true;
-    const start = parseOpt(startSec);
-    const end = parseOpt(endSec);
-    const band =
-      bandX.trim() !== "" || bandY.trim() !== "" || bandW.trim() !== "" || bandH.trim() !== ""
-        ? {
-            x: Number(bandX) || 0,
-            y: Number(bandY) || 0,
-            width: Number(bandW) || 0,
-            height: Number(bandH) || 0,
-          }
-        : undefined;
-    try {
-      const render = await createRender(project.id, {
-        score_asset_id: scoreAssetId,
-        recording_asset_id: recordingAssetId,
-        style,
-        ...(start !== undefined && end !== undefined ? { start_sec: start, end_sec: end } : {}),
-        ...(band ? { band } : {}),
-        ...(opacity.trim() !== "" ? { opacity: Number(opacity) } : {}),
-        ...(preview ? { preview: true } : {}),
-      });
-      renders = [render, ...renders];
-      watchRender(project.id, render.id);
-    } catch (error) {
-      message = error instanceof Error ? error.message : String(error);
-    } finally {
-      busy = false;
-      previewBusy = false;
-    }
+  function handleRenderCreated(render: Render) {
+    renders = [render, ...renders];
+    if (project) watchRender(project.id, render.id);
   }
 
   async function doCancel(renderId: string) {
@@ -279,26 +245,71 @@
 
   function watchRender(projectId: string, renderId: string) {
     closeStream();
+    const seq = watchSeq;
     liveRenderId = renderId;
     liveEvents = [];
-    stream = openRenderStream(
-      projectId,
-      renderId,
-      (msg) => {
-        liveEvents = [
-          ...liveEvents.slice(-80),
-          {
-            at: new Date().toLocaleTimeString(),
-            text: describeProgress(msg.payload),
-          },
-        ];
-      },
-      (render) => {
-        renders = renders.map((r) => (r.id === render.id ? render : r));
-        closeStream();
-      },
-    );
-    stream.onerror = () => closeStream();
+    let lastEventId = 0;
+
+    const connect = () => {
+      if (seq !== watchSeq) return;
+      const source = openRenderStream(
+        projectId,
+        renderId,
+        lastEventId,
+        (msg) => {
+          if (seq !== watchSeq) return;
+          lastEventId = Math.max(lastEventId, msg.id);
+          liveEvents = [
+            ...liveEvents.slice(-80),
+            {
+              at: new Date().toLocaleTimeString(),
+              text: describeProgress(msg.payload),
+            },
+          ];
+          const progressJson = JSON.stringify(msg.payload);
+          renders = renders.map((r) =>
+            r.id === renderId
+              ? {
+                  ...r,
+                  status: r.status === "queued" ? "running" : r.status,
+                  progress_json: progressJson,
+                }
+              : r,
+          );
+        },
+        (render) => {
+          if (seq !== watchSeq) return;
+          renders = renders.map((r) => (r.id === render.id ? render : r));
+          closeStream();
+        },
+      );
+      stream = source;
+      source.onerror = () => {
+        if (seq !== watchSeq) return;
+        source.close();
+        if (stream === source) stream = null;
+        // EventSource's own reconnect replays from event 0 and cannot
+        // carry `?after=`, so reconnect ourselves with the cursor; first
+        // check whether the render finished while disconnected.
+        reconnectTimer = window.setTimeout(async () => {
+          reconnectTimer = undefined;
+          if (seq !== watchSeq) return;
+          try {
+            const current = await getRender(projectId, renderId);
+            if (seq !== watchSeq) return;
+            if (isTerminal(current.status)) {
+              renders = renders.map((r) => (r.id === current.id ? current : r));
+              closeStream();
+              return;
+            }
+          } catch {
+            /* keep retrying the stream */
+          }
+          connect();
+        }, 1500);
+      };
+    };
+    connect();
   }
 
   // ---- feedback ------------------------------------------------------
@@ -479,7 +490,12 @@
       stream.close();
       stream = null;
     }
+    if (reconnectTimer !== undefined) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    }
     liveRenderId = null;
+    watchSeq++;
   }
 </script>
 
@@ -562,7 +578,7 @@
       <button class="ghost small" onclick={signOut}>Sign out</button>
     </header>
 
-    <main class="content">
+    <main class="content wide">
       {#if message}<p class="error">{message}</p>{/if}
 
       <section class="card">
@@ -573,6 +589,7 @@
             <input
               type="file"
               accept=".pdf,application/pdf"
+              bind:this={scoreInput}
               onchange={(e: Event) => {
                 scoreFile = (e.target as HTMLInputElement).files?.[0] ?? null;
               }}
@@ -590,6 +607,7 @@
             <input
               type="file"
               accept="video/*,audio/*,.mp4,.mov,.mkv,.webm,.mp3,.wav,.m4a,.flac,.ogg"
+              bind:this={recordingInput}
               onchange={(e: Event) => {
                 recordingFile = (e.target as HTMLInputElement).files?.[0] ?? null;
               }}
@@ -619,7 +637,7 @@
                   <td>{a.original_name}</td>
                   <td><span class="badge {a.kind}">{a.kind}</span></td>
                   <td>{formatBytes(a.size_bytes)}</td>
-                  <td><a href={`/api/assets/${a.id}/file`} target="_blank">view</a></td>
+                  <td><a href={assetFileUrl(a.id)} target="_blank" rel="noreferrer">view</a></td>
                 </tr>
               {/each}
             </tbody>
@@ -627,63 +645,22 @@
         {/if}
       </section>
 
-      <section class="card">
-        <h2>New render</h2>
-        {#if scores.length === 0 || recordings.length === 0}
-          <p class="hint">Upload a score PDF and a recording to render.</p>
-        {:else}
-          <div class="render-form">
-            <label>
-              Score
-              <select bind:value={scoreAssetId}>
-                {#each scores as s (s.id)}
-                  <option value={s.id}>{s.original_name}</option>
-                {/each}
-              </select>
-            </label>
-            <label>
-              Recording
-              <select bind:value={recordingAssetId}>
-                {#each recordings as r (r.id)}
-                  <option value={r.id}>{r.original_name}</option>
-                {/each}
-              </select>
-            </label>
-            <div class="radio-row">
-              <span>Style</span>
-              <label><input type="radio" value="sheet" bind:group={style} /> sheet</label>
-              <label><input type="radio" value="falling" bind:group={style} /> falling</label>
-            </div>
-            <div class="grid-4">
-              <label>Start (s)<input type="number" step="0.1" placeholder="0" bind:value={startSec} /></label>
-              <label>End (s)<input type="number" step="0.1" placeholder="" bind:value={endSec} /></label>
-              <label>Opacity<input type="number" step="0.05" min="0" max="1" placeholder="1" bind:value={opacity} /></label>
-            </div>
-            <details>
-              <summary>Band geometry (optional)</summary>
-              <div class="grid-4">
-                <label>x<input type="number" step="0.01" placeholder="0" bind:value={bandX} /></label>
-                <label>y<input type="number" step="0.01" placeholder="0" bind:value={bandY} /></label>
-                <label>width<input type="number" step="0.01" placeholder="1" bind:value={bandW} /></label>
-                <label>height<input type="number" step="0.01" placeholder="0.45" bind:value={bandH} /></label>
-              </div>
-            </details>
-            <div class="row">
-              <button class="primary" onclick={() => submitRender(false)} disabled={busy || previewBusy}>
-                {busy ? "Working…" : "Start render"}
-              </button>
-              <button
-                class="ghost"
-                onclick={() => submitRender(true)}
-                disabled={busy || previewBusy}
-                title="A fast 480p draft of the chosen window (first 15 s when no window is set)"
-              >
-                {previewBusy ? "Previewing…" : "Quick preview"}
-              </button>
-            </div>
-          </div>
-        {/if}
-      </section>
+      <div class="editor-layout">
+        <Editor
+          projectId={project.id}
+          {scores}
+          {recordings}
+          {scoreAssetId}
+          {recordingAssetId}
+          onSelectScore={(id) => {
+            scoreAssetId = id;
+          }}
+          onSelectRecording={(id) => {
+            recordingAssetId = id;
+          }}
+          onRenderCreated={handleRenderCreated}
+        />
+      </div>
 
       <section class="card">
         <h2>Renders</h2>
@@ -706,7 +683,9 @@
                       <button class="ghost small" onclick={() => openIssue(r)}>
                         flag issue
                       </button>
-                      <a class="primary small" href={outputUrl(project.id, r.id)}>download</a>
+                      <a class="primary small" href={outputUrl(project.id, r.id, true)} download>
+                        download
+                      </a>
                     {/if}
                   </span>
                 </div>

@@ -96,6 +96,10 @@ pub struct SheetLayer {
     /// The detection-proven scroll anchors fed to the map — diagnostic
     /// exposure for the anchor audit's merge replay.
     anchors: Vec<ScrollKnot>,
+    /// The build's lighting audit: every proven-ink note must light at
+    /// its onset; this says which did, which a sibling adopted, and
+    /// which stayed dark.
+    qa: crate::qa::QaReport,
 }
 
 impl SheetLayer {
@@ -283,6 +287,31 @@ impl SheetLayer {
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .expect("a group has at least one member");
+            // A repeat boundary sounds the section's last beat and its
+            // first on the same attack — the playhead jumps back within
+            // the instant, so the group legitimately holds two printed
+            // positions: the one the paper leaves and the one it lands
+            // on. Keep the cluster the paper lands on too. A skipped
+            // printed measure (the case the nearest-cluster rule
+            // exists for) never rewinds, so only the played column
+            // lights there.
+            const REWIND_PROBE_S: f64 = 0.2;
+            let playhead_after = scroll.x_at(onset + REWIND_PROBE_S);
+            let rewinds_here = playhead_after < playhead - 400.0;
+            let mean_of = |cluster: &[&(f64, f64, f64, NoteSpot)]| {
+                cluster.iter().map(|member| member.3.x).sum::<f32>() / cluster.len() as f32
+            };
+            let mut kept: Vec<&Vec<&(f64, f64, f64, NoteSpot)>> = vec![chosen];
+            if rewinds_here {
+                for cluster in &clusters {
+                    if std::ptr::eq(cluster, chosen) {
+                        continue;
+                    }
+                    if (mean_of(cluster) - playhead_after).abs() <= space * 12.0 {
+                        kept.push(cluster);
+                    }
+                }
+            }
             // The chord's own column: the median member. Deciding the
             // shared start from the median keeps a wide chord together
             // even when one member's ink is engraved off its beat.
@@ -291,22 +320,34 @@ impl SheetLayer {
             let column = columns[columns.len() / 2];
             let chosen_box = box_at_x(&strip, column);
             for cluster in &clusters {
-                if std::ptr::eq(cluster, chosen) {
+                if std::ptr::eq(cluster, chosen)
+                    || kept.iter().any(|kept| std::ptr::eq(*kept, cluster))
+                {
                     continue;
                 }
-                let mean =
-                    cluster.iter().map(|member| member.3.x).sum::<f32>() / cluster.len() as f32;
+                let mean = mean_of(cluster);
                 if let Some(other) = box_at_x(&strip, mean) {
                     if Some(other) != chosen_box {
                         overlapped[other] = true;
                     }
                 }
             }
-            let mut audio_start = if scroll.x_at(onset) - column > STRANDED_AHEAD_PX {
-                scroll.t_at(column)
-            } else {
-                onset
-            };
+            for cluster in kept.iter().copied() {
+                let mut columns: Vec<f32> =
+                    cluster.iter().map(|(_, _, _, spot)| spot.x).collect();
+                columns.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let column = columns[columns.len() / 2];
+                // Stranded: the paper is past this column and stays
+                // past it (a landing spot after a rewind is not
+                // stranded — the playhead reaches it within the
+                // instant, so the light follows the sound).
+                let mut audio_start = if scroll.x_at(onset) - column > STRANDED_AHEAD_PX
+                    && playhead_after - column > STRANDED_AHEAD_PX
+                {
+                    scroll.t_at_before(column, onset)
+                } else {
+                    onset
+                };
             // Sustain rescue (see the constants above): the group's
             // printed column is a later measure than its score time,
             // it sits on no attack, and exactly one attack lies before
@@ -343,14 +384,22 @@ impl SheetLayer {
                     }
                 }
             }
-            for (_, duration, _, spot) in chosen {
-                let audio_end = audio_start + *duration;
-                highlights.push(Highlight {
-                    audio_start,
-                    audio_end,
-                    spot: spot.clone(),
-                });
-                max_window = max_window.max(*duration);
+                for (_, duration, _, spot) in cluster {
+                    // A re-pinned (stranded) light starts at the
+                    // column's crossing — possibly well before the
+                    // note sounds. Whatever the start, the light must
+                    // still cover the sounding instant: a head that
+                    // goes dark a second before its own chord reads
+                    // as a skipped chord, the defect no amount of
+                    // scroll story-telling excuses.
+                    let audio_end = (onset + *duration).max(audio_start + *duration);
+                    highlights.push(Highlight {
+                        audio_start,
+                        audio_end,
+                        spot: spot.clone(),
+                    });
+                    max_window = max_window.max(*duration);
+                }
             }
             cursor = end + 1;
         }
@@ -376,6 +425,40 @@ impl SheetLayer {
         // later. Merge overlapping ink, keeping the first start and
         // extending through the last end (a tie stays lit).
         deduplicate_highlights(&mut highlights);
+        for highlight in &highlights {
+            max_window = max_window.max(highlight.audio_end - highlight.audio_start);
+        }
+
+        // Build-time self-check: every proven-ink note must light at
+        // its onset. Dedup, mate-riding snaps, and wide gathers can
+        // each darken one chord member; a lit sibling vouches for the
+        // column and adopts it (the chord sounds as one). What stays
+        // dark is reported, not shipped silently.
+        let mut qa_events: Vec<(&NoteSpot, f64, f64, f64, u8, u16)> = timeline
+            .notes
+            .iter()
+            .filter_map(|aligned| {
+                let index = spot_of.get(&(
+                    aligned.score_start.to_bits(),
+                    aligned.pitch,
+                    aligned.track,
+                ))?;
+                let spot = strip.notes.get(*index)?.as_ref()?;
+                if spot.pixels.is_empty() {
+                    return None;
+                }
+                Some((
+                    spot,
+                    aligned.audio_start,
+                    aligned.audio_end,
+                    aligned.score_start,
+                    aligned.pitch,
+                    aligned.track,
+                ))
+            })
+            .collect();
+        qa_events.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let qa = crate::qa::verify_lighting(&qa_events, &mut highlights, &strip.measures);
         for highlight in &highlights {
             max_window = max_window.max(highlight.audio_end - highlight.audio_start);
         }
@@ -450,6 +533,7 @@ impl SheetLayer {
             max_window,
             line_rows,
             anchors,
+            qa,
         })
     }
 
@@ -862,6 +946,13 @@ impl SheetLayer {
         &self.highlights
     }
 
+    /// The build's lighting audit — serialized into preview bundles and
+    /// logged at build time, so a build that cannot light its notes
+    /// says so without waiting for user reports.
+    pub fn qa(&self) -> &crate::qa::QaReport {
+        &self.qa
+    }
+
     /// The strip's measure boxes — the box-edge scroll candidates the
     /// map merges with the note anchors. Diagnostic: the anchor audit
     /// re-plays the merge to read crawl-burst windows against the raw
@@ -1093,8 +1184,13 @@ impl SheetLayer {
 /// invisible: the paper cannot be at the same head twice, so one of
 /// the two lights ends up off the playhead. Keep the first onset and
 /// extend through the last end (a tie stays continuously lit).
-fn deduplicate_highlights(highlights: &mut Vec<Highlight>) {
-    if highlights.len() < 2 {
+/// Two highlights whose spots sit within this distance in both axes
+/// light the same printed head — a duplicate window on one head. Two
+/// members a second apart sit ~a head-width apart (more than this)
+/// and must keep their own lights.
+const DEDUP_SAME_HEAD_PX: f32 = 6.0;
+
+fn deduplicate_highlights(highlights: &mut Vec<Highlight>) {    if highlights.len() < 2 {
         return;
     }
     let mut kept: Vec<Highlight> = Vec::with_capacity(highlights.len());
@@ -1107,7 +1203,22 @@ fn deduplicate_highlights(highlights: &mut Vec<Highlight>) {
             if existing.audio_start - highlight.audio_start > 4.0 {
                 break;
             }
-            if pixel_overlap(&existing.spot.pixels, &highlight.spot.pixels) >= 0.6 {
+            // The windows must also meet in time: a repeat pass
+            // replays the same printed head seconds later — its own
+            // light, not a continuation of the first pass's. A tie or
+            // an OMR duplicate sits within a fraction of a second.
+            //
+            // And the centres must agree: two chord members a second
+            // apart print side by side, share the chord's one window,
+            // and their gathered ink can overlap heavily — but their
+            // centres are distinct printed heads. Merging by ink
+            // overlap alone left the second head dark for the whole
+            // chord (the "half a chord lights" defect).
+            if pixel_overlap(&existing.spot.pixels, &highlight.spot.pixels) >= 0.6
+                && highlight.audio_start <= existing.audio_end + 0.5
+                && (existing.spot.x - highlight.spot.x).abs() <= DEDUP_SAME_HEAD_PX
+                && (existing.spot.y - highlight.spot.y).abs() <= DEDUP_SAME_HEAD_PX
+            {
                 existing.audio_end = existing.audio_end.max(highlight.audio_end);
                 merged = true;
                 break;
@@ -1388,6 +1499,203 @@ mod tests {
                 h.spot.x
             );
         }
+        // And a re-pinned light still covers the sounding instant: the
+        // stranded left head's raw onset (9.0 s) must fall inside its
+        // window — a head that goes dark before its own chord reads as
+        // a skipped chord.
+        let left = layer
+            .highlights()
+            .iter()
+            .find(|h| h.audio_start < 3.0)
+            .expect("the re-pinned left light");
+        assert!(
+            left.audio_end >= 10.0,
+            "the stranded light covers the raw onset: {}",
+            left.audio_end
+        );
+    }
+
+    #[test]
+    fn qa_adopts_a_collapsed_beat_in_the_same_measure_box() {
+        // The alignment collapsed two printed beats into one instant:
+        // the far beat's proven head sits in the same measure box as
+        // the lit cluster but beyond chord reach. The box — not the
+        // distance — is the adoption rule here, while ink in a
+        // *different* box stays dark (the cut-measure protection).
+        let pixels: Vec<(i32, i32)> = (0..10)
+            .flat_map(|y| (0..12).map(move |x| (x, y)))
+            .collect();
+        let spot = |x: f32, y: f32| NoteSpot {
+            x,
+            y,
+            half_w: 14.0,
+            half_h: 10.5,
+            pixels: pixels.clone(),
+            origin: NoteSpotOrigin::HeadInk,
+            track: 0,
+        };
+        let lit = spot(100.0, 100.0);
+        let collapsed = spot(350.0, 92.0); // same box, beyond chord reach
+        let other_measure = spot(900.0, 300.0); // a different box
+        let mut highlights = vec![Highlight {
+            audio_start: 10.0,
+            audio_end: 12.0,
+            spot: lit.clone(),
+        }];
+        let measures = vec![
+            crate::strip::MeasureBox {
+                measure: 0,
+                x0: 0.0,
+                x1: 500.0,
+                score_start: 0.0,
+                score_end: 4.0,
+                band: 0,
+            },
+            crate::strip::MeasureBox {
+                measure: 1,
+                x0: 500.0,
+                x1: 1000.0,
+                score_start: 4.0,
+                score_end: 8.0,
+                band: 0,
+            },
+        ];
+        let events = vec![
+            (&lit, 10.0_f64, 12.0_f64, 20.0_f64, 60_u8, 0_u16),
+            (&collapsed, 10.0, 12.0, 18.5, 64, 0),
+            (&other_measure, 30.0, 32.0, 40.0, 67, 0),
+        ];
+        let report = crate::qa::verify_lighting(&events, &mut highlights, &measures);
+        assert_eq!(report.repaired_notes, 1, "the collapsed beat was adopted");
+        assert!(report.dark_notes.iter().all(|d| d.pitch == 67),
+            "only the other-box note stays dark: {:?}", report.dark_notes);
+        assert_eq!(highlights.len(), 2);
+        let adopted = &highlights[1];
+        assert_eq!(adopted.spot.x, 350.0, "on the collapsed beat's own head");
+    }
+
+    #[test]
+    fn dedup_keeps_a_seconds_two_heads() {
+        // Two chord members a second apart share the chord's one
+        // window and can even carry overlapping gathered ink — but
+        // their centres are distinct printed heads. Merging by ink
+        // overlap alone left the second head dark for the whole chord.
+        let fused_pixels: Vec<(i32, i32)> = (0..12)
+            .flat_map(|y| (0..16).map(move |x| (x, y)))
+            .collect();
+        let spot = |x: f32, y: f32, pixels: Vec<(i32, i32)>| NoteSpot {
+            x,
+            y,
+            half_w: 14.0,
+            half_h: 10.5,
+            pixels,
+            origin: NoteSpotOrigin::ChordInk,
+            track: 0,
+        };
+        let highlight = |x: f32, y: f32, pixels: Vec<(i32, i32)>| Highlight {
+            audio_start: 5.0,
+            audio_end: 8.0,
+            spot: spot(x, y, pixels),
+        };
+        // Identical (fused) pixel sets, centres a head apart: old
+        // logic merged these; both must survive.
+        let mut members = vec![
+            highlight(100.0, 100.0, fused_pixels.clone()),
+            highlight(110.0, 92.0, fused_pixels.clone()),
+        ];
+        deduplicate_highlights(&mut members);
+        assert_eq!(members.len(), 2, "a second's two heads stay distinct");
+        // A genuine duplicate — the same head re-adopted, centres
+        // agreeing — still merges.
+        let mut duplicate = vec![
+            highlight(100.0, 100.0, fused_pixels.clone()),
+            highlight(101.0, 101.0, fused_pixels),
+        ];
+        deduplicate_highlights(&mut duplicate);
+        assert_eq!(duplicate.len(), 1, "one head, one light");
+    }
+
+    #[test]
+    fn qa_adopts_a_dark_chord_member() {
+        // A chord member whose own light was lost (mate-riding snap,
+        // wide gather, dedup) but whose sibling lights: the audit
+        // adopts it with the chord's shared window — the chord sounds
+        // as one — and reports the counts.
+        let pixels: Vec<(i32, i32)> = (0..10)
+            .flat_map(|y| (0..12).map(move |x| (x, y)))
+            .collect();
+        let spot = |x: f32, y: f32| NoteSpot {
+            x,
+            y,
+            half_w: 14.0,
+            half_h: 10.5,
+            pixels: pixels.clone(),
+            origin: NoteSpotOrigin::HeadInk,
+            track: 0,
+        };
+        let treble = spot(100.0, 100.0);
+        let second = spot(110.0, 92.0); // a head-width beside its mate
+        let lit = Highlight {
+            audio_start: 10.0,
+            audio_end: 12.0,
+            spot: treble.clone(),
+        };
+        let mut highlights = vec![lit];
+        // (spot, audio_start, audio_end, score_start, pitch, track)
+        let events = vec![
+            (&treble, 10.0_f64, 12.0_f64, 20.0_f64, 60_u8, 0_u16),
+            (&second, 10.0, 12.0, 20.0, 64, 0),
+        ];
+        let report = crate::qa::verify_lighting(&events, &mut highlights, &[]);
+        assert_eq!(report.proven_notes, 2);
+        assert_eq!(report.lit_notes, 1);
+        assert_eq!(report.repaired_notes, 1, "the sibling adopted it");
+        assert!(report.dark_notes.is_empty(), "nothing left dark");
+        assert_eq!(highlights.len(), 2, "the repair is a real highlight");
+        let repaired = &highlights[1];
+        assert_eq!(repaired.audio_start, 10.0, "rides the chord's window");
+        assert_eq!(repaired.spot.x, 110.0, "on the dark member's own head");
+        assert!((report.coverage - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn qa_reports_a_dark_note_with_no_sibling() {
+        // A proven-ink note whose column nobody lit and no sibling
+        // vouches for: reported, not repaired — the build's honest
+        // defect list.
+        let pixels: Vec<(i32, i32)> = (0..10)
+            .flat_map(|y| (0..12).map(move |x| (x, y)))
+            .collect();
+        let spot = |x: f32, y: f32| NoteSpot {
+            x,
+            y,
+            half_w: 14.0,
+            half_h: 10.5,
+            pixels: pixels.clone(),
+            origin: NoteSpotOrigin::SnappedInk,
+            track: 1,
+        };
+        let lit = spot(100.0, 100.0);
+        let far = spot(400.0, 300.0); // another measure entirely
+        let mut highlights = vec![Highlight {
+            audio_start: 10.0,
+            audio_end: 12.0,
+            spot: lit.clone(),
+        }];
+        let events = vec![
+            (&lit, 10.0_f64, 12.0_f64, 20.0_f64, 60_u8, 0_u16),
+            (&far, 30.0, 32.0, 40.0, 64, 1),
+        ];
+        let report = crate::qa::verify_lighting(&events, &mut highlights, &[]);
+        assert_eq!(report.proven_notes, 2);
+        assert_eq!(report.lit_notes, 1);
+        assert_eq!(report.repaired_notes, 0);
+        assert_eq!(report.dark_notes.len(), 1);
+        let dark = &report.dark_notes[0];
+        assert_eq!(dark.pitch, 64);
+        assert_eq!(dark.audio_time, 30.0);
+        assert!(!dark.repaired);
+        assert_eq!(highlights.len(), 1, "nothing was adopted");
     }
 
     #[test]

@@ -10,11 +10,13 @@
 //!    **painted** by the GPU with a transparent clear — the renderer's
 //!    premultiplied overlay contract — and **blended** onto the decoded
 //!    frame (pure math from [`crate::blend`], tested separately).
-//! 4. **encode** the composited frame at its original timestamp, with the
-//!    source's audio track passed through untouched (registered before
-//!    the first frame, as the muxer requires).
+//! 4. **encode** the composited frame, with the source's audio track
+//!    passed through (registered before the first frame, as the muxer
+//!    requires).
 //!
-//! An optional time window bounds composition (e.g. a 10-second preview).
+//! An optional time window bounds composition (e.g. a 10-second preview):
+//! both video frames and audio packets are trimmed to the window and
+//! rebased so the window start becomes output time zero.
 
 use std::path::Path;
 
@@ -40,7 +42,8 @@ pub struct ComposeParams {
     pub sheet: Option<SheetLayer>,
     /// Source-video time window to composite, `(start, end)` seconds.
     /// `None` composites the whole video. Frames are decoded from the
-    /// keyframe at-or-before `start` and stop once past `end`.
+    /// keyframe at-or-before `start` and stop once past `end`; output
+    /// video and audio timestamps are rebased so `start` maps to zero.
     pub window: Option<(f64, f64)>,
     /// Encoder settings; `fps` defaults from the source's own frame rate
     /// when left unset here.
@@ -64,8 +67,8 @@ pub struct ComposeStats {
 }
 
 /// Composites the aligned timeline's visualization over `source`'s
-/// video frames and encodes the result (original audio passed through)
-/// to `output`.
+/// video frames and encodes the result (original audio passed through,
+/// trimmed and rebased with the video when a window is set) to `output`.
 ///
 /// Style decides the paint path: `StyleType::Horizontal` draws the
 /// sheet-scroll band from `params.sheet` (pure CPU — no GPU adapter
@@ -127,7 +130,13 @@ pub fn compose_video(
     let mut encoder = VideoEncoder::create(output, (width, height), encoder_options)?;
     // The audio must be registered before the first frame — the muxer
     // writes its header on the first write_frame (see VideoEncoder).
-    encoder.pass_audio_through(source)?;
+    // A composition window trims the clip: both tracks are rebased so
+    // the window start becomes zero and nothing outside it is muxed.
+    let window_origin = window_start.unwrap_or(0.0);
+    match (window_start, window_end) {
+        (Some(start), Some(end)) => encoder.pass_audio_through_window(source, start, end)?,
+        _ => encoder.pass_audio_through(source)?,
+    }
 
     if let Some(start) = window_start.filter(|start| *start > 0.0) {
         // Optimistic keyframe seek; frames the decoder still emits before
@@ -176,7 +185,12 @@ pub fn compose_video(
                 .paint_rgba(Color::TRANSPARENT, &quads, (width, height))?;
             overlay_onto(&mut base, &overlay.pixels)?;
         }
-        encoder.write_frame(&base, frame.time)?;
+        let output_time = if window_start.is_some() {
+            (frame.time - window_origin).max(0.0)
+        } else {
+            frame.time
+        };
+        encoder.write_frame(&base, output_time)?;
 
         let first = *first_time.get_or_insert(frame.time);
         stats.seconds = frame.time - first;
