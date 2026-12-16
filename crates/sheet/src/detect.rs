@@ -519,6 +519,97 @@ pub(crate) fn is_dark(rgba: &[u8], width: usize, x: usize, y: usize) -> bool {
     (u16::from(r) + u16::from(g) + u16::from(b)) / 3 < u16::from(INK_THRESHOLD)
 }
 
+/// Snap a band's header cut to whitespace, the way the QA slice check
+/// reads it: a column is croppable when no pixel outside the staff-
+/// line rows (±1 for anti-aliasing) is dark at the same threshold the
+/// QA uses. When the desired cut already sits in a gap, it is kept —
+/// micro-slivers a pixel wide are invisible and QA-silent. When it
+/// carries ink, the cut backs up to the left edge of the ink *cluster*
+/// containing it — glyphs separated by less than half a space (a
+/// time signature's stacked digits, an accidental hugging its
+/// notehead) move as one, so the crop keeps the glyph whole instead
+/// of slicing it — and the cut lands just before the cluster. Single
+/// per-column checks are not enough here: a glyph's own concavity
+/// (the bass clef's spiral, repeat dots) leaves pristine columns
+/// mid-glyph that would otherwise invite the cut inside it. `None`
+/// when no cluster edge exists within the search reach — the caller
+/// keeps its best cut and the QA slice check reports it.
+pub(crate) fn nearest_gap_column(
+    image: &PageImage,
+    system: &System,
+    zone_top: f32,
+    zone_bottom: f32,
+    desired: f32,
+) -> Option<f32> {
+    let width = image.width as usize;
+    let top = (zone_top.round().max(0.0) as usize).min(image.height as usize - 1);
+    let bottom = (zone_bottom.round() as usize).clamp(top + 1, image.height as usize);
+    // Staff-line rows to ignore (±1 for anti-aliasing): the lines run
+    // the system's full width, so they cross every candidate column.
+    let mut is_line_row = vec![false; bottom - top];
+    for staff in &system.staves {
+        for line in &staff.lines {
+            let row = line.round() as i64 - top as i64;
+            for offset in -1..=1 {
+                let row = row + offset;
+                if (0..is_line_row.len() as i64).contains(&row) {
+                    is_line_row[row as usize] = true;
+                }
+            }
+        }
+    }
+    // The pipeline's own ink notion (is_dark's threshold): the snap
+    // moves cuts only when SOLID ink sits on them. A looser (anti-
+    // aliasing-catching) threshold here would read every glyph edge
+    // column as ink and slide every cut into the page margin — the
+    // strip's measure mapping doesn't survive that. The QA slice
+    // check stays stricter; it reports, it doesn't move cuts.
+    let dark = |x: usize| -> bool {
+        (top..bottom).any(|y| !is_line_row[y - top] && is_dark(&image.rgba, width, x, y))
+    };
+    let start = (desired.round() as i64).clamp(0, width as i64 - 1);
+    if !dark(start as usize) {
+        return Some(start as f32);
+    }
+    // The cut carries ink: walk left through the cluster it belongs
+    // to — ink columns bridged by gaps under half a space — to its
+    // left edge.
+    let space = system.staves[0].space;
+    let cluster_gap = (0.5 * space) as i64;
+    let reach = ((bottom - top) as f32 * 0.35) as i64;
+    let mut cursor = start;
+    let mut gap = 0_i64;
+    let mut cluster_left = start;
+    while cursor > 0 && (start - cursor) <= reach {
+        cursor -= 1;
+        if dark(cursor as usize) {
+            gap = 0;
+            cluster_left = cursor;
+        } else {
+            gap += 1;
+            if gap > cluster_gap {
+                break;
+            }
+        }
+    }
+    // Refuse walks that swallowed the whole reach: that is not a
+    // glyph cluster, it is a chain the profile can't split.
+    if (start - cluster_left) > reach {
+        return None;
+    }
+    // A cut sitting exactly on a cluster's left edge is deliberate —
+    // the band may start on the meter glyph so it prints whole. Keep
+    // it: nothing left of the cut belongs to the glyph.
+    if cluster_left == start {
+        return Some(start as f32);
+    }
+    // Land mid-gap between this cluster and whatever sits left of it —
+    // left of the cluster's first ink (cutting right would slice
+    // through the cluster itself), far enough from both edges to
+    // survive the resize's sampling.
+    Some(((cluster_left - 1 - gap / 2).max(0)).min(start) as f32)
+}
+
 fn median(values: &[f32]) -> Option<f32> {
     if values.is_empty() {
         return None;

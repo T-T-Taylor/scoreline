@@ -53,6 +53,22 @@ pub struct QaReport {
     pub dark_notes: Vec<QaDarkNote>,
     /// `lit / proven`, 1.0 = every proven head lights.
     pub coverage: f64,
+    /// Bands whose left crop edge sliced through printed ink — a
+    /// chopped notehead prints as a stem with a sliver, the "a note has
+    /// been cut off" defect, even when its light is repaired.
+    pub sliced_bands: Vec<QaSlicedBand>,
+}
+
+/// One band whose left edge carries sliced ink (see
+/// [`crate::strip::SlicedBand`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QaSlicedBand {
+    /// Band index (placement order).
+    pub band: usize,
+    /// Page the band cropped from.
+    pub page: usize,
+    /// System index on that page.
+    pub system: usize,
 }
 
 /// How far from a lit sibling a dark member may sit and still be

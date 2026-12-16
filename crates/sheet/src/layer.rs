@@ -459,6 +459,16 @@ impl SheetLayer {
             .collect();
         qa_events.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         let qa = crate::qa::verify_lighting(&qa_events, &mut highlights, &strip.measures);
+        let mut qa = qa;
+        qa.sliced_bands = strip
+            .sliced_bands
+            .iter()
+            .map(|sliced| crate::qa::QaSlicedBand {
+                band: sliced.band,
+                page: sliced.page,
+                system: sliced.system,
+            })
+            .collect();
         for highlight in &highlights {
             max_window = max_window.max(highlight.audio_end - highlight.audio_start);
         }
@@ -1827,6 +1837,7 @@ mod tests {
                 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0,
             ]],
             note_space: vec![Some(10.0)],
+            sliced_bands: Vec::new(),
         };
         let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
         let mut highlights = highlights;
@@ -1928,6 +1939,7 @@ mod tests {
                 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0,
             ]],
             note_space: vec![Some(10.0)],
+            sliced_bands: Vec::new(),
         };
         let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
         let mut highlights: Vec<Highlight> = Vec::new();
@@ -1999,6 +2011,7 @@ mod tests {
                 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0,
             ]],
             note_space: vec![Some(10.0)],
+            sliced_bands: Vec::new(),
         };
         let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
         let mut highlights: Vec<Highlight> = Vec::new();
@@ -2080,6 +2093,7 @@ mod tests {
                 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0,
             ]],
             note_space: vec![Some(10.0)],
+            sliced_bands: Vec::new(),
         };
         let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
         let mut highlights = vec![Highlight {
@@ -2177,6 +2191,7 @@ mod tests {
                 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0,
             ]],
             note_space: vec![Some(10.0)],
+            sliced_bands: Vec::new(),
         };
         let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
         let mut highlights = vec![Highlight {
@@ -2313,6 +2328,7 @@ mod tests {
                 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0,
             ]],
             note_space: vec![Some(10.0)],
+            sliced_bands: Vec::new(),
         };
         let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
         let mut highlights = vec![Highlight {

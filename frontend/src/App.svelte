@@ -738,6 +738,7 @@
                     <option value="reviewed">reviewed</option>
                     <option value="planned">planned</option>
                     <option value="declined">declined</option>
+                    <option value="fixed">fixed</option>
                   </select>
                 </div>
                 <p class="feedback-body">{f.description}</p>

@@ -219,6 +219,25 @@ pub struct SheetStrip {
     /// ink-minting passes gathered at. Diagnostic: the coverage audit
     /// re-probes a dark note with the exact space the build used.
     pub note_space: Vec<Option<f32>>,
+    /// Bands whose crop sliced through printed ink at their left edge:
+    /// the header cut ran past the header and chopped a note (usually
+    /// a ledger-line first note whose stem read as a time signature),
+    /// or the ink-extent crop clipped a glyph. Every band starts its
+    /// crop in whitespace by design, so ink on column 0 is always a
+    /// defect — surfaced in the bundle's QA so a build that mangles
+    /// its own paper says so.
+    pub sliced_bands: Vec<SlicedBand>,
+}
+
+/// One band whose left edge carries sliced ink.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlicedBand {
+    /// Band index (placement order).
+    pub band: usize,
+    /// Page the band cropped from.
+    pub page: usize,
+    /// System index on that page.
+    pub system: usize,
 }
 
 /// What the strip's ink-minting passes would produce at one strip
@@ -661,6 +680,14 @@ pub fn build_strip_with(
     let mut placement_staff_rows: Vec<Vec<f32>> = Vec::new();
     // Per placement: whether its printed header was cropped off.
     let mut header_cuts: Vec<bool> = Vec::new();
+    // Per placement: whether that band's header cut came from the glyph
+    // table (the crop is then the first box's inset — it sits 0.6 spaces
+    // before the first notehead by construction, while the raster walk's
+    // own inset can land past the first note when tight engraving chains
+    // the header into it).
+    let mut cut_glyph_flags: Vec<bool> = Vec::new();
+    // Per band: ink sliced at the band's left crop edge (see SlicedBand).
+    let mut sliced: Vec<SlicedBand> = Vec::new();
     let mut total_width = MARGIN * 2;
     let mut band_index = 0_usize;
     // Right padding (white paper) of the previous band. The next band
@@ -714,27 +741,64 @@ pub fn build_strip_with(
                 band_ink_extent(image, zone_top.max(y0 as f32), zone_bottom.min(y1 as f32));
             let mut crop_left = (ink_left - pad).max(0.0);
             let mut header_cut_applied = false;
+            // True when the cut came from the glyph table — the first
+            // box's inset (build-measures pass) reuses the crop in that
+            // case instead of re-walking the raster.
+            let mut cut_from_glyphs = false;
             if band_index > 0 {
                 // Drop the repeated clef/key header — mid-gap past it,
                 // or at its meter glyph when one is printed there.
                 let boxes = system.measure_boxes();
-                let cut = boxes
+                let raster_cut = boxes
                     .first()
-                    .and_then(|&(left, right)| header_cut(image, system, left, right))
-                    // Tight engraving chains clef→key→first note with
-                    // gaps under the walk's threshold, and then no cut
-                    // lands at all — clefs printed on every band. The
-                    // glyph table is the ground truth for born-digital
-                    // scores: the header ends just before the system's
-                    // first notehead-shaped glyph (the same shape gate
-                    // the head pass trusts; clefs are far taller).
-                    .or_else(|| glyph_header_cut(&score.pages[page].glyphs, system));
+                    .and_then(|&(left, right)| header_cut(image, system, left, right));
+                let glyph_cut = glyph_header_cut(&score.pages[page].glyphs, system);
+                // Tight engraving chains the header straight into the
+                // first note (gaps under the walk's threshold), so the
+                // raster cut can land on or past the first notehead —
+                // a system opening on a ledger-line note even reads its
+                // stem as a time signature (tall and narrow, while the
+                // head hides below the top-staff profile the re-walk
+                // scans) and the crop slices the note in half. The
+                // glyph table knows where the first printed head
+                // starts; any raster cut that reaches it is rejected.
+                let cut = match (raster_cut, glyph_cut) {
+                    (Some(raster), Some(glyph)) if raster > glyph => Some(glyph),
+                    (Some(raster), _) => Some(raster),
+                    (None, glyph) => glyph,
+                };
+                cut_from_glyphs = matches!(&cut, Some(c) if Some(*c) == glyph_cut);
                 if let Some(cut) = cut {
-                    crop_left = cut;
+                    // The cut must land on whitespace: tight engraving
+                    // chains accidentals and ledger lines into the
+                    // first head, so even the glyph-informed cut can
+                    // arrive on ink — and every sliced glyph prints as
+                    // a mangled note. Snap to the nearest gap column
+                    // (leftward first: keeping the glyph whole only
+                    // widens the kept header).
+                    let snapped =
+                        crate::detect::nearest_gap_column(image, system, zone_top, zone_bottom, cut);
+                    crop_left = snapped.unwrap_or(cut);
                     header_cut_applied = true;
+                    if std::env::var("SCORELINE_STRIP_DEBUG_DIR").is_ok() {
+                        if snapped.is_some() && snapped != Some(cut) {
+                            eprintln!(
+                                "band {band_index} cut-snap probe: chosen {cut} snapped {:?}",
+                                snapped
+                            );
+                        }
+                    }
+                }
+                if std::env::var("SCORELINE_STRIP_DEBUG_DIR").is_ok() {
+                    eprintln!(
+                        "band {band_index} header-cut probe: boxes0 {:?} raster {raster_cut:?} glyph {glyph_cut:?} chosen {cut:?} from_glyphs {cut_from_glyphs} ink_left {ink_left:.1} barlines {:?}",
+                        boxes.first(),
+                        system.barlines.iter().take(3).collect::<Vec<_>>(),
+                    );
                 }
             }
             header_cuts.push(header_cut_applied);
+            cut_glyph_flags.push(cut_from_glyphs);
             let crop_right = (ink_right + pad)
                 .min(image.width as f32 - 1.0)
                 .max(crop_left + 1.0);
@@ -809,6 +873,58 @@ pub fn build_strip_with(
             }
             let resized =
                 RgbaImage::from_raw(scaled_width, band_height, band_rows).expect("band canvas");
+            // The band's left edge must not slice a glyph. The truthful
+            // test lives on the page, not the canvas: a *sliced* glyph
+            // carries ink just LEFT of the cut (the cut removed that
+            // part), while a glyph whose left edge IS the cut — the
+            // meter glyph a band may deliberately start on — has none.
+            // Ink on the canvas's column 0 can't tell the two apart
+            // (both print ink there), and a 1-px-wide edge hairline
+            // would false-positive on it. Staff-line rows are exempt:
+            // they run the system's full width and cross every
+            // mid-system column.
+            {
+                let cut_col = (crop_left.round() as i64).max(1) as u32;
+                let zone_top_page = zone_top.round().max(0.0) as u32;
+                let zone_bottom_page = (zone_bottom.round() as u32).min(image.height);
+                // The two page columns immediately left of the crop.
+                // A sliced glyph leaves its cut face here — a dark run
+                // of 5+ rows (a notehead's face spans ~34 rows, a
+                // stem's ~75, lyric text ~20). Staff lines run 3–4 px
+                // and cross every mid-system column, so they never
+                // trip the height gate — no row exemptions to keep in
+                // step with detection, and a sliced ledger line (2–3
+                // px) is invisible anyway.
+                let mut sliced_here = false;
+                for x in (cut_col.saturating_sub(2))..cut_col {
+                    let mut run = 0_u32;
+                    for y in zone_top_page..zone_bottom_page {
+                        let index = (y as usize * image.width as usize + x as usize) * 4;
+                        let dark = image.rgba[index] < 250
+                            || image.rgba[index + 1] < 250
+                            || image.rgba[index + 2] < 250;
+                        if dark {
+                            run += 1;
+                            if run >= 5 {
+                                sliced_here = true;
+                                break;
+                            }
+                        } else {
+                            run = 0;
+                        }
+                    }
+                    if sliced_here {
+                        break;
+                    }
+                }
+                if sliced_here {
+                    sliced.push(SlicedBand {
+                        band: band_index,
+                        page,
+                        system: system_index,
+                    });
+                }
+            }
             // The band's trailing white paper: how many columns past
             // its last ink. The next band starts there, so the two
             // systems share one staff line (and one barline) instead
@@ -932,8 +1048,19 @@ pub fn build_strip_with(
             for (box_index, (left, right)) in system.measure_boxes().into_iter().enumerate() {
                 let mut left_page = left;
                 if box_index == 0 {
-                    // Page coords in, page coords out; scaled below.
-                    left_page = lead_in_end(image, system, left, right);
+                    if cut_glyph_flags[placement_base + system_index] {
+                        // The band's crop came from the glyph table and
+                        // sits 0.6 spaces before the first notehead —
+                        // exactly the neighborhood the inset wants. The
+                        // raster walk would re-derive the lead-in end,
+                        // and tight engraving chains the header into
+                        // the first note: its gap lands past the notes
+                        // and beat 1 spreads from empty paper.
+                        left_page = placement.crop_left;
+                    } else {
+                        // Page coords in, page coords out; scaled below.
+                        left_page = lead_in_end(image, system, left, right);
+                    }
                     // The walk chains the header glyphs and stops in
                     // the gap past them: when it moved, the box edge
                     // IS the header's end.
@@ -1979,6 +2106,7 @@ pub fn build_strip_with(
             .into_iter()
             .map(|place| place.map(|(_, _, space)| space))
             .collect(),
+        sliced_bands: sliced,
     })
 }
 

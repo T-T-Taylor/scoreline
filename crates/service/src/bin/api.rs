@@ -96,7 +96,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/assets/{asset_id}/file", get(download_asset))
         .route("/api/feedback", post(create_feedback).get(list_feedback))
-        .route("/api/feedback/{feedback_id}", get(get_feedback))
+        .route(
+            "/api/feedback/{feedback_id}",
+            get(get_feedback).patch(update_feedback_status),
+        )
         .route(
             "/api/feedback/{feedback_id}/status",
             post(update_feedback_status),
@@ -982,7 +985,7 @@ async fn resolve_preview_pair(
 /// paste from filling the database/storage path.
 const MAX_SCREENSHOT_BASE64: usize = 32 * 1024 * 1024;
 const MAX_FEEDBACK_TEXT: usize = 40_000;
-const FEEDBACK_STATUSES: [&str; 4] = ["open", "reviewed", "planned", "declined"];
+const FEEDBACK_STATUSES: [&str; 5] = ["open", "reviewed", "planned", "declined", "fixed"];
 
 /// Files a structured issue report or feature request. The same report
 /// shape is written locally by the desktop preview; the hosted app posts

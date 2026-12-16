@@ -522,6 +522,7 @@ mod tests {
             heads: Vec::new(),
             staff_rows: vec![vec![10.0, 20.0, 30.0, 40.0, 50.0]],
             note_space: Vec::new(),
+            sliced_bands: Vec::new(),
         }
     }
 

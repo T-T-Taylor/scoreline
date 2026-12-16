@@ -84,7 +84,7 @@ export interface RenderInput {
 // ---------------------------------------------------------------------------
 
 export type FeedbackKind = "issue" | "feature";
-export type FeedbackStatus = "open" | "reviewed" | "planned" | "declined";
+export type FeedbackStatus = "open" | "reviewed" | "planned" | "declined" | "fixed";
 
 export interface FeedbackFileInfo {
   name: string;

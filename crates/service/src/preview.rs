@@ -31,7 +31,10 @@ use scoreline_sheet::{
 };
 
 /// Bumped whenever the bundle's JSON shape changes incompatibly.
-pub const BUNDLE_VERSION: u32 = 1;
+/// Bundle schema revision: bumped whenever the bundle's fields change
+/// meaning (new QA fields, geometry semantics) so cached bundles from
+/// an older build are rebuilt instead of served.
+pub const BUNDLE_VERSION: u32 = 3;
 
 /// One aligned note in audio time — everything the falling-notes layout
 /// needs and the sheet view's timing checks use.
@@ -384,6 +387,19 @@ pub fn build_preview_bundle(
             y = dark.y,
             origin = %dark.origin,
             "highlight QA: dark note at onset"
+        );
+    }
+    for sliced in qa.sliced_bands.iter().take(24) {
+        tracing::warn!(
+            band = sliced.band,
+            page = sliced.page + 1,
+            system = sliced.system,
+            "strip QA: band {} (page {}, system {}) cuts through a glyph — ink continues \
+             left of its crop on the page, so the band starts mid-glyph and the first \
+             note there may print clipped",
+            sliced.band,
+            sliced.page + 1,
+            sliced.system
         );
     }
     Ok(BuiltPreview {
