@@ -72,8 +72,9 @@ pub struct QaReport {
     /// strikes) while no light is on and none comes on near them —
     /// the transcription lacks the material, so the sheet has a hole
     /// where the recording performs. The "the sheet jumps past what I
-    /// hear" class; sampled, capped.
-    pub unaccompanied_audio: Vec<QaUnlitAttack>,
+    /// hear" class; consecutive strikes merge into one stretch,
+    /// capped, earliest first.
+    pub unaccompanied_audio: Vec<QaUnaccompaniedStretch>,
     /// Measures whose printed noteheads are a step smaller than the
     /// book's own (the ink-scaling fallback squeezed a dense measure
     /// below its neighbours' glyph size) — the "this measure looks
@@ -104,6 +105,19 @@ pub struct QaSlicedBand {
 pub struct QaUnlitAttack {
     /// The recording time of the strike.
     pub audio_time: f64,
+}
+
+/// One stretch of recording strikes the sheet plays nothing through:
+/// the transcription lacks the material (an intro flourish over a
+/// printed rest, an embellished section boundary).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QaUnaccompaniedStretch {
+    /// First unaccompanied strike in the stretch.
+    pub start: f64,
+    /// Last unaccompanied strike in the stretch.
+    pub end: f64,
+    /// How many strikes the stretch holds.
+    pub attacks: usize,
 }
 
 /// One measure whose printed glyph size steps below the book's own:
@@ -273,14 +287,17 @@ pub(crate) fn verify_lighting(
     // boundary — and the sheet runs dark or shows the next section
     // early through it. Near transcribed material only: strikes in a
     // between-songs void (the medley's page-turn gaps) are not a
-    // lighting defect.
+    // lighting defect. Consecutive strikes merge into one stretch so
+    // a long flourish reads as one entry, not twenty.
     {
         const ACCOMPANIED_LIGHT_EPS_S: f64 = 0.15;
-        const NEAR_MUSIC_S: f64 = 6.0;
+        const NEAR_MUSIC_S: f64 = 3.0;
+        const STRETCH_MERGE_S: f64 = 0.5;
+        let mut stretches: Vec<QaUnaccompaniedStretch> = Vec::new();
         for &attack in attacks {
-            let near_music = highlights
-                .iter()
-                .any(|h| h.audio_start - NEAR_MUSIC_S <= attack && attack <= h.audio_end + NEAR_MUSIC_S);
+            let near_music = highlights.iter().any(|h| {
+                h.audio_start - NEAR_MUSIC_S <= attack && attack <= h.audio_end + NEAR_MUSIC_S
+            });
             if !near_music {
                 continue;
             }
@@ -288,11 +305,23 @@ pub(crate) fn verify_lighting(
                 (h.audio_start <= attack && attack < h.audio_end + 0.05)
                     || (h.audio_start - attack).abs() <= ACCOMPANIED_LIGHT_EPS_S
             });
-            if !accompanied && report.unaccompanied_audio.len() < 24 {
-                report
-                    .unaccompanied_audio
-                    .push(QaUnlitAttack { audio_time: attack });
+            if accompanied {
+                continue;
             }
+            match stretches.last_mut() {
+                Some(stretch) if attack - stretch.end <= STRETCH_MERGE_S => {
+                    stretch.end = attack;
+                    stretch.attacks += 1;
+                }
+                _ => stretches.push(QaUnaccompaniedStretch {
+                    start: attack,
+                    end: attack,
+                    attacks: 1,
+                }),
+            }
+        }
+        for stretch in stretches.into_iter().take(16) {
+            report.unaccompanied_audio.push(stretch);
         }
     }
     // Glyph-size consistency: the reader must not see one measure's

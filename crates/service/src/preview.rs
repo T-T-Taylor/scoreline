@@ -34,7 +34,7 @@ use scoreline_sheet::{
 /// Bundle schema revision: bumped whenever the bundle's fields change
 /// meaning (new QA fields, geometry semantics) so cached bundles from
 /// an older build are rebuilt instead of served.
-pub const BUNDLE_VERSION: u32 = 14;
+pub const BUNDLE_VERSION: u32 = 15;
 
 /// One aligned note in audio time — everything the falling-notes layout
 /// needs and the sheet view's timing checks use.
@@ -435,16 +435,20 @@ pub fn build_preview_bundle(
     if !qa.unaccompanied_audio.is_empty() {
         tracing::warn!(
             count = qa.unaccompanied_audio.len(),
-            "highlight QA: the recording performs {} strikes with no light on and none \
-             coming on near them — the transcription lacks that material, so the sheet \
-             runs through it showing nothing (or the next section early)",
+            "highlight QA: {} recording stretches with no light on and none coming on near \
+             them — the transcription lacks that material, so the sheet runs through it \
+             showing nothing (or the next section early)",
             qa.unaccompanied_audio.len()
         );
-        for attack in qa.unaccompanied_audio.iter().take(8) {
+        for stretch in qa.unaccompanied_audio.iter().take(8) {
             tracing::warn!(
-                audio_time = attack.audio_time,
-                "highlight QA: unaccompanied recording stretch at {}s",
-                attack.audio_time
+                start = stretch.start,
+                end = stretch.end,
+                attacks = stretch.attacks,
+                "highlight QA: unaccompanied recording stretch {}-{}s ({} strikes)",
+                stretch.start,
+                stretch.end,
+                stretch.attacks
             );
         }
     }

@@ -497,7 +497,15 @@ fn refine_note_timing(
             let first_index = order[first_position];
             let position = aligned[first_index].audio_start;
             // Floating: no transcribed window (any member of any other
-            // group) sounds across the group's position.
+            // group) sounds across the group's position. A window that
+            // merely REACHES the position — a neighbor eighth matched a
+            // late attack inside the same stretch and its notated
+            // duration covers the position — does not vouch: the
+            // stretch is untranscribed material, exactly what the
+            // group must not lead. Only a real held note, sounding at
+            // least half a second before the position and still
+            // sounding, covers it.
+            const GAP_HELD_LEAD_S: f64 = 0.5;
             let members: std::collections::HashSet<usize> = order
                 [first_position..first_position + count]
                 .iter()
@@ -505,8 +513,8 @@ fn refine_note_timing(
                 .collect();
             let covered = aligned.iter().enumerate().any(|(i, note)| {
                 !members.contains(&i)
-                    && note.audio_start <= position + GAP_COVER_EPS_S
-                    && note.audio_end >= position + 2.0 * GAP_COVER_EPS_S
+                    && note.audio_start <= position - GAP_HELD_LEAD_S
+                    && note.audio_end > position + 0.05
             });
             if covered {
                 continue;
