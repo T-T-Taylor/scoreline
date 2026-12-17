@@ -200,7 +200,12 @@ pub fn run_job(
         return Err(ExportError::Cancelled);
     }
     on_progress(Progress::AlignStarted);
-    let aligned = scoreline_alignment::align(&notes, &chroma, Default::default())?;
+    let aligned = scoreline_alignment::align_with_movements(
+        &notes,
+        &chroma,
+        Default::default(),
+        &score.movement_starts(),
+    )?;
     let confidence = aligned.overall_confidence();
     on_progress(Progress::Aligned { confidence });
 

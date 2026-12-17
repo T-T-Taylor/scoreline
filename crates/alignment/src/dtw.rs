@@ -1,16 +1,18 @@
-//! Banded DTW over chroma frames with cosine distance.
+//! Coarse-to-fine DTW over chroma frames with cosine distance, plus
+//! onset-level timing refinement.
 //!
-//! Window: a Sakoe-Chiba band that follows the **identity-scaled diagonal**
-//! — cell `(i, j)` (audio frame `i`, score frame `j`) is admissible iff
-//! `|j − target(i)| ≤ w` with `target(i) = round(i·(m−1)/(n−1))`. A plain
-//! `|i − j| ≤ w` band would break whenever the performance is globally
-//! faster or slower than the score (any tempo ratio ≠ 1 drifts off-diagonal).
+//! Coarse pass: block-level presence/attack dynamic programming finds an
+//! unconstrained global path through the recording (no diagonal band), so
+//! medleys whose tempo drifts far from the printed clock stay aligned.
+//! Fine pass: full-resolution DTW refines inside a corridor around that
+//! coarse warp.
 //!
-//! Steps: slope-constrained Σ = {(1,1), (2,1), (1,2)} — local tempo stays
-//! within 2× of the score's. Unconstrained stall steps let the optimal
-//! path park one timeline against a cheap sustain plateau and cram whole
-//! measures into a fraction of a second; the slope bound makes that
-//! path impossible instead of merely expensive.
+//! Steps: slope-constrained {(1,1), (2,1), (1,2)} plus an audio-advance /
+//! score-hold `(1,0)` step for sustains and pauses. The corridor keeps
+//! the hold from becoming a free stall; the slope bound keeps local tempo
+//! within 2× of the score. Movement-aware alignment (`align_with_movements`)
+//! segments recording slices at inter-movement pauses so adjacent songs
+//! never share a note boundary.
 
 use scoreline_audio_features::ChromaFeatures;
 use scoreline_core::{AlignedNoteEvent, AlignedTimeline, NoteEvent};
@@ -20,9 +22,9 @@ use crate::score_chroma::{box_smooth, note_chroma_pattern, synthesized_score_chr
 /// Alignment knobs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AlignmentOptions {
-    /// Half-width of the DTW band in frames (`w`); each audio row admits
-    /// `2w + 1` score columns. 500 frames ≈ ±5.8 s of deviation from the
-    /// identity-scaled diagonal at 11.6 ms hops.
+    /// Base half-width of the guided DTW corridor around the coarse warp,
+    /// in frames. The guided pass clamps it to at most 128 frames (~1.5 s
+    /// at 11.6 ms hops) and widens it only if the endpoint is unreachable.
     pub band_half_width: usize,
     /// ± frames of box smoothing applied to the synthesized score chroma
     /// (tolerates small onset jitter between notation and performance).
@@ -98,6 +100,27 @@ pub fn align(
     audio: &ChromaFeatures,
     options: AlignmentOptions,
 ) -> Result<AlignmentResult, AlignmentError> {
+    align_with_movements(notes, audio, options, &[])
+}
+
+/// [`align`] with known song/movement start times (score seconds).
+///
+/// A printed medley or songbook recording usually pauses between
+/// movements while the score timeline runs straight through. Without
+/// those pauses as structural anchors, a global warp can let the next
+/// movement's opening steal the previous movement's final-chord attack
+/// and then stretch the pause inside the next phrase: its first notes
+/// light while the previous song is still sounding. When both the score
+/// movements and the recording's inter-movement pauses are available,
+/// each movement group is aligned into its own audio slice instead of
+/// across a pause. The caller supplies movement starts from the score
+/// metadata; an empty slice keeps the single-movement global alignment.
+pub fn align_with_movements(
+    notes: &[NoteEvent],
+    audio: &ChromaFeatures,
+    options: AlignmentOptions,
+    movement_starts: &[f64],
+) -> Result<AlignmentResult, AlignmentError> {
     if notes.is_empty() {
         return Err(AlignmentError::NoNotes);
     }
@@ -155,15 +178,103 @@ pub fn align(
     let mut score = synthesized_score_chroma(notes, hop, score_frames);
     box_smooth(&mut score, options.score_smoothing_half_frames);
 
-    let dtw = run_dtw(frames, &score, options.band_half_width);
-    let note_map = build_note_map(&dtw.warp, score_frames, hop);
+    // Global coarse-to-fine alignment. The old single full-resolution
+    // DTW carried a band around the identity diagonal; that cannot follow
+    // a medley whose performance drifts tens of seconds from the printed
+    // clock (tempo changes between songs) and it is not allowed to hold
+    // one side through a long pause. The coarse pass weighs a score block
+    // against every audio block (no diagonal band), using presence of the
+    // score's pitches in the audio and the recording's own attacks; the
+    // full-resolution pass then refines inside a narrow corridor around
+    // that coarse warp, with holds allowed for sustains and pauses.
+    //
+    // When the score has movement starts and the recording has pauses
+    // between movements, the two segmentations anchor each group of
+    // movements to its own audio slice. That structurally forbids the
+    // next movement's first notes from mapping onto the previous
+    // movement's final-chord attack/decay and pause.
+    let peak_energy = audio.energies[..audio_end_frame]
+        .iter()
+        .copied()
+        .fold(0.0_f32, f32::max);
+    let trimmed_energies = &audio.energies[..audio_end_frame];
+    let attack_frames = coarse_attack_frames(trimmed_energies, peak_energy);
+    let attack_flags = attack_flags_for(frames.len(), &attack_frames);
+    let peak_block = peak_block_energy(trimmed_energies);
+    let mut score_onsets = vec![false; score_frames];
+    for note in notes {
+        let f = frame_of(note.start_time, hop, score_frames);
+        score_onsets[f] = true;
+    }
+    let guided_band = options.band_half_width.clamp(32, GUIDED_BAND_FRAMES);
+
+    let fit = try_segmented_warp(
+        frames,
+        trimmed_energies,
+        &attack_frames,
+        &attack_flags,
+        &score,
+        &score_onsets,
+        hop,
+        notes,
+        movement_starts,
+        peak_block,
+        guided_band,
+    )
+    .unwrap_or_else(|| {
+        let warp = align_frames_to_score(
+            frames,
+            trimmed_energies,
+            &attack_flags,
+            &score,
+            &score_onsets,
+            peak_block,
+            guided_band,
+        )
+        .unwrap_or_else(|| run_dtw(frames, &score, options.band_half_width));
+        WarpFit {
+            warp: warp.warp,
+            mean_cost: warp.mean_cost,
+            segments: None,
+        }
+    });
+
+    let note_map = build_note_map(&fit.warp, score_frames, hop);
 
     let mut aligned_notes = Vec::with_capacity(notes.len());
     for note in notes {
         let score_start = frame_of(note.start_time, hop, score_frames);
         let score_end = frame_of(note.end_time, hop, score_frames).max(score_start);
-        let audio_start = note_map.audio_time_at(score_start);
-        let audio_end = note_map.audio_time_at(score_end).max(audio_start);
+        let midpoint_frame = (score_start + score_end) / 2;
+        let (audio_start, audio_end, midpoint_audio_frame) = if let Some(segments) = &fit.segments {
+            let seg_index = segments
+                .partition_point(|segment| segment.score_end <= score_start)
+                .min(segments.len() - 1);
+            let segment = &segments[seg_index];
+            let local_len = segment.score_end - segment.score_start;
+            let local_start = score_start
+                .saturating_sub(segment.score_start)
+                .min(local_len - 1);
+            let audio_start = segment.map.audio_time_at(local_start);
+            let audio_end = if score_end >= segment.score_end {
+                segment.end_audio_time
+            } else {
+                let local_end = score_end
+                    .saturating_sub(segment.score_start)
+                    .min(local_len - 1);
+                segment.map.audio_time_at(local_end)
+            }
+            .max(audio_start);
+            let local_mid = midpoint_frame
+                .saturating_sub(segment.score_start)
+                .min(local_len - 1);
+            (audio_start, audio_end, segment.map.audio_frames[local_mid])
+        } else {
+            let audio_start = note_map.audio_time_at(score_start);
+            let audio_end = note_map.audio_time_at(score_end).max(audio_start);
+            let frame = note_map.audio_frames[midpoint_frame];
+            (audio_start, audio_end, frame)
+        };
 
         // Confidence: does the audio actually sound like THIS note
         // around its mapped midpoint? The note's own chroma pattern vs
@@ -173,8 +284,7 @@ pub fn align(
         // those differences as if the note itself were missing. The
         // ±3-frame neighborhood (~±32 ms) tolerates warp jitter below
         // note granularity.
-        let midpoint_frame = (score_start + score_end) / 2;
-        let audio_frame = note_map.audio_frames[midpoint_frame]
+        let audio_frame = midpoint_audio_frame
             .round()
             .clamp(0.0, frames.len() as f64 - 1.0) as usize;
         let pattern = note_chroma_pattern(note.pitch);
@@ -206,7 +316,7 @@ pub fn align(
     // opening. Shift competition finds onsets whose time is provably
     // right or provably off and interpolates the rest between them,
     // iterating until the field is stable.
-    let warp_path = dtw
+    let warp_path = fit
         .warp
         .iter()
         .map(|(audio_frame, score_frame)| (*score_frame, *audio_frame))
@@ -219,12 +329,35 @@ pub fn align(
     // this one and desyncs the playhead from the lights. The refine
     // corrections ride it too, so the playhead shares the repaired
     // clock — one clock for lights and playhead.
-    let mut score_to_audio: Vec<f64> = note_map
-        .audio_frames
-        .iter()
-        .map(|audio_frame| audio_frame * hop)
-        .collect();
+    let mut score_to_audio: Vec<f64> = if let Some(segments) = &fit.segments {
+        let mut map = vec![0.0_f64; score_frames];
+        for segment in segments {
+            let length = segment.score_end - segment.score_start;
+            for local in 0..length {
+                map[segment.score_start + local] = segment.map.audio_frames[local] * hop;
+            }
+        }
+        map
+    } else {
+        note_map
+            .audio_frames
+            .iter()
+            .map(|audio_frame| audio_frame * hop)
+            .collect()
+    };
 
+    let refine_segments: Vec<f64> = if let Some(segments) = &fit.segments {
+        let mut bounds: Vec<f64> = segments
+            .iter()
+            .map(|segment| segment.score_start as f64 * hop)
+            .collect();
+        if let Some(last) = segments.last() {
+            bounds.push(last.score_end as f64 * hop);
+        }
+        bounds
+    } else {
+        Vec::new()
+    };
     if options.refine_locks {
         refine_note_timing(
             &mut aligned_notes,
@@ -233,12 +366,30 @@ pub fn align(
             &audio.energies[..audio_end_frame],
             hop,
             options.score_smoothing_half_frames,
+            &refine_segments,
         );
     }
 
     // Held chords whose score extent the warp teleported over (see
     // `heal_collapsed_windows`) — honest durations, starts untouched.
-    heal_collapsed_windows(&mut aligned_notes, &score_to_audio, hop, trimmed_audio_end);
+    let segment_bounds: Vec<usize> = fit
+        .segments
+        .as_ref()
+        .map(|segments| {
+            let mut bounds: Vec<usize> = segments.iter().map(|segment| segment.score_start).collect();
+            if let Some(last) = segments.last() {
+                bounds.push(last.score_end);
+            }
+            bounds
+        })
+        .unwrap_or_default();
+    heal_collapsed_windows(
+        &mut aligned_notes,
+        &score_to_audio,
+        hop,
+        trimmed_audio_end,
+        &segment_bounds,
+    );
 
     // The trimmed tail is the final chord's own decay. Keep that chord
     // lit for the whole tail (the printed fermata owns it), even though
@@ -271,7 +422,7 @@ pub fn align(
         )
         .with_score_map(score_to_audio, hop)
         .with_audio_attacks(attack_times),
-        mean_path_cost: dtw.mean_cost,
+        mean_path_cost: fit.mean_cost,
     })
 }
 
@@ -281,6 +432,987 @@ fn frame_of(time: f64, hop_time: f64, total_frames: usize) -> usize {
         return 0;
     }
     ((time / hop_time).round().max(0.0) as usize).min(total_frames - 1)
+}
+
+/// Block size of the coarse alignment pass, in chroma frames
+/// (~0.19 s at 44.1 kHz / hop 512).
+const COARSE_BLOCK: usize = 16;
+/// Cost added when a score onset lands on an audio block with no attack.
+const COARSE_ONSET_PENALTY: f32 = 0.5;
+/// Small cost for holding the score clock while audio advances, so equal
+/// matches prefer diagonal movement over gratuitous stalls.
+const COARSE_HOLD_PENALTY: f32 = 0.02;
+/// Block mean energy below this fraction of the loudest block reads as
+/// silence (about -60 dB relative to the piece's loudest block).
+const COARSE_SILENT_FRACTION: f32 = 0.0008;
+/// Per-pitch-class presence at or above this reads as "fully present" in
+/// the coarse presence cost.
+const COARSE_PRESENCE_SATURATION: f32 = 0.25;
+/// An attack-free stretch longer than this separates movements in the
+/// recording. Within-movement rests stay below it in the medley; every
+/// inter-movement pause is longer.
+const PAUSE_MIN_SECONDS: f64 = 4.5;
+/// Default corridor half-width around the coarse warp in the guided
+/// full-resolution DTW, in frames (~1.5 s at the default hop).
+const GUIDED_BAND_FRAMES: usize = 128;
+/// Small cost for the guided pass's audio-advance/score-hold step.
+const GUIDED_HOLD_PENALTY: f32 = 0.01;
+
+/// Coarse path through block-level chroma: `(audio block, score block)`
+/// cells from `(0, 0)` to the end corner.
+struct CoarsePath {
+    path: Vec<(usize, usize)>,
+    na: usize,
+    ns: usize,
+}
+
+/// One score movement group's finished warp and its score→audio map.
+struct SegmentMap {
+    /// Global score frame range `[score_start, score_end)` this slice owns.
+    score_start: usize,
+    score_end: usize,
+    /// Local score frame (`0..score_end-score_start`) → global audio frame.
+    map: NoteMap,
+    /// Audio time of the movement boundary end for notes that end exactly
+    /// at this segment's score end (the pause's cut point).
+    end_audio_time: f64,
+}
+
+/// The full alignment warp plus, when movement segmentation applied, the
+/// per-movement-group maps used to time notes without smearing across the
+/// discontinuity at each pause.
+struct WarpFit {
+    /// Global `(audio frame, score frame)` path; audio indices refer to
+    /// the trimmed audio frames.
+    warp: Vec<(usize, usize)>,
+    mean_cost: f64,
+    segments: Option<Vec<SegmentMap>>,
+}
+
+/// Per-frame energy-rise peaks used by the coarse pass. Unlike the dense
+/// `audio_attacks` list used by stage-2 refinement, this detector rejects
+/// the low bumps inside a decaying final chord: a peak must either be a
+/// strong rise into an audible note or a modest rise into real energy.
+fn coarse_attack_frames(energies: &[f32], peak_energy: f32) -> Vec<usize> {
+    let n = energies.len();
+    if n < 8 || peak_energy <= 0.0 {
+        return Vec::new();
+    }
+    let logs: Vec<f64> = energies
+        .iter()
+        .map(|energy| (f64::from(*energy) + 1e-6).ln())
+        .collect();
+    let mut flux = vec![0.0_f64; n];
+    for i in 1..n {
+        flux[i] = (logs[i] - logs[i - 1]).max(0.0);
+    }
+    let mut smooth = vec![0.0_f64; n];
+    for i in 0..n {
+        let lo = i.saturating_sub(2);
+        let hi = (i + 2).min(n - 1);
+        smooth[i] = flux[lo..=hi].iter().sum::<f64>() / (hi - lo + 1) as f64;
+    }
+    let floor = f64::from(peak_energy) * 0.004;
+    let loud_floor = f64::from(peak_energy) * 0.02;
+    let mut peaks: Vec<usize> = Vec::new();
+    for i in 2..n - 2 {
+        let v = smooth[i];
+        let future = energies[i..(i + 10).min(n)]
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max);
+        let ok = (v >= 0.25 && f64::from(future) >= floor)
+            || (v >= 0.03 && f64::from(future) >= loud_floor);
+        if !ok {
+            continue;
+        }
+        if !(i - 2..=i + 2).all(|k| smooth[k] <= v) {
+            continue;
+        }
+        if peaks.last().is_some_and(|&last| i - last <= 3) {
+            continue;
+        }
+        peaks.push(i);
+    }
+    peaks
+}
+
+/// Frames within ±2 hops of any detected attack.
+fn attack_flags_for(frame_count: usize, attack_frames: &[usize]) -> Vec<bool> {
+    let mut flags = vec![false; frame_count];
+    if frame_count == 0 {
+        return flags;
+    }
+    for &attack in attack_frames {
+        let lo = attack.saturating_sub(2);
+        let hi = (attack + 2).min(frame_count - 1);
+        for flag in &mut flags[lo..=hi] {
+            *flag = true;
+        }
+    }
+    flags
+}
+
+/// Loudest coarse-block mean energy over the trimmed recording.
+fn peak_block_energy(energies: &[f32]) -> f32 {
+    energies
+        .chunks(COARSE_BLOCK)
+        .filter(|chunk| !chunk.is_empty())
+        .map(|chunk| chunk.iter().sum::<f32>() / chunk.len() as f32)
+        .fold(0.0_f32, f32::max)
+}
+
+/// Presence-based coarse DTW over block-level chroma.
+///
+/// Advances cost how much of the score's sounding pitch content is
+/// absent from the audio block (extra ringing accompaniment is ignored);
+/// score onsets are penalized when the audio block has no attack; silence
+/// only admits score rests cheaply. A hold step advances audio while the
+/// score stays put so a long pause or a held final chord does not force
+/// either timeline to cram. Steps: `(1,1)`, `(2,1)`, `(1,2)`, `(1,0)`.
+fn coarse_path(
+    audio: &[[f32; 12]],
+    energies: &[f32],
+    attack_flags: &[bool],
+    score: &[[f32; 12]],
+    score_onsets: &[bool],
+    peak_block: f32,
+) -> Option<CoarsePath> {
+    let n = audio.len();
+    let m = score.len();
+    if n == 0
+        || m == 0
+        || energies.len() != n
+        || attack_flags.len() != n
+        || score_onsets.len() != m
+    {
+        return None;
+    }
+    let na = n.div_ceil(COARSE_BLOCK);
+    let ns = m.div_ceil(COARSE_BLOCK);
+
+    let mut ca = vec![[0.0_f32; 12]; na];
+    let mut ca_energy = vec![0.0_f32; na];
+    let mut ca_attack = vec![false; na];
+    for b in 0..na {
+        let lo = b * COARSE_BLOCK;
+        let hi = (lo + COARSE_BLOCK).min(n);
+        let mut sum = [0.0_f32; 12];
+        let mut weight = 0.0_f32;
+        let mut energy_sum = 0.0_f32;
+        let mut attacked = false;
+        for i in lo..hi {
+            let w = energies[i].max(1e-3);
+            for k in 0..12 {
+                sum[k] += audio[i][k] * w;
+            }
+            weight += w;
+            energy_sum += energies[i];
+            if attack_flags[i] {
+                attacked = true;
+            }
+        }
+        if weight > 0.0 {
+            for value in &mut sum {
+                *value /= weight;
+            }
+        }
+        ca[b] = unit(&sum);
+        ca_energy[b] = energy_sum / (hi - lo) as f32;
+        ca_attack[b] = attacked;
+    }
+
+    let mut cs = vec![[0.0_f32; 12]; ns];
+    let mut cs_onset = vec![false; ns];
+    let mut cs_nonzero = vec![false; ns];
+    for b in 0..ns {
+        let lo = b * COARSE_BLOCK;
+        let hi = (lo + COARSE_BLOCK).min(m);
+        let mut sum = [0.0_f32; 12];
+        for j in lo..hi {
+            for k in 0..12 {
+                sum[k] += score[j][k];
+            }
+            if score_onsets[j] {
+                cs_onset[b] = true;
+            }
+        }
+        let u = unit(&sum);
+        if u.iter().any(|value| *value != 0.0) {
+            cs_nonzero[b] = true;
+        }
+        cs[b] = u;
+    }
+
+    let silent_floor = peak_block * COARSE_SILENT_FRACTION;
+    let silent: Vec<bool> = ca_energy.iter().map(|e| *e < silent_floor).collect();
+    let advance_cost = |i: usize, j: usize| -> f32 {
+        if silent[i] {
+            return if cs_nonzero[j] { 1.0 } else { 0.0 };
+        }
+        if !cs_nonzero[j] {
+            return 0.5;
+        }
+        let sum_s: f32 = cs[j].iter().map(|x| x.abs()).sum();
+        if sum_s <= 0.0 {
+            return 0.5;
+        }
+        let mut coverage = 0.0_f32;
+        for k in 0..12 {
+            let w = cs[j][k].abs() / sum_s;
+            coverage += w * (ca[i][k] / COARSE_PRESENCE_SATURATION).min(1.0);
+        }
+        let mut cost = 1.0 - coverage;
+        if cs_onset[j] && !ca_attack[i] {
+            cost += COARSE_ONSET_PENALTY;
+        }
+        cost
+    };
+    let hold_cost = |i: usize, j: usize| -> f32 {
+        if silent[i] {
+            if cs_onset[j] {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            let sum_s: f32 = cs[j].iter().map(|x| x.abs()).sum();
+            let mut cost = if sum_s <= 0.0 {
+                0.05
+            } else {
+                let mut coverage = 0.0_f32;
+                for k in 0..12 {
+                    let w = cs[j][k].abs() / sum_s;
+                    coverage += w * (ca[i][k] / COARSE_PRESENCE_SATURATION).min(1.0);
+                }
+                1.0 - coverage
+            };
+            if cs_onset[j] && !ca_attack[i] {
+                cost += COARSE_ONSET_PENALTY;
+            }
+            cost + COARSE_HOLD_PENALTY
+        }
+    };
+
+    const DIAG: u8 = 0;
+    const AUDIO2: u8 = 1;
+    const SCORE2: u8 = 2;
+    const HOLD: u8 = 3;
+    const START: u8 = 4;
+    let mut from = vec![255_u8; na * ns];
+    let mut row_m2 = vec![f32::INFINITY; ns];
+    let mut row_m1 = vec![f32::INFINITY; ns];
+    let mut row_cur = vec![f32::INFINITY; ns];
+    for i in 0..na {
+        row_cur.fill(f32::INFINITY);
+        for j in 0..ns {
+            let cost = advance_cost(i, j);
+            let idx = i * ns + j;
+            if i == 0 && j == 0 {
+                row_cur[0] = cost;
+                from[idx] = START;
+                continue;
+            }
+            let mut best = f32::INFINITY;
+            let mut dir = 255_u8;
+            if i >= 1 {
+                let v = row_m1[j];
+                if v.is_finite() {
+                    let cand = v + hold_cost(i, j);
+                    if cand < best {
+                        best = cand;
+                        dir = HOLD;
+                    }
+                }
+                if j >= 1 {
+                    let v = row_m1[j - 1];
+                    if v.is_finite() {
+                        let cand = v + cost;
+                        if cand < best {
+                            best = cand;
+                            dir = DIAG;
+                        }
+                    }
+                }
+                if j >= 2 {
+                    let v = row_m1[j - 2];
+                    if v.is_finite() {
+                        let cand = v + advance_cost(i, j - 1) + cost;
+                        if cand < best {
+                            best = cand;
+                            dir = SCORE2;
+                        }
+                    }
+                }
+            }
+            if i >= 2 && j >= 1 {
+                let v = row_m2[j - 1];
+                if v.is_finite() {
+                    let cand = v + advance_cost(i - 1, j) + cost;
+                    if cand < best {
+                        best = cand;
+                        dir = AUDIO2;
+                    }
+                }
+            }
+            if best.is_finite() {
+                row_cur[j] = best;
+                from[idx] = dir;
+            }
+        }
+        std::mem::swap(&mut row_m2, &mut row_m1);
+        std::mem::swap(&mut row_m1, &mut row_cur);
+    }
+    if !row_m1[ns - 1].is_finite() {
+        return None;
+    }
+
+    let mut path = Vec::with_capacity(na + ns);
+    let (mut i, mut j) = (na - 1, ns - 1);
+    loop {
+        path.push((i, j));
+        let dir = from[i * ns + j];
+        match dir {
+            START => break,
+            HOLD => {
+                if i == 0 {
+                    return None;
+                }
+                i -= 1;
+            }
+            DIAG => {
+                if i == 0 || j == 0 {
+                    return None;
+                }
+                i -= 1;
+                j -= 1;
+            }
+            AUDIO2 => {
+                if i < 2 || j == 0 {
+                    return None;
+                }
+                i -= 2;
+                j -= 1;
+            }
+            SCORE2 => {
+                if i == 0 || j < 2 {
+                    return None;
+                }
+                i -= 1;
+                j -= 2;
+            }
+            _ => return None,
+        }
+        if path.len() > na + ns + na {
+            return None;
+        }
+    }
+    path.reverse();
+    Some(CoarsePath { path, na, ns })
+}
+
+/// Converts a coarse block path into a per-audio-frame target score frame
+/// for the guided full-resolution DTW.
+fn coarse_targets(path: &[(usize, usize)], na: usize, ns: usize, n: usize, m: usize) -> Vec<f64> {
+    let mut map = vec![f64::NAN; na];
+    for &(ai, sj) in path {
+        if ai < na && sj < ns {
+            map[ai] = sj as f64;
+        }
+    }
+    let first = map.iter().position(|v| v.is_finite()).unwrap_or(0);
+    let first_value = map.get(first).copied().unwrap_or(0.0);
+    map[..first].fill(first_value);
+    let mut previous = first;
+    for k in first + 1..na {
+        if map[k].is_finite() {
+            if k > previous + 1 {
+                let a = map[previous];
+                let b = map[k];
+                for q in previous + 1..k {
+                    let t = (q - previous) as f64 / (k - previous) as f64;
+                    map[q] = a + (b - a) * t;
+                }
+            }
+            previous = k;
+        }
+    }
+    let last = map
+        .iter()
+        .rposition(|v| v.is_finite())
+        .unwrap_or(na.saturating_sub(1));
+    if let Some(last_value) = map.get(last).copied() {
+        map[last + 1..].fill(last_value);
+    }
+    for k in 1..na {
+        if map[k] < map[k - 1] {
+            map[k] = map[k - 1];
+        }
+    }
+    let block = COARSE_BLOCK as f64;
+    let mut targets = Vec::with_capacity(n);
+    for i in 0..n {
+        let pos = i as f64 / block;
+        let b0 = (pos.floor() as usize).min(na.saturating_sub(1));
+        let frac = pos - b0 as f64;
+        let s0 = map.get(b0).copied().unwrap_or(0.0) * block;
+        let s1 = if b0 + 1 < na {
+            map[b0 + 1] * block
+        } else {
+            m.saturating_sub(1) as f64
+        };
+        let target = s0 + (s1 - s0) * frac;
+        targets.push(target.clamp(0.0, m.saturating_sub(1) as f64));
+    }
+    if let Some(first) = targets.first_mut() {
+        *first = 0.0;
+    }
+    if let Some(last) = targets.last_mut() {
+        *last = m.saturating_sub(1) as f64;
+    }
+    for i in 1..n {
+        if targets[i] < targets[i - 1] {
+            targets[i] = targets[i - 1];
+        }
+    }
+    targets
+}
+
+/// Slope-constrained banded DTW inside a corridor around a target curve.
+///
+/// Steps are `(1,1)`, `(2,1)`, `(1,2)` plus the audio-advance/score-hold
+/// step `(1,0)` the old band lacked. Holds are what let one side stay put
+/// through a long pause or sustained chord without compressing the other
+/// side; the corridor around the coarse warp keeps the hold from being
+/// abused as a free stall. Returns `None` when the end corner is not
+/// reachable inside this band.
+fn run_dtw_guided(
+    audio: &[[f32; 12]],
+    score: &[[f32; 12]],
+    targets: &[f64],
+    band_half_width: usize,
+) -> Option<Warp> {
+    let n = audio.len();
+    let m = score.len();
+    if n == 0 || m == 0 || targets.len() != n {
+        return None;
+    }
+    let band = band_half_width.max(1);
+    let window = (2 * band + 1).min(m).max(1);
+    let mut centers = Vec::with_capacity(n);
+    let mut last_center = 0_usize;
+    for &target in targets {
+        let center = if m <= 1 {
+            0
+        } else {
+            target.round().clamp(0.0, (m - 1) as f64) as usize
+        };
+        let center = center.max(last_center).min(m - 1);
+        last_center = center;
+        centers.push(center);
+    }
+    let lo_of = |center: usize| center.saturating_sub(band);
+    let hi_of = |center: usize| (center + band).min(m - 1);
+
+    const DIAG: u8 = 0;
+    const AUDIO2: u8 = 1;
+    const SCORE2: u8 = 2;
+    const HOLD: u8 = 3;
+    const START: u8 = 4;
+    let mut from = vec![255_u8; n * window];
+    let mut row_m2 = vec![f32::INFINITY; window];
+    let mut row_m1 = vec![f32::INFINITY; window];
+    let mut row_cur = vec![f32::INFINITY; window];
+    let (mut lo_m2, mut hi_m2) = (0_usize, 0_usize);
+    let (mut lo_m1, mut hi_m1) = (0_usize, 0_usize);
+    for i in 0..n {
+        row_cur.fill(f32::INFINITY);
+        let center = centers[i];
+        let lo = lo_of(center);
+        let hi = hi_of(center);
+        for j in lo..=hi {
+            let cost = cosine_cost(&audio[i], &score[j]) as f32;
+            let rel = j - lo;
+            if i == 0 && j == 0 {
+                row_cur[rel] = cost;
+                from[i * window + rel] = START;
+                continue;
+            }
+            let mut best = f32::INFINITY;
+            let mut dir = 255_u8;
+            if i >= 1 {
+                if j >= lo_m1 && j <= hi_m1 {
+                    let v = row_m1[j - lo_m1];
+                    if v.is_finite() {
+                        let cand = v + cost + GUIDED_HOLD_PENALTY;
+                        if cand < best {
+                            best = cand;
+                            dir = HOLD;
+                        }
+                    }
+                }
+                if j >= 1 && j - 1 >= lo_m1 && j - 1 <= hi_m1 {
+                    let v = row_m1[j - 1 - lo_m1];
+                    if v.is_finite() {
+                        let cand = v + cost;
+                        if cand < best {
+                            best = cand;
+                            dir = DIAG;
+                        }
+                    }
+                }
+                if j >= 2 && j - 2 >= lo_m1 && j - 2 <= hi_m1 {
+                    let v = row_m1[j - 2 - lo_m1];
+                    if v.is_finite() {
+                        let cand = v + cost;
+                        if cand < best {
+                            best = cand;
+                            dir = SCORE2;
+                        }
+                    }
+                }
+            }
+            if i >= 2 && j >= 1 && j - 1 >= lo_m2 && j - 1 <= hi_m2 {
+                let v = row_m2[j - 1 - lo_m2];
+                if v.is_finite() {
+                    let cand = v + cost;
+                    if cand < best {
+                        best = cand;
+                        dir = AUDIO2;
+                    }
+                }
+            }
+            if best.is_finite() {
+                row_cur[rel] = best;
+                from[i * window + rel] = dir;
+            }
+        }
+        std::mem::swap(&mut row_m2, &mut row_m1);
+        lo_m2 = lo_m1;
+        hi_m2 = hi_m1;
+        std::mem::swap(&mut row_m1, &mut row_cur);
+        lo_m1 = lo;
+        hi_m1 = hi;
+    }
+    let last_lo = lo_of(centers[n - 1]);
+    let last_hi = hi_of(centers[n - 1]);
+    if m - 1 < last_lo || m - 1 > last_hi {
+        return None;
+    }
+    if !row_m1[m - 1 - last_lo].is_finite() {
+        return None;
+    }
+
+    let mut path = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (n - 1, m - 1);
+    let mut cost_sum = 0.0_f64;
+    loop {
+        let lo = lo_of(centers[i]);
+        if j < lo || j - lo >= window {
+            return None;
+        }
+        path.push((i, j));
+        cost_sum += cosine_cost(&audio[i], &score[j]);
+        let dir = from[i * window + (j - lo)];
+        if dir == START {
+            if i != 0 || j != 0 {
+                return None;
+            }
+            break;
+        }
+        match dir {
+            HOLD => {
+                if i == 0 {
+                    return None;
+                }
+                i -= 1;
+            }
+            DIAG => {
+                if i == 0 || j == 0 {
+                    return None;
+                }
+                i -= 1;
+                j -= 1;
+            }
+            SCORE2 => {
+                if i == 0 || j < 2 {
+                    return None;
+                }
+                i -= 1;
+                j -= 2;
+            }
+            AUDIO2 => {
+                if i < 2 || j == 0 {
+                    return None;
+                }
+                i -= 2;
+                j -= 1;
+            }
+            _ => return None,
+        }
+        if path.len() > n + m + 2 {
+            return None;
+        }
+    }
+    path.reverse();
+    let mean_cost = cost_sum / path.len().max(1) as f64;
+    Some(Warp {
+        warp: path,
+        mean_cost,
+    })
+}
+
+/// Coarse pass then guided full-resolution pass for one audio/score slice.
+fn align_frames_to_score(
+    audio: &[[f32; 12]],
+    energies: &[f32],
+    attack_flags: &[bool],
+    score: &[[f32; 12]],
+    score_onsets: &[bool],
+    peak_block: f32,
+    base_band: usize,
+) -> Option<Warp> {
+    let coarse = coarse_path(audio, energies, attack_flags, score, score_onsets, peak_block)?;
+    let targets = coarse_targets(&coarse.path, coarse.na, coarse.ns, audio.len(), score.len());
+    for multiplier in [1_usize, 2, 4] {
+        let band = base_band.max(1).saturating_mul(multiplier);
+        if let Some(warp) = run_dtw_guided(audio, score, &targets, band) {
+            return Some(warp);
+        }
+    }
+    None
+}
+
+/// Aligns movement groups into separate audio slices when the score has
+/// movement starts and the recording's pauses split it into compatible
+/// slices. Returns `None` when the metadata does not form a valid
+/// segmentation (the caller then uses the global coarse-to-fine path).
+#[allow(clippy::too_many_arguments)]
+fn try_segmented_warp(
+    audio: &[[f32; 12]],
+    energies: &[f32],
+    attack_frames: &[usize],
+    attack_flags: &[bool],
+    score: &[[f32; 12]],
+    score_onsets: &[bool],
+    hop: f64,
+    notes: &[NoteEvent],
+    movement_starts: &[f64],
+    peak_block: f32,
+    base_band: usize,
+) -> Option<WarpFit> {
+    let n = audio.len();
+    let m = score.len();
+    if n == 0 || m == 0 || movement_starts.len() < 2 || attack_frames.len() < 2 {
+        return None;
+    }
+    let first_note_start = notes
+        .iter()
+        .map(|note| note.start_time)
+        .fold(f64::INFINITY, f64::min);
+    let score_end_time = notes
+        .iter()
+        .map(|note| note.end_time)
+        .fold(0.0_f64, f64::max);
+    let mut starts: Vec<f64> = movement_starts
+        .iter()
+        .copied()
+        .filter(|t| t.is_finite() && *t >= first_note_start - 1e-6 && *t <= score_end_time + 1e-6)
+        .collect();
+    starts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut deduped: Vec<f64> = Vec::with_capacity(starts.len());
+    for start in starts {
+        if deduped
+            .last()
+            .is_none_or(|last: &f64| (start - *last).abs() > 1e-3)
+        {
+            deduped.push(start);
+        }
+    }
+    let mut starts = deduped;
+    if starts.is_empty() || starts[0] > first_note_start + 0.05 {
+        starts.insert(0, first_note_start);
+    }
+    if starts.len() < 2 {
+        return None;
+    }
+    let k = starts.len();
+
+    // Audio slices are separated by attack-free pauses long enough to be
+    // inter-movement breaks rather than within-phrase rests.
+    let pause_frames = (PAUSE_MIN_SECONDS / hop).ceil() as usize;
+    let mut cuts: Vec<usize> = Vec::new();
+    for pair in attack_frames.windows(2) {
+        let (prev, next) = (pair[0], pair[1]);
+        if next > prev && next - prev > pause_frames {
+            let cut = (prev + next) / 2;
+            if cut > 0 && cut < n {
+                cuts.push(cut);
+            }
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let initial_slices = cuts.len() + 1;
+
+    let movement_of = |time: f64| -> usize {
+        let position = starts.partition_point(|&start| start <= time + 1e-6);
+        position.saturating_sub(1).min(starts.len() - 1)
+    };
+    let note_movements: Vec<usize> = notes
+        .iter()
+        .map(|note| movement_of(note.start_time))
+        .collect();
+
+    let groups: Vec<(usize, usize)> = if initial_slices == k {
+        (0..k).map(|i| (i, i + 1)).collect()
+    } else if k > initial_slices {
+        // One or more movements share an audio slice (attacca). The
+        // global coarse warp locates each movement's body on the audio
+        // clock — even a boundary-stealing warp keeps the bulk of a
+        // movement in its true slice, so a median vote assigns groups
+        // without trusting the exact boundary note.
+        let coarse = coarse_path(audio, energies, attack_flags, score, score_onsets, peak_block)?;
+        let mut sums = vec![0.0_f64; coarse.ns];
+        let mut counts = vec![0_u32; coarse.ns];
+        for &(ai, sj) in &coarse.path {
+            if sj < coarse.ns {
+                sums[sj] += ai as f64;
+                counts[sj] += 1;
+            }
+        }
+        let mut s2a = vec![f64::NAN; coarse.ns];
+        for j in 0..coarse.ns {
+            if counts[j] > 0 {
+                s2a[j] = sums[j] / f64::from(counts[j]);
+            }
+        }
+        let first = s2a.iter().position(|v| v.is_finite()).unwrap_or(0);
+        let first_value = s2a.get(first).copied().unwrap_or(0.0);
+        s2a[..first].fill(first_value);
+        let mut previous = first;
+        for j in first + 1..coarse.ns {
+            if s2a[j].is_finite() {
+                if j > previous + 1 {
+                    let a = s2a[previous];
+                    let b = s2a[j];
+                    for q in previous + 1..j {
+                        let t = (q - previous) as f64 / (j - previous) as f64;
+                        s2a[q] = a + (b - a) * t;
+                    }
+                }
+                previous = j;
+            }
+        }
+        let last = s2a
+            .iter()
+            .rposition(|v| v.is_finite())
+            .unwrap_or(coarse.ns.saturating_sub(1));
+        if let Some(last_value) = s2a.get(last).copied() {
+            s2a[last + 1..].fill(last_value);
+        }
+        let block_seconds = COARSE_BLOCK as f64 * hop;
+        let mapped_time = |time: f64| -> f64 {
+            if coarse.ns == 0 {
+                return 0.0;
+            }
+            let x = time / block_seconds;
+            let j = (x.floor() as isize).clamp(0, coarse.ns as isize - 1) as usize;
+            let frac = (x - j as f64).clamp(0.0, 1.0);
+            let audio_block = if j + 1 < coarse.ns {
+                s2a[j] * (1.0 - frac) + s2a[j + 1] * frac
+            } else {
+                s2a[j]
+            };
+            audio_block * block_seconds
+        };
+        let mut medians = vec![0.0_f64; k];
+        for (mv, median) in medians.iter_mut().enumerate() {
+            let mut times: Vec<f64> = notes
+                .iter()
+                .zip(&note_movements)
+                .filter(|(_, &movement)| movement == mv)
+                .map(|(note, _)| mapped_time(note.start_time))
+                .collect();
+            if times.is_empty() {
+                return None;
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            *median = times[times.len() / 2];
+        }
+        // An attacca movement shares a slice with its neighbor when no
+        // long pause splits them. Some of those boundaries still have a
+        // short breath of silence (the medley's Ode to Joy → O Holy
+        // Night pause is ~2.6 s, under the long-pause threshold). Use
+        // the global coarse warp's boundary time to look for a quiet
+        // run inside that shared slice; if one exists, split there so
+        // each movement's first note still anchors to its own attack.
+        let quiet_threshold = peak_block * 0.004;
+        let min_run = (0.8 / hop).ceil() as usize;
+        let search_half = (2.5 / hop).round() as usize;
+        let mut extra_cuts = Vec::new();
+        for mv in 1..k {
+            let prev_slice = cuts
+                .partition_point(|&cut| cut as f64 * hop <= medians[mv - 1]);
+            let cur_slice = cuts.partition_point(|&cut| cut as f64 * hop <= medians[mv]);
+            if prev_slice != cur_slice {
+                continue;
+            }
+            let boundary_t = mapped_time(starts[mv]);
+            let center = ((boundary_t / hop).round().max(0.0) as usize).min(n - 1);
+            let lo = center.saturating_sub(search_half);
+            let hi = (center + search_half + 1).min(n);
+            let mut best: Option<(usize, usize)> = None;
+            let mut run_start: Option<usize> = None;
+            for frame in lo..=hi {
+                let quiet = frame < hi && energies[frame] < quiet_threshold;
+                match (quiet, run_start) {
+                    (true, None) => run_start = Some(frame),
+                    (false, Some(start)) => {
+                        if frame - start >= min_run
+                            && best.is_none_or(|(b0, b1)| frame - start > b1 - b0)
+                        {
+                            best = Some((start, frame));
+                        }
+                        run_start = None;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((start, end)) = best {
+                let cut = (start + end) / 2;
+                if cut > 0 && cut < n {
+                    extra_cuts.push(cut);
+                }
+            }
+        }
+        cuts.extend(extra_cuts);
+        cuts.sort_unstable();
+        cuts.dedup();
+        let slices = cuts.len() + 1;
+        let mut groups = Vec::with_capacity(slices);
+        let mut index = 0_usize;
+        for slice in 0..slices {
+            let begin = index;
+            while index < k {
+                let movement_slice = cuts
+                    .partition_point(|&cut| cut as f64 * hop <= medians[index])
+                    .min(slices - 1);
+                if movement_slice != slice {
+                    break;
+                }
+                index += 1;
+            }
+            if index == begin {
+                return None;
+            }
+            groups.push((begin, index));
+        }
+        if index != k {
+            return None;
+        }
+        groups
+    } else {
+        return None;
+    };
+    let slices = cuts.len() + 1;
+    if groups.len() != slices {
+        return None;
+    }
+
+    // Score-frame boundaries between groups.
+    let mut score_bounds = vec![0_usize; slices + 1];
+    score_bounds[0] = 0;
+    score_bounds[slices] = m;
+    for slice in 1..slices {
+        let movement = groups[slice].0;
+        let time = starts[movement];
+        let frame = ((time / hop).round().max(0.0) as usize).min(m.saturating_sub(1));
+        if frame <= score_bounds[slice - 1] || frame >= m {
+            return None;
+        }
+        score_bounds[slice] = frame;
+    }
+
+    // Audio-frame boundaries: cut midpoints (or the trimmed end).
+    let mut audio_bounds = vec![0_usize; slices + 1];
+    audio_bounds[slices] = n;
+    for (index, &cut) in cuts.iter().enumerate() {
+        if cut == 0 || cut >= n {
+            return None;
+        }
+        audio_bounds[index + 1] = cut;
+    }
+
+    let mut segments = Vec::with_capacity(slices);
+    let mut stitched = Vec::new();
+    let mut cost_sum = 0.0_f64;
+    let mut path_len = 0_usize;
+    for slice in 0..slices {
+        let score_start = score_bounds[slice];
+        let score_end = score_bounds[slice + 1];
+        if score_end <= score_start {
+            return None;
+        }
+        let local_len = score_end - score_start;
+        let bound_audio_start = audio_bounds[slice];
+        let bound_audio_end = audio_bounds[slice + 1];
+        let attack_index = attack_frames.partition_point(|&attack| attack < bound_audio_start);
+        let audio_start = *attack_frames.get(attack_index)?;
+        if audio_start >= bound_audio_end {
+            return None;
+        }
+        let audio_end = bound_audio_end;
+        let audio_slice = &audio[audio_start..audio_end];
+        let energy_slice = &energies[audio_start..audio_end];
+        let flags_slice = &attack_flags[audio_start..audio_end];
+        let score_slice = &score[score_start..score_end];
+        let (group_start, group_end) = groups[slice];
+        let mut local_onsets = vec![false; local_len];
+        for (note, &movement) in notes.iter().zip(&note_movements) {
+            if movement >= group_start && movement < group_end {
+                let frame = frame_of(note.start_time, hop, m);
+                let local = frame.saturating_sub(score_start).min(local_len - 1);
+                local_onsets[local] = true;
+            }
+        }
+        let local_warp = align_frames_to_score(
+            audio_slice,
+            energy_slice,
+            flags_slice,
+            score_slice,
+            &local_onsets,
+            peak_block,
+            base_band,
+        )?;
+        cost_sum += local_warp.mean_cost * local_warp.warp.len() as f64;
+        path_len += local_warp.warp.len();
+        let shifted: Vec<(usize, usize)> = local_warp
+            .warp
+            .iter()
+            .map(|&(frame, score_frame)| (audio_start + frame, score_frame))
+            .collect();
+        let map = build_note_map(&shifted, local_len, hop);
+        for &(frame, score_frame) in &local_warp.warp {
+            stitched.push((audio_start + frame, score_start + score_frame));
+        }
+        segments.push(SegmentMap {
+            score_start,
+            score_end,
+            map,
+            end_audio_time: audio_end as f64 * hop,
+        });
+    }
+    let mean_cost = if path_len > 0 {
+        cost_sum / path_len as f64
+    } else {
+        1.0
+    };
+    Some(WarpFit {
+        warp: stitched,
+        mean_cost,
+        segments: Some(segments),
+    })
 }
 
 /// Onset-level timing repair: line up the data between guaranteed
@@ -320,6 +1452,7 @@ fn refine_note_timing(
     energies: &[f32],
     hop: f64,
     smoothing_half_frames: usize,
+    score_segments: &[f64],
 ) -> usize {
     /// The first round runs on the raw warp, where competition noise
     /// is highest; later rounds run on a partly-repaired field and can
@@ -576,6 +1709,33 @@ fn refine_note_timing(
             if covered {
                 continue;
             }
+            let segment_of = |score_time: f64| -> usize {
+                if score_segments.len() < 2 {
+                    return 0;
+                }
+                let position = score_segments
+                    .partition_point(|&bound| bound <= score_time + hop * 0.5);
+                position
+                    .saturating_sub(1)
+                    .min(score_segments.len() - 2)
+            };
+            let next_group = groups.get(gi + 1);
+            // The un-printed-flourish rule is a within-movement rule.
+            // At a movement boundary the next group's "onset" is the
+            // next song (seconds away across a pause); the attacks
+            // between here and there include the next song's own
+            // strikes, and using the stretch's last attack would drag
+            // a skipped final chord across the pause onto the next
+            // movement's opening attack. Leave a segment's final group
+            // on its own stage-1 position instead.
+            if let Some(&(next_position, _, _)) = next_group {
+                let next_start = aligned[order[next_position]].score_start;
+                if segment_of(next_start) != segment_of(score_start) {
+                    continue;
+                }
+            } else {
+                continue;
+            }
             let next_onset = groups
                 .get(gi + 1)
                 .map(|(next_position, _, _)| aligned[order[*next_position]].audio_start)
@@ -598,7 +1758,13 @@ fn refine_note_timing(
             for member in 0..count {
                 let note = &mut aligned[order[first_position + member]];
                 note.audio_start += shift;
-                note.audio_end = (note.audio_end + shift).max(note.audio_start + 0.05);
+                // The handover lights when the flourish yields to the
+                // printed next note; its old window belonged to the
+                // earlier position, so do not carry that tail past the
+                // next onset (a parked light spilling seconds into the
+                // next measure reads as a held note that isn't there).
+                let shifted_end = (note.audio_end + shift).max(note.audio_start + 0.05);
+                note.audio_end = shifted_end.min(next_onset.max(note.audio_start + 0.05));
             }
         }
         // A matched onset can still be the run's transit, not the
@@ -622,7 +1788,16 @@ fn refine_note_timing(
             })
             .collect();
         for gi in 0..groups.len() {
-            let (first_position, count, _) = groups[gi];
+            let (first_position, count, score_start) = groups[gi];
+            // This pass repairs a *matched* onset that sat on a run's
+            // transit instead of its strike. Skipped groups have no
+            // matched attack and are already handled by the
+            // floating-light rule above; letting this pass move one
+            // onto a later attack stole a neighboring chord's strike
+            // and left the skipped note's own F-chord sustain dark.
+            if !matched.contains(&score_start.to_bits()) {
+                continue;
+            }
             let first_index = order[first_position];
             let onset = aligned[first_index].audio_start;
             let members: std::collections::HashSet<usize> = order
@@ -711,7 +1886,8 @@ fn refine_note_timing(
                 for member in 0..count {
                     let note = &mut aligned[order[first_position + member]];
                     note.audio_start += shift;
-                    note.audio_end = (note.audio_end + shift).max(note.audio_start + 0.05);
+                    let shifted_end = (note.audio_end + shift).max(note.audio_start + 0.05);
+                    note.audio_end = shifted_end.min(next_onset.max(note.audio_start + 0.05));
                 }
                 continue;
             }
@@ -772,7 +1948,8 @@ fn refine_note_timing(
                 for member in 0..count {
                     let note = &mut aligned[order[first_position + member]];
                     note.audio_start += shift;
-                    note.audio_end = (note.audio_end + shift).max(note.audio_start + 0.05);
+                    let shifted_end = (note.audio_end + shift).max(note.audio_start + 0.05);
+                    note.audio_end = shifted_end.min(next_onset.max(note.audio_start + 0.05));
                 }
             }
         }
@@ -833,6 +2010,7 @@ fn heal_collapsed_windows(
     score_to_audio: &[f64],
     hop: f64,
     audio_duration: f64,
+    segment_bounds: &[usize],
 ) -> usize {
     /// A window must be collapsed below this fraction of its expected
     /// duration to heal — healthy short notes (staccato, repeated
@@ -855,17 +2033,35 @@ fn heal_collapsed_windows(
     // happen — the warp is slope-constrained — so this is paranoia).
     let score_duration = score_to_audio.len() as f64 * hop;
     let global_slope = (audio_duration / score_duration).max(0.01);
+    // `score_to_audio` jumps at every inter-movement pause (the exported
+    // map carries the next movement's start for the boundary frame), so
+    // a slope window must never straddle a segment boundary or a one-
+    // second note at a movement end looks like a 6 s/s teleport and gets
+    // its light stretched through the pause. Clamp the window's sampled
+    // frames to the score segment that owns the note.
     let local_slope = |score_time: f64| -> f64 {
+        let (seg_lo, seg_hi) = if segment_bounds.len() >= 2 {
+            let index = segment_bounds
+                .partition_point(|&bound| bound as f64 * hop <= score_time + 1e-9)
+                .saturating_sub(1)
+                .min(segment_bounds.len() - 2);
+            let lo = segment_bounds[index];
+            let hi = segment_bounds[index + 1].saturating_sub(1).max(lo);
+            (lo, hi)
+        } else {
+            (0, score_to_audio.len().saturating_sub(1))
+        };
         for &half in &SLOPE_HALF_WIDTHS {
             let (a, b) = (score_time - half, score_time + half);
-            let (fa, fb) = (
-                frame_of(a.max(0.0), hop, score_to_audio.len()),
-                frame_of(b, hop, score_to_audio.len()),
-            );
+            let fa = frame_of(a.max(0.0), hop, score_to_audio.len()).clamp(seg_lo, seg_hi);
+            let fb = frame_of(b, hop, score_to_audio.len()).clamp(seg_lo, seg_hi);
             if fb > fa {
-                let slope = (score_to_audio[fb] - score_to_audio[fa]) / (b - a);
-                if slope > MIN_SLOPE {
-                    return slope;
+                let span = (fb - fa) as f64 * hop;
+                if span > 0.0 {
+                    let slope = (score_to_audio[fb] - score_to_audio[fa]) / span;
+                    if slope > MIN_SLOPE {
+                        return slope;
+                    }
                 }
             }
         }
@@ -889,6 +2085,31 @@ fn heal_collapsed_windows(
             next_attack[i] = Some(aligned[j].audio_start);
         }
     }
+    // A note whose printed end lands at or before the next score group's
+    // onset must stay dark once that group sounds — a treble chord's last
+    // member has no later note in its own track, so the same-track clamp
+    // alone let a collapsed-duration estimate hold it across the next
+    // chord for seconds.
+    let mut next_group_onset = vec![None; aligned.len()];
+    let mut group_start = 0usize;
+    while group_start < order.len() {
+        let mut group_end = group_start + 1;
+        while group_end < order.len()
+            && aligned[order[group_end]].score_start == aligned[order[group_start]].score_start
+        {
+            group_end += 1;
+        }
+        if group_end < order.len() {
+            let next_score = aligned[order[group_end]].score_start;
+            let next_audio = aligned[order[group_end]].audio_start;
+            for &index in &order[group_start..group_end] {
+                if aligned[index].score_end <= next_score + 1e-6 {
+                    next_group_onset[index] = Some(next_audio);
+                }
+            }
+        }
+        group_start = group_end;
+    }
 
     let mut healed = 0_usize;
     for index in 0..aligned.len() {
@@ -905,12 +2126,14 @@ fn heal_collapsed_windows(
         if window >= expected * COLLAPSED_FRACTION {
             continue;
         }
+        let next_onset_limit = next_group_onset[index].unwrap_or(f64::INFINITY);
         let healed_end = (note.audio_start + expected)
             .min(
                 next_attack[index]
                     .unwrap_or(audio_duration)
                     .max(note.audio_start),
             )
+            .min(next_onset_limit.max(note.audio_start))
             .min(audio_duration.max(note.audio_start));
         if healed_end > note.audio_end {
             aligned[index].audio_end = healed_end;
@@ -1036,6 +2259,11 @@ fn competition_knots(
     // sustain after it — occupancy alone prefers sustains, which is
     // how onsets "locked" just past their attacks.
     let flux = chroma_flux(audio_frames);
+    let flux_median = {
+        let mut sorted = flux.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        sorted[sorted.len() / 2]
+    };
     let score_at = |start: f64, onset: usize| -> f64 {
         let (base_t, next_t) = slices[onset];
         let len = frame_of(next_t).saturating_sub(frame_of(base_t)).max(1);
@@ -1046,7 +2274,7 @@ fn competition_knots(
             .map(|k| cos(&audio[f0 + k], &synth[synth_f0 + k]))
             .sum::<f64>()
             / window as f64;
-        content + ATTACK_WEIGHT * attack_bonus(&flux, f0)
+        content + ATTACK_WEIGHT * attack_bonus(&flux, flux_median, f0)
     };
 
     let shifts: Vec<f64> = (-SHIFT_REACH..=SHIFT_REACH)
@@ -1209,7 +2437,7 @@ fn competition_knots(
             continue;
         }
         let (t0, _) = slices[k];
-        let on_attack = attack_bonus(&flux, frame_of(t0)) >= LOCK_BONUS_MIN;
+        let on_attack = attack_bonus(&flux, flux_median, frame_of(t0)) >= LOCK_BONUS_MIN;
         if base >= fit_min && margin >= -LOCK_EPS && on_attack {
             knots.push((members[0], *score_start, 0.0, base));
         } else if base - margin >= fit_min && margin <= -misalign_margin && delta.abs() <= boundary
@@ -1252,10 +2480,7 @@ pub fn chroma_flux(audio_frames: &[[f32; 12]]) -> Vec<f64> {
 /// window — an attack spans several frames of decay and onset starts
 /// quantize to ±2 frames, so a one-step shift (4 frames) must not
 /// change the bonus; only real displacement (≥ 0.2 s) should.
-fn attack_bonus(flux: &[f64], frame: usize) -> f64 {
-    let mut sorted = flux.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let median = sorted[sorted.len() / 2];
+fn attack_bonus(flux: &[f64], median: f64, frame: usize) -> f64 {
     if median <= 0.0 {
         return 0.0;
     }
@@ -1370,48 +2595,111 @@ pub fn audio_attacks(audio_frames: &[[f32; 12]], energies: &[f32], hop: f64) -> 
     // previous section. Energy flux hears the STRIKES: the log of the
     // frame's pitched salience spikes on every re-attack however
     // pitch-static it is. Peak-pick both and keep the union.
-    let energy_flux: Vec<f64> = {
-        let mut logs = Vec::with_capacity(energies.len());
-        for &energy in energies {
-            logs.push((f64::from(energy) + 1e-6).ln());
-        }
-        let mut flux = vec![0.0; logs.len()];
-        for f in 1..logs.len() {
-            flux[f] = (logs[f] - logs[f - 1]).max(0.0);
-        }
-        flux
+    //
+    // Both detectors need the salience gate: a normalized chroma frame
+    // of room noise or a decaying tail still has a full-energy-looking
+    // direction, so un-gated chroma-flux peaks pepper silences and
+    // chord decay with phantom "attacks" every few hops. Stage 2 would
+    // then snap accurate onsets onto those phantoms (the first note of
+    // a movement could jump 0.3 s early into the pause). A peak is an
+    // attack only where the recording is actually sounding after it;
+    // a strong rise may lead into a soft note, a normal rise needs real
+    // audible energy.
+    let has_energy = energies.len() == audio_frames.len();
+    let peak_energy = if has_energy {
+        energies.iter().copied().fold(0.0_f32, f32::max)
+    } else {
+        0.0
     };
-    let energy_peaks = pick_flux_peaks(&energy_flux);
-    let chroma_peaks = pick_flux_peaks(&chroma_flux(audio_frames));
-    // Union, dropping an energy peak that sits inside a chroma peak's
-    // ±2-frame smear (one attack picked by both).
-    let mut merged: Vec<f64> = Vec::new();
-    for peak in chroma_peaks
-        .into_iter()
-        .chain(energy_peaks)
-        .map(|frame: usize| frame as f64 * hop)
-    {
-        if merged
-            .last()
-            .is_some_and(|last: &f64| peak - last <= 2.0 * hop)
-        {
-            continue;
+    let energy_peaks = if has_energy {
+        coarse_attack_frames(energies, peak_energy)
+    } else {
+        Vec::new()
+    };
+    let mut chroma_peaks = pick_flux_peaks(&chroma_flux(audio_frames), 0.0);
+    if has_energy && peak_energy > 0.0 {
+        let logs: Vec<f64> = energies
+            .iter()
+            .map(|energy| (f64::from(*energy) + 1e-6).ln())
+            .collect();
+        let mut rise = vec![0.0_f64; logs.len()];
+        for f in 1..logs.len() {
+            rise[f] = (logs[f] - logs[f - 1]).max(0.0);
         }
-        merged.push(peak);
+        let mut smooth = vec![0.0_f64; rise.len()];
+        for i in 0..rise.len() {
+            let lo = i.saturating_sub(2);
+            let hi = (i + 2).min(rise.len() - 1);
+            smooth[i] = rise[lo..=hi].iter().sum::<f64>() / (hi - lo + 1) as f64;
+        }
+        let loud_floor = f64::from(peak_energy) * 0.02;
+        let soft_floor = f64::from(peak_energy) * 0.004;
+        chroma_peaks.retain(|&frame| {
+            let future = energies[frame..(frame + 10).min(energies.len())]
+                .iter()
+                .copied()
+                .fold(0.0_f32, f32::max);
+            let future = f64::from(future);
+            future >= loud_floor || (smooth[frame] >= 0.25 && future >= soft_floor)
+        });
+        // A strike's chroma flux oscillates over its transient for
+        // several hops, so the chroma detector emits a burst of local
+        // maxima around one attack. Once the energy detector has the
+        // strike, keep its sharper peak and drop chroma duplicates in
+        // its neighborhood; chroma-only peaks farther away still cover
+        // legato pitch changes with no salience spike.
+        const CHROMA_DEDUP_FRAMES: usize = 16;
+        chroma_peaks.retain(|&frame| {
+            let position = energy_peaks.partition_point(|&peak| peak <= frame);
+            let near = |other: usize| other.abs_diff(frame) <= CHROMA_DEDUP_FRAMES;
+            let before = position > 0 && near(energy_peaks[position - 1]);
+            let after = position < energy_peaks.len() && near(energy_peaks[position]);
+            !(before || after)
+        });
     }
-    merged
+    // Union of two sorted frame lists, dropping a peak that sits inside
+    // the previous kept peak's ±2-frame smear (one attack picked by both
+    // detectors). Keeping the lists interleaved matters: an earlier
+    // chain(chroma, energy) put every energy peak after the last chroma
+    // peak, so the merge dropped most energy-only attacks and handed the
+    // stage-2 assignment an out-of-order attack list.
+    let mut merged_frames: Vec<usize> = Vec::new();
+    let (mut ci, mut ei) = (0_usize, 0_usize);
+    while ci < chroma_peaks.len() || ei < energy_peaks.len() {
+        let next = if ei >= energy_peaks.len()
+            || (ci < chroma_peaks.len() && chroma_peaks[ci] <= energy_peaks[ei])
+        {
+            let value = chroma_peaks[ci];
+            ci += 1;
+            value
+        } else {
+            let value = energy_peaks[ei];
+            ei += 1;
+            value
+        };
+        if merged_frames
+            .last()
+            .is_none_or(|&last: &usize| next - last > 2)
+        {
+            merged_frames.push(next);
+        }
+    }
+    merged_frames
+        .into_iter()
+        .map(|frame| frame as f64 * hop)
+        .collect()
 }
 
 /// Flux peak-picking shared by the chroma and energy attack detectors:
 /// local maxima over ±2 frames above 1.5× the median, merged within
 /// two frames (one attack smears across frames).
-fn pick_flux_peaks(flux: &[f64]) -> Vec<usize> {
+fn pick_flux_peaks(flux: &[f64], absolute_floor: f64) -> Vec<usize> {
     if flux.len() < 8 {
         return Vec::new();
     }
     let mut sorted: Vec<f64> = flux.to_vec();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let floor = sorted[sorted.len() / 2] * 1.5;
+    let floor = (sorted[sorted.len() / 2] * 1.5).max(absolute_floor);
     let mut peaks: Vec<usize> = Vec::new();
     // From f=1: the piece's first onset is the flux spike at frame 1
     // (frame 0 is silent by construction) — starting later would drop
@@ -1481,7 +2769,7 @@ fn assign_onsets_to_attacks(
     const RESCUE_DEVIATION_COST: f64 = 0.2;
     /// Per second of deviation from the current position: moving onto
     /// the "wrong" nearby attack must cost more than staying.
-    const DEVIATION_COST: f64 = 0.6;
+    const DEVIATION_COST: f64 = 1.5;
     /// A match must beat skipping by this much presence fit (same
     /// scale as the stage-1 fit floor).
     const MATCH_FLOOR: f64 = 0.35;
@@ -1518,8 +2806,14 @@ fn assign_onsets_to_attacks(
     // maximum over ±2 frames (starts quantize, and a chord's leading
     // edge spans several).
     let pc_presence = |pc: usize, attack_frame: usize| -> f64 {
+        // A centered chroma window only starts to show a struck chord's
+        // upper/lower members over the next few hops; ±2 frames around
+        // the attack peak is often still pre-onset or only the first
+        // partial. Check a short post-attack window (≈0.09 s) so a
+        // genuinely sounding chord member is not declared absent merely
+        // because the peak frame preceded its spectral build-up.
         let lo = attack_frame.saturating_sub(2);
-        let hi = (attack_frame + 2).min(total - 1);
+        let hi = (attack_frame + 8).min(total - 1);
         (lo..=hi)
             .map(|f| f64::from(audio[f][pc]))
             .fold(f64::MIN, f64::max)
@@ -1597,8 +2891,23 @@ fn assign_onsets_to_attacks(
         let start = aligned[groups[g].1[0]].audio_start;
         let pcs = &group_pcs[g];
         let voiced = |attack_frame: usize| -> bool {
-            pcs.iter()
-                .all(|&pc| pc_presence(pc, attack_frame) >= ABSENT_FLOOR)
+            if pcs.len() >= 3 {
+                // In a larger chord one printed member can be masked
+                // under the mix or omitted by the arrangement (the
+                // medley's Ode to Joy opening sounds G+D while the
+                // print also carries B); requiring every member would
+                // declare the true attack unvoiced and rescue the chord
+                // late onto the next note. Allow one missing class once
+                // the chord has at least three.
+                let present = pcs
+                    .iter()
+                    .filter(|&&pc| pc_presence(pc, attack_frame) >= ABSENT_FLOOR)
+                    .count();
+                present + 1 >= pcs.len()
+            } else {
+                pcs.iter()
+                    .all(|&pc| pc_presence(pc, attack_frame) >= ABSENT_FLOOR)
+            }
         };
         // Matches: candidate attacks within reach, keeping order
         // (attack ceiling ≥ previous usage — the prefix lookup by
@@ -2385,7 +3694,7 @@ mod tests {
             // A short healthy staccato note — must stay.
             note(0, 14.2, 14.4, 20.6, 20.8),
         ];
-        let healed = heal_collapsed_windows(&mut aligned, &score_to_audio, hop, 25.0);
+        let healed = heal_collapsed_windows(&mut aligned, &score_to_audio, hop, 25.0, &[]);
         assert_eq!(healed, 3, "the three collapsed windows heal");
         // Track 0: slope at 10.75 read at half-width 0.5 is flat; at
         // 1.0 map(9.75..11.75) = 15.6..17.0 → slope 0.7 → expected
@@ -2615,6 +3924,7 @@ mod tests {
             &chroma.energies,
             chroma.hop_time,
             1,
+            &[],
         );
         assert!(
             anchors >= 4,
@@ -2702,6 +4012,7 @@ mod tests {
             &chroma.energies,
             chroma.hop_time,
             1,
+            &[],
         );
         for (note, &was) in aligned.iter().zip(&before) {
             assert!(

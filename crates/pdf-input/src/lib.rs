@@ -219,6 +219,39 @@ pub struct TranscribedScore {
     pub staves_per_system: usize,
 }
 
+impl TranscribedScore {
+    /// Score-clock times where titled movements/songs begin: the first
+    /// printed note on each page that carries a title above its first
+    /// system. Pages with titles but no staff content (cover, copyright,
+    /// ending note) are skipped. Sorted and deduplicated.
+    pub fn movement_starts(&self) -> Vec<f64> {
+        let mut starts: Vec<f64> = self
+            .pages
+            .iter()
+            .filter(|page| page.title.is_some())
+            .filter_map(|page| {
+                page.notes
+                    .iter()
+                    .map(|note| note.start_time)
+                    .fold(None, |minimum: Option<f64>, time| {
+                        Some(minimum.map_or(time, |current| current.min(time)))
+                    })
+            })
+            .collect();
+        starts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut deduped: Vec<f64> = Vec::with_capacity(starts.len());
+        for start in starts {
+            if deduped
+                .last()
+                .is_none_or(|last: &f64| (start - *last).abs() > 1e-3)
+            {
+                deduped.push(start);
+            }
+        }
+        deduped
+    }
+}
+
 /// Transcribes the whole PDF: render → OMR per page → MusicXML → notes,
 /// merged sequentially in page order. See the crate docs for the
 /// runtime-optional dependency model.
@@ -276,6 +309,25 @@ pub fn transcribe_score(
     transcribe_score_with_progress(pdf_path, options, &mut |_| {})
 }
 
+
+fn decode_page_image(
+    image_path: &Path,
+    page: usize,
+    collect_images: bool,
+) -> Result<Option<PageImage>, PdfInputError> {
+    if !collect_images {
+        return Ok(None);
+    }
+    let decoded = image::open(image_path)
+        .map_err(|error| PdfInputError::Image(format!("can't decode page {}: {error}", page + 1)))?;
+    let rgba = decoded.to_rgba8();
+    Ok(Some(PageImage {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw(),
+    }))
+}
+
 /// The pipeline proper, against a caller-provided scratch directory so
 /// tests can inspect the intermediates. `collect_images` decides whether
 /// page pixels are kept in the result (see [`transcribe_score`]).
@@ -295,13 +347,12 @@ fn transcribe_with_scratch(
     } else {
         Vec::new()
     };
-    // Song titles mark movement starts; only the full transcript needs
-    // them (the strip keeps those pages' clef/time headers).
-    let titles: Vec<Option<String>> = if collect_images {
-        pdf::page_titles(pdf_path, options.dpi).unwrap_or_else(|_| vec![None; images.len()])
-    } else {
-        Vec::new()
-    };
+    // Song titles mark movement starts; the strip keeps those pages'
+    // clef/time headers, and the multi-page repeat expansion resets its
+    // repeat section at each title boundary (a backward repeat on a
+    // continuation page jumps back to the song's start, not the page's).
+    let titles: Vec<Option<String>> =
+        pdf::page_titles(pdf_path, options.dpi).unwrap_or_else(|_| vec![None; images.len()]);
 
     // The per-page cache directory for this exact PDF at this exact DPI.
     let cache_dir = options
@@ -309,18 +360,16 @@ fn transcribe_with_scratch(
         .as_ref()
         .map(|dir| dir.join(cache_key_for(pdf_path, options.dpi, &options.omr)));
 
-    // Notes and their sheet metas move as one list — every sort below
-    // must sort the pairs, or the sidecar desyncs from its notes.
-    let mut merged: Vec<(NoteEvent, SheetNoteMeta)> = Vec::new();
-    let mut pages: Vec<PageTranscription> = Vec::with_capacity(images.len());
-    let mut measures: Vec<MeasureSpan> = Vec::new();
-    // Where the next page's timeline begins: the previous page's last end.
-    let mut page_offset = 0.0_f64;
-    // Measures renumber across pages (pages restart at 0).
-    let mut measure_offset = 0_u32;
+    // First pass: transcribe every page into written (unexpanded)
+    // material, reporting progress in page order. Repeat expansion is
+    // deferred until all pages are parsed so a repeat section spanning a
+    // page turn (forward sign on one page, backward sign on the next;
+    // or a backward sign jumping to the movement's start) replays the
+    // right measures instead of only the current page's.
+    let mut written_pages: Vec<Option<musicxml::WrittenPage>> =
+        Vec::with_capacity(images.len());
     // Staves per system: the widest declaration across pages.
     let mut staves_per_system = 1_usize;
-
     for (page, image_path) in images.iter().enumerate() {
         // oemer assumes every page carries staff lines and crashes in
         // its own postprocessing when none are found — a `max()` over
@@ -377,7 +426,7 @@ fn transcribe_with_scratch(
 
         // Staff-less pages transcribe to nothing: no notes, no sheet
         // metas, no measures — the timeline simply doesn't advance.
-        let (mut page_notes, mut page_sheet, mut page_measures, page_length) = match xml_path {
+        let written = match xml_path {
             Some(xml_path) => {
                 let xml = std::fs::read_to_string(&xml_path).map_err(|error| {
                     PdfInputError::OmerFailed {
@@ -385,73 +434,225 @@ fn transcribe_with_scratch(
                         message: format!("can't read oemer output {}: {error}", xml_path.display()),
                     }
                 })?;
-
-                let parsed = musicxml::parse_musicxml(&xml)?;
-
-                staves_per_system = staves_per_system.max(parsed.staves);
-                // The page's own length, in its local times — captured
-                // before the page's notes are shifted, or the offset
-                // compounds into itself and every following page's
-                // timeline inflates.
-                let page_length = parsed
-                    .notes
-                    .iter()
-                    .map(|note| note.end_time)
-                    .fold(0.0_f64, f64::max);
-                (parsed.notes, parsed.sheet, parsed.measures, page_length)
+                let written = musicxml::parse_musicxml_written(&xml)?;
+                staves_per_system = staves_per_system.max(written.staves);
+                Some(written)
             }
-            None => (Vec::new(), Vec::new(), Vec::new(), 0.0),
+            None => None,
         };
+        written_pages.push(written);
+    }
 
-        for (note, meta) in page_notes.iter_mut().zip(&mut page_sheet) {
-            note.start_time += page_offset;
-            note.end_time += page_offset;
-            meta.page = page as u16;
+    // Notes and their sheet metas move as one list — every sort below
+    // must sort the pairs, or the sidecar desyncs from its notes.
+    let mut merged: Vec<(NoteEvent, SheetNoteMeta)> = Vec::new();
+    let mut pages: Vec<PageTranscription> = Vec::with_capacity(images.len());
+    let mut measures: Vec<MeasureSpan> = Vec::new();
+    // Where the next movement's timeline begins.
+    let mut page_offset = 0.0_f64;
+    // Played measure ids are global and ascend in played order.
+    let mut measure_offset = 0_u32;
+
+    // A titled page starts a new movement; repeat expansion never loops
+    // across a title, so a backward repeat on a continuation page with
+    // no forward sign on that page returns to the movement's first page.
+    let mut movements: Vec<(usize, usize)> = Vec::new();
+    let mut movement_start = 0usize;
+    for page in 1..images.len() {
+        if titles.get(page).and_then(|title| title.as_ref()).is_some() {
+            movements.push((movement_start, page));
+            movement_start = page;
         }
+    }
+    if movement_start < images.len() {
+        movements.push((movement_start, images.len()));
+    }
 
-        // Played occurrences number sequentially in played order (the
-        // expansion lists a written measure once per pass, each with
-        // its own played window) — the strip's runs and boxes then
-        // stay time-ordered, which the scroll map needs. Notes map
-        // back through their written page-local id, which lands them
-        // on the first occurrence's printed columns — the same ink
-        // every pass prints.
-        for (index, span) in page_measures.iter().enumerate() {
-            let global = MeasureSpan {
-                measure: measure_offset + index as u32,
-                start_time: span.start_time + page_offset,
-                duration: span.duration,
-                length_q: span.length_q,
+    for (range_start, range_end) in movements {
+        // Concatenate this movement's written measures/repeats across
+        // its pages and expand once, so repeats can cross page turns.
+        let mut concat_repeats: Vec<musicxml::MeasureRepeat> = Vec::new();
+        let mut measure_refs: Vec<(usize, usize)> = Vec::new();
+        let mut page_base: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
+        for page in range_start..range_end {
+            let Some(written) = written_pages[page].as_ref() else {
+                continue;
             };
-            measures.push(global);
+            page_base.insert(page, concat_repeats.len());
+            let count = written.measures.len().min(written.repeats.len());
+            for index in 0..count {
+                concat_repeats.push(written.repeats[index].clone());
+                measure_refs.push((page, index));
+            }
         }
-        measure_offset += page_measures.len() as u32;
+        let played_global = musicxml::build_played_sequence(&concat_repeats);
+        let mut played_per_page: Vec<usize> = Vec::new();
+        for page in range_start..range_end {
+            let Some(written) = written_pages[page].as_ref() else {
+                continue;
+            };
+            let Some(&base) = page_base.get(&page) else {
+                continue;
+            };
+            for local in musicxml::build_played_sequence(&written.repeats) {
+                played_per_page.push(base + local);
+            }
+        }
+        let cross_page = played_global != played_per_page;
 
-        let image = if collect_images {
-            let decoded = image::open(image_path).map_err(|error| {
-                PdfInputError::Image(format!("can't decode page {}: {error}", page + 1))
-            })?;
-            let rgba = decoded.to_rgba8();
-            Some(PageImage {
-                width: rgba.width(),
-                height: rgba.height(),
-                rgba: rgba.into_raw(),
-            })
-        } else {
-            None
-        };
+        if !cross_page {
+            for page in range_start..range_end {
+                let (mut page_notes, mut page_sheet, page_measures, page_length) =
+                    match written_pages[page].take() {
+                        Some(written) => {
+                            let parsed = musicxml::expand_written_page(&written);
+                            let page_length = parsed
+                                .notes
+                                .iter()
+                                .map(|note| note.end_time)
+                                .fold(0.0_f64, f64::max);
+                            (parsed.notes, parsed.sheet, parsed.measures, page_length)
+                        }
+                        None => (Vec::new(), Vec::new(), Vec::new(), 0.0),
+                    };
 
-        merged.extend(page_notes.iter().cloned().zip(page_sheet.iter().copied()));
-        pages.push(PageTranscription {
-            image,
-            notes: page_notes,
-            sheet: page_sheet,
-            measures: page_measures,
-            glyphs: glyphs.get(page).cloned().unwrap_or_default(),
-            title: titles.get(page).cloned().flatten(),
-        });
+                for (note, meta) in page_notes.iter_mut().zip(&mut page_sheet) {
+                    note.start_time += page_offset;
+                    note.end_time += page_offset;
+                    meta.page = page as u16;
+                }
 
-        page_offset += page_length;
+                // Played occurrences number sequentially in played order
+                // (the expansion lists a written measure once per pass,
+                // each with its own played window) — the strip's runs and
+                // boxes then stay time-ordered, which the scroll map needs.
+                // Notes map back through their written page-local id, which
+                // lands them on the first occurrence's printed columns — the
+                // same ink every pass prints.
+                for (index, span) in page_measures.iter().enumerate() {
+                    let global = MeasureSpan {
+                        measure: measure_offset + index as u32,
+                        start_time: span.start_time + page_offset,
+                        duration: span.duration,
+                        length_q: span.length_q,
+                    };
+                    measures.push(global);
+                }
+                measure_offset += page_measures.len() as u32;
+
+                let image = decode_page_image(&images[page], page, collect_images)?;
+
+                merged.extend(page_notes.iter().cloned().zip(page_sheet.iter().copied()));
+                pages.push(PageTranscription {
+                    image,
+                    notes: page_notes,
+                    sheet: page_sheet,
+                    measures: page_measures,
+                    glyphs: glyphs.get(page).cloned().unwrap_or_default(),
+                    title: titles.get(page).cloned().flatten(),
+                });
+
+                page_offset += page_length;
+            }
+            continue;
+        }
+
+        // Cross-page repeat: replay the expanded movement timeline across
+        // its pages. Each printed page still owns its occurrences for the
+        // strip geometry, but their global measure ids follow played order.
+        let page_count = range_end - range_start;
+        let mut page_notes_sheet: Vec<Vec<(NoteEvent, SheetNoteMeta)>> =
+            (0..page_count).map(|_| Vec::new()).collect();
+        let mut page_local_measures: Vec<Vec<MeasureSpan>> =
+            (0..page_count).map(|_| Vec::new()).collect();
+        let mut page_global_measures: Vec<Vec<MeasureSpan>> =
+            (0..page_count).map(|_| Vec::new()).collect();
+        let mut notes_by_measure: Vec<std::collections::HashMap<u32, Vec<usize>>> = (0..page_count)
+            .map(|_| std::collections::HashMap::new())
+            .collect();
+        for page in range_start..range_end {
+            let slot = page - range_start;
+            let Some(written) = written_pages[page].as_ref() else {
+                continue;
+            };
+            for (index, meta) in written.sheet.iter().enumerate() {
+                notes_by_measure[slot]
+                    .entry(meta.measure)
+                    .or_default()
+                    .push(index);
+            }
+        }
+
+        let movement_offset = page_offset;
+        let mut cursor = movement_offset;
+        let mut global_measure = measure_offset;
+        let mut notes_end = movement_offset;
+        for &written_global in &played_global {
+            let Some(&(page, local)) = measure_refs.get(written_global) else {
+                continue;
+            };
+            let slot = page - range_start;
+            let Some(written) = written_pages[page].as_ref() else {
+                continue;
+            };
+            let Some(measure) = written.measures.get(local) else {
+                continue;
+            };
+            let shift = cursor - measure.start_time;
+            if let Some(indexes) = notes_by_measure[slot].get(&measure.measure) {
+                for &index in indexes {
+                    let mut note = written.notes[index].clone();
+                    note.start_time += shift;
+                    note.end_time += shift;
+                    notes_end = notes_end.max(note.end_time);
+                    let mut meta = written.sheet[index];
+                    meta.page = page as u16;
+                    page_notes_sheet[slot].push((note.clone(), meta));
+                    merged.push((note, meta));
+                }
+            }
+            page_local_measures[slot].push(MeasureSpan {
+                measure: measure.measure,
+                start_time: cursor - movement_offset,
+                duration: measure.duration,
+                length_q: measure.length_q,
+            });
+            page_global_measures[slot].push(MeasureSpan {
+                measure: global_measure,
+                start_time: cursor,
+                duration: measure.duration,
+                length_q: measure.length_q,
+            });
+            global_measure += 1;
+            cursor += measure.duration;
+        }
+
+        for page in range_start..range_end {
+            let slot = page - range_start;
+            let mut pairs = std::mem::take(&mut page_notes_sheet[slot]);
+            pairs.sort_by(|(a, _), (b, _)| {
+                a.start_time
+                    .partial_cmp(&b.start_time)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.pitch.cmp(&b.pitch))
+                    .then(a.track.cmp(&b.track))
+            });
+            let page_notes: Vec<NoteEvent> = pairs.iter().map(|(note, _)| note.clone()).collect();
+            let page_sheet: Vec<SheetNoteMeta> = pairs.iter().map(|(_, meta)| *meta).collect();
+            measures.extend(std::mem::take(&mut page_global_measures[slot]));
+            let image = decode_page_image(&images[page], page, collect_images)?;
+            pages.push(PageTranscription {
+                image,
+                notes: page_notes,
+                sheet: page_sheet,
+                measures: std::mem::take(&mut page_local_measures[slot]),
+                glyphs: glyphs.get(page).cloned().unwrap_or_default(),
+                title: titles.get(page).cloned().flatten(),
+            });
+        }
+        measure_offset = global_measure;
+        page_offset = notes_end.max(movement_offset);
     }
 
     merged.sort_by(|(a, _), (b, _)| {

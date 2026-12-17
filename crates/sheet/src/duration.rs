@@ -72,7 +72,7 @@ pub fn notes_with_printed_durations_with(
         ) {
             continue;
         }
-        let printed_end = match printed_end(score, &strip, note, spot) {
+        let printed_end = match printed_end(score, &strip, note, spot, index) {
             Some(end) => end,
             None => continue,
         };
@@ -92,6 +92,7 @@ fn printed_end(
     strip: &SheetStrip,
     note: &NoteEvent,
     spot: &NoteSpot,
+    note_index: usize,
 ) -> Option<f64> {
     if !head_is_hollow(spot) {
         return None;
@@ -101,11 +102,12 @@ fn printed_end(
     if spot.origin == NoteSpotOrigin::ChordInk && !chord_ink_is_hollow(strip, spot) {
         return None;
     }
-    // The note's own measure: the last span starting at or before it.
-    let span = score
-        .measures
-        .iter()
-        .rfind(|span| span.start_time <= note.start_time + 1e-9)?;
+    // The note's own measure occurrence. Repeated passes share printed
+    // ink but carry separate played spans, so match the written measure
+    // through the sheet sidecar and pick the occurrence covering this
+    // note's global time (the global span table is page-grouped, not
+    // sorted by occurrence time, once a repeat crosses a page turn).
+    let span = measure_span_for_note(score, note_index, note)?;
     if span.length_q <= 0.0 || span.duration <= 0.0 {
         return None;
     }
@@ -122,6 +124,54 @@ fn printed_end(
     } else {
         Some(end)
     }
+}
+
+
+fn measure_span_for_note<'a>(
+    score: &'a TranscribedScore,
+    note_index: usize,
+    note: &NoteEvent,
+) -> Option<&'a scoreline_core::MeasureSpan> {
+    let fallback = || {
+        score
+            .measures
+            .iter()
+            .rfind(|span| span.start_time <= note.start_time + 1e-9)
+    };
+    let Some(meta) = score.sheet.get(note_index) else {
+        return fallback();
+    };
+    let page = meta.page as usize;
+    let Some(page_data) = score.pages.get(page) else {
+        return fallback();
+    };
+    let local_measures = &page_data.measures;
+    let base: usize = score.pages[..page]
+        .iter()
+        .map(|page| page.measures.len())
+        .sum();
+    let Some(spans) = score.measures.get(base..base + local_measures.len()) else {
+        return fallback();
+    };
+    let mut best: Option<&scoreline_core::MeasureSpan> = None;
+    let mut best_distance = f64::INFINITY;
+    for (local, span) in local_measures.iter().zip(spans.iter()) {
+        if local.measure != meta.measure {
+            continue;
+        }
+        let inside = note.start_time + 1e-6 >= span.start_time
+            && note.start_time < span.start_time + span.duration.max(1e-9) - 1e-6;
+        let distance = if inside {
+            0.0
+        } else {
+            (note.start_time - span.start_time).abs()
+        };
+        if distance < best_distance {
+            best_distance = distance;
+            best = Some(span);
+        }
+    }
+    best.or_else(fallback)
 }
 
 /// Hollow head test: the share of the head's own ink keys falling
@@ -633,7 +683,7 @@ mod tests {
         assert!(chord_ink_is_hollow(&strip, &spot));
         assert_eq!(has_augmentation_dot(&strip, &spot), Some(true));
         let score = measure_score();
-        let end = printed_end(&score, &strip, &score.notes[0], &spot);
+        let end = printed_end(&score, &strip, &score.notes[0], &spot, 0);
         assert_eq!(end, Some(3.0), "dotted gather holds the whole measure");
         assert_eq!(score.notes[0].end_time, 1.0);
     }
@@ -645,7 +695,7 @@ mod tests {
         let strip = chord_strip(ring);
         let spot = gathered_ring_spot(NoteSpotOrigin::ChordInk);
         let score = measure_score();
-        let end = printed_end(&score, &strip, &score.notes[0], &spot);
+        let end = printed_end(&score, &strip, &score.notes[0], &spot, 0);
         assert_eq!(end, Some(2.0), "undotted gather holds two beats");
     }
 
@@ -682,6 +732,6 @@ mod tests {
         };
         assert!(!chord_ink_is_hollow(&strip, &spot), "dense interior");
         let score = measure_score();
-        assert_eq!(printed_end(&score, &strip, &score.notes[0], &spot), None);
+        assert_eq!(printed_end(&score, &strip, &score.notes[0], &spot, 0), None);
     }
 }

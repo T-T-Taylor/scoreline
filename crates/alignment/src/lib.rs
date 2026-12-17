@@ -1,24 +1,29 @@
 //! Scoreline's core algorithm: aligns score notes to an artist's actual
 //! recording with DTW.
 //!
-//! # How it works (handoff §4.5)
+//! # How it works
 //!
 //! 1. [`score_chroma::synthesized_score_chroma`] renders the score's notes as
 //!    pitch-class occupancy on the *audio feature frame grid* (same
 //!    `hop_time`), so score and audio frames advance at the same wall-clock
 //!    rate.
-//! 2. [`dtw::align`] runs a Sakoe-Chiba-band-limited DTW over the two chroma
-//!    streams with cosine distance. The band follows the *identity-scaled
-//!    diagonal* (`|j − i·m/n| ≤ w`), so a performance that is globally faster
-//!    or slower than the score stays in-band — a plain `|i − j| ≤ w` band
-//!    would fail for any tempo ratio ≠ 1.
-//! 3. The warp path remaps each note's score time into audio time
-//!    (`AlignedTimeline`), with per-note confidences from the per-frame cost
-//!    and an overall confidence from the path's mean cost.
+//! 2. A global coarse DP over block-level chroma and recording attacks finds
+//!    the performance's overall position without an identity-diagonal band
+//!    (medley tempos drift far from the printed clock).
+//! 3. A guided full-resolution DTW with cosine distance refines inside a
+//!    corridor around that coarse warp, with slope-constrained steps and a
+//!    hold step for sustains/pauses. When movement starts are supplied,
+//!    [`dtw::align_with_movements`] partitions score movements and recording
+//!    slices at inter-movement pauses, so a song's notes cannot map onto the
+//!    previous song's final chord or pause.
+//! 4. The warp path remaps each note's score time into audio time
+//!    (`AlignedTimeline`). Onset-timing refinement then pins note starts to
+//!    the recording's attacks (and holds unmatched groups out of unprinted
+//!    material), collapses/heals pathological windows, and reports per-note
+//!    confidence plus overall confidence from the path's mean cost.
 //!
-//! The engine never panics: degenerate inputs (e.g. a band too small for the
-//! two lengths) fall back to an identity mapping marked with worst-case
-//! confidence rather than erroring out.
+//! The engine never panics: degenerate inputs fall back to an identity
+//! mapping marked with worst-case confidence rather than erroring out.
 //!
 //! # Example
 //!
@@ -50,5 +55,8 @@
 pub mod dtw;
 pub mod score_chroma;
 
-pub use dtw::{align, audio_attacks, chroma_flux, AlignmentError, AlignmentOptions, AlignmentResult};
+pub use dtw::{
+    align, align_with_movements, audio_attacks, chroma_flux, AlignmentError, AlignmentOptions,
+    AlignmentResult,
+};
 pub use score_chroma::{box_smooth, note_chroma_pattern, synthesized_score_chroma};

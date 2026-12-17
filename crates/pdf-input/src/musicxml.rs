@@ -315,7 +315,7 @@ struct RawMeasure {
 /// sign's total pass count, and the ending numbers (1./2. volta) the
 /// measure belongs to.
 #[derive(Default, Clone, PartialEq, Debug)]
-struct MeasureRepeat {
+pub(crate) struct MeasureRepeat {
     forward: bool,
     backward: bool,
     /// Total passes the section plays when this measure ends one
@@ -332,7 +332,7 @@ struct MeasureRepeat {
 /// on the passes their numbers cover. Forward signs reset the pass
 /// and the section start; leaving an ending region resets the pass
 /// too, so a following repeat-less section's endings still work.
-fn build_played_sequence(repeats: &[MeasureRepeat]) -> Vec<usize> {
+pub(crate) fn build_played_sequence(repeats: &[MeasureRepeat]) -> Vec<usize> {
     let count = repeats.len();
     let mut played: Vec<usize> = Vec::with_capacity(count);
     let mut repeat_start = 0usize;
@@ -442,7 +442,7 @@ fn read_clefs(attributes: Node<'_, '_>, walk: &mut PartWalk) {
 /// part — the single-piano-part case OMR produces for sheet-music
 /// performance PDFs. Later parts still get notes and tracks; their
 /// metas keep the part's own measure indexes.
-pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
+fn parse_raw_page(xml: &str) -> Result<RawPage, MusicXmlError> {
     // oemer (and MusicXML generally) emits a `<!DOCTYPE …>` declaration;
     // roxmltree rejects DTDs unless explicitly allowed. Allowing it is
     // safe here: roxmltree never fetches external entities, it just
@@ -700,74 +700,50 @@ pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
 
     // OMR timing repair runs before the tempo map, so note and measure
     // seconds derive from the repaired quarter positions.
-    let mut raw_measures = if has_ties {
+    let raw_measures = if has_ties {
         raw_measures
     } else {
         repair_timing(&mut raw, &raw_measures, &walked_measures)
     };
 
-    // Repeats: expand the written timeline into the played one, so the
-    // note list matches what the recording actually plays — the
-    // alignment maps played music, and every repeated pass gets its own
-    // note events pointing at the same printed ink. The scroll's
-    // measure windows inherit the expansion (one window per pass), so
-    // the playhead walks the printed strip once and jumps back at the
-    // repeat. Expansion is per page: a repeat section spanning a page
-    // turn replays from the next page's first measure.
-    let played = build_played_sequence(&repeats);
-    if std::env::var("SCORELINE_REPEAT_DEBUG").is_ok() && played.len() != repeats.len() {
-        eprintln!(
-            "repeat debug: written {} -> played {:?}",
-            repeats.len(),
-            &played[..played.len().min(60)]
-        );
-    }
-    if played.len() > raw_measures.len() {
-        let mut played_measures: Vec<RawMeasure> = Vec::with_capacity(played.len());
-        let mut played_tempos: Vec<TempoChange> = Vec::new();
-        let mut by_measure: std::collections::BTreeMap<u32, Vec<usize>> =
-            std::collections::BTreeMap::new();
-        for (index, note) in raw.iter().enumerate() {
-            by_measure.entry(note.measure).or_default().push(index);
-        }
-        let mut expanded: Vec<RawNote> =
-            Vec::with_capacity(raw.len() * played.len() / raw_measures.len().max(1));
-        let mut played_cursor = 0.0f64;
-        for &written_index in &played {
-            let written = &raw_measures[written_index];
-            let span = (written.end_q - written.start_q).max(0.0);
-            played_measures.push(RawMeasure {
-                measure: written.measure,
-                start_q: played_cursor,
-                end_q: played_cursor + span,
-                length_q: written.length_q,
-            });
-            // A tempo inside the section fires on every pass.
-            for tempo in &tempos {
-                if tempo.quarters >= written.start_q - 1e-9
-                    && tempo.quarters <= written.end_q + 1e-9
-                {
-                    played_tempos.push(TempoChange {
-                        quarters: played_cursor + (tempo.quarters - written.start_q),
-                        bpm: tempo.bpm,
-                    });
-                }
-            }
-            if let Some(indexes) = by_measure.get(&written.measure) {
-                for &note_index in indexes {
-                    let note = &raw[note_index];
-                    let mut clone = note.clone();
-                    clone.start_q = played_cursor + (note.start_q - written.start_q);
-                    expanded.push(clone);
-                }
-            }
-            played_cursor += span;
-        }
-        raw = expanded;
-        raw_measures = played_measures;
-        tempos = played_tempos;
-    }
+    Ok(RawPage {
+        raw,
+        raw_measures,
+        repeats,
+        tempos,
+        staves: max_staves,
+    })
+}
 
+/// One page's written (unexpanded) material, converted to page-local
+/// seconds. Repeat expansion is deferred so the multi-page pipeline can
+/// carry repeat sections across page turns; the public single-page
+/// [`parse_musicxml`] expands each page's repeats on its own.
+#[derive(Debug, Clone)]
+pub(crate) struct WrittenPage {
+    pub(crate) notes: Vec<NoteEvent>,
+    pub(crate) sheet: Vec<SheetNoteMeta>,
+    pub(crate) measures: Vec<MeasureSpan>,
+    pub(crate) repeats: Vec<MeasureRepeat>,
+    pub(crate) staves: usize,
+}
+
+struct RawPage {
+    raw: Vec<RawNote>,
+    raw_measures: Vec<RawMeasure>,
+    repeats: Vec<MeasureRepeat>,
+    tempos: Vec<TempoChange>,
+    staves: usize,
+}
+
+fn written_page_from_raw(raw_page: RawPage) -> WrittenPage {
+    let RawPage {
+        raw,
+        raw_measures,
+        repeats,
+        mut tempos,
+        staves,
+    } = raw_page;
     tempos.sort_by(|a, b| {
         a.quarters
             .partial_cmp(&b.quarters)
@@ -827,12 +803,101 @@ pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
         })
         .collect();
 
-    Ok(ParsedScore {
+    WrittenPage {
         notes: pairs.iter().map(|(note, _)| note.clone()).collect(),
         sheet: pairs.into_iter().map(|(_, meta)| meta).collect(),
         measures,
-        staves: max_staves,
-    })
+        repeats,
+        staves,
+    }
+}
+
+fn expand_written_page_with(written: &WrittenPage, played: &[usize]) -> ParsedScore {
+    // Like the old quarter-clock pass, only replay when the repeat
+    // structure actually adds measures. A page whose timing repair
+    // split bars has more written measures than repeat entries; its
+    // written notes/measures are already the full played timeline.
+    if played.len() <= written.measures.len() {
+        return ParsedScore {
+            notes: written.notes.clone(),
+            sheet: written.sheet.clone(),
+            measures: written.measures.clone(),
+            staves: written.staves,
+        };
+    }
+
+    let mut notes_by_measure: std::collections::HashMap<u32, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, meta) in written.sheet.iter().enumerate() {
+        notes_by_measure.entry(meta.measure).or_default().push(index);
+    }
+    let mut pairs: Vec<(NoteEvent, SheetNoteMeta)> = Vec::new();
+    let mut measures: Vec<MeasureSpan> = Vec::with_capacity(played.len());
+    let mut cursor = 0.0_f64;
+    for &written_index in played {
+        let Some(measure) = written.measures.get(written_index) else {
+            continue;
+        };
+        let shift = cursor - measure.start_time;
+        if let Some(indexes) = notes_by_measure.get(&measure.measure) {
+            for &index in indexes {
+                let mut note = written.notes[index].clone();
+                note.start_time += shift;
+                note.end_time += shift;
+                pairs.push((note, written.sheet[index]));
+            }
+        }
+        measures.push(MeasureSpan {
+            measure: measure.measure,
+            start_time: cursor,
+            duration: measure.duration,
+            length_q: measure.length_q,
+        });
+        cursor += measure.duration;
+    }
+    pairs.sort_by(|(a, _), (b, _)| {
+        a.start_time
+            .partial_cmp(&b.start_time)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.pitch.cmp(&b.pitch))
+            .then(a.track.cmp(&b.track))
+    });
+    ParsedScore {
+        notes: pairs.iter().map(|(note, _)| note.clone()).collect(),
+        sheet: pairs.into_iter().map(|(_, meta)| meta).collect(),
+        measures,
+        staves: written.staves,
+    }
+}
+
+/// One page's written parse before repeat expansion (pipeline internal).
+pub(crate) fn parse_musicxml_written(xml: &str) -> Result<WrittenPage, MusicXmlError> {
+    Ok(written_page_from_raw(parse_raw_page(xml)?))
+}
+
+/// Expands one written page's own repeats (the single-page contract).
+pub(crate) fn expand_written_page(written: &WrittenPage) -> ParsedScore {
+    let played = build_played_sequence(&written.repeats);
+    if std::env::var("SCORELINE_REPEAT_DEBUG").is_ok() && played.len() != written.repeats.len() {
+        eprintln!(
+            "repeat debug: written {} -> played {:?}",
+            written.repeats.len(),
+            &played[..played.len().min(60)]
+        );
+    }
+    expand_written_page_with(written, &played)
+}
+
+/// Parses MusicXML into note events, in ascending start-time order,
+/// expanding this page's repeat structure into the played timeline.
+///
+/// Sheet placement (`measures`, `sheet`) follows the score's *first*
+/// part — the single-piano-part case OMR produces for sheet-music
+/// performance PDFs. Later parts still get notes and tracks; their
+/// metas keep the part's own measure indexes.
+pub fn parse_musicxml(xml: &str) -> Result<ParsedScore, MusicXmlError> {
+    let written = parse_musicxml_written(xml)?;
+    Ok(expand_written_page(&written))
 }
 
 /// Parses MusicXML into note events, in ascending start-time order.

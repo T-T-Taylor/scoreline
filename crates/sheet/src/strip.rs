@@ -1151,7 +1151,7 @@ pub fn build_strip_with(
         first_occurrence.push(
             occurrences
                 .iter()
-                .map(|(&written, occs)| (written, measure_offset + occs[0] as u32))
+                .map(|(&written, occs)| (written, spans[occs[0]].measure))
                 .collect(),
         );
 

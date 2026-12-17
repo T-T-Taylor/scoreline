@@ -22,7 +22,7 @@ pub const PITCH_CLASSES: [&str; 12] = [
 pub struct ChromaOptions {
     /// Analysis window in samples (2048 ≈ 46 ms at 44.1 kHz).
     pub window_size: usize,
-    /// Hop between window starts in samples (512 ≈ 11.6 ms at 44.1 kHz).
+    /// Hop between window centers in samples (512 ≈ 11.6 ms at 44.1 kHz).
     pub hop_size: usize,
     /// Concert pitch reference (A4) in Hz.
     pub reference: f32,
@@ -35,7 +35,7 @@ pub struct ChromaOptions {
 impl Default for ChromaOptions {
     fn default() -> Self {
         Self {
-            window_size: 2048,
+            window_size: 4096,
             hop_size: 512,
             reference: 440.0, // A4
             min_frequency: 65.41,
@@ -123,48 +123,38 @@ pub fn extract_chroma(samples: &[f32], sample_rate: u32, options: ChromaOptions)
         };
     }
 
-    // Exactly-covered full windows, heading from t=0.
-    let full = if samples.len() >= options.window_size {
-        (samples.len() - options.window_size) / options.hop_size + 1
-    } else {
-        0
-    };
-    let mut frames = Vec::with_capacity(full + 1);
-    let mut energies = Vec::with_capacity(full + 1);
+    // Windows are centered on each frame's time `frame * hop_time`, so a
+    // transient's onset lands on its true clock instant and a longer
+    // analysis window does not bias timing. Frames tile the track at the
+    // hop rate; edges are zero-padded.
+    let frame_count = samples.len().div_ceil(options.hop_size).max(1);
+    let mut frames = Vec::with_capacity(frame_count);
+    let mut energies = Vec::with_capacity(frame_count);
 
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(options.window_size);
     let mut scratch = vec![Complex::new(0.0, 0.0); fft.get_inplace_scratch_len()];
     let mut windowed: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); options.window_size];
     let hann = hann_window(options.window_size);
+    let half = options.window_size as isize / 2;
 
-    let mut start = 0usize;
-    while start + options.window_size <= samples.len() {
-        for (i, &sample) in samples[start..start + options.window_size]
-            .iter()
-            .enumerate()
-        {
-            windowed[i] = Complex::new(sample * hann[i], 0.0);
-        }
-        fft.process_with_scratch(&mut windowed, &mut scratch);
-        let (frame, energy) = spectral_bins_to_chroma(&windowed, sample_rate, &options);
-        frames.push(frame);
-        energies.push(energy);
-        start += options.hop_size;
-    }
-
-    // Zero-pad the trailing partial window so the end of the track is
-    // analyzed too; a lead-out shorter than one window still folds in.
-    if start < samples.len() {
-        for (i, &sample) in samples[start..].iter().enumerate() {
-            windowed[i] = Complex::new(sample * hann[i], 0.0);
-        }
-        for slot in windowed[samples.len() - start..].iter_mut() {
+    for frame in 0..frame_count {
+        let start = frame as isize * options.hop_size as isize - half;
+        for slot in windowed.iter_mut() {
             *slot = Complex::new(0.0, 0.0);
         }
+        let from = start.max(0) as usize;
+        let to = (start + options.window_size as isize).min(samples.len() as isize).max(0) as usize;
+        for sample_index in from..to {
+            let window_index = (sample_index as isize - start) as usize;
+            windowed[window_index] = Complex::new(
+                samples[sample_index] * hann[window_index],
+                0.0,
+            );
+        }
         fft.process_with_scratch(&mut windowed, &mut scratch);
-        let (frame, energy) = spectral_bins_to_chroma(&windowed, sample_rate, &options);
-        frames.push(frame);
+        let (chroma, energy) = spectral_bins_to_chroma(&windowed, sample_rate, &options);
+        frames.push(chroma);
         energies.push(energy);
     }
 
@@ -323,7 +313,7 @@ mod tests {
         // C4=261.63 → bin 0, A4=440 → bin 9, B4=493.88 → bin 11.
         for (pitch, expected_bin) in [(60.0, 0usize), (69.0, 9), (71.0, 11)] {
             let chroma = extract(&sine(freq(pitch), 1.0, 0.5));
-            assert_eq!(chroma.frame_count(), 84, "pitch {pitch}");
+            assert_eq!(chroma.frame_count(), 87, "pitch {pitch}");
             assert_eq!(
                 dominant_bin(chroma.frames[10]),
                 expected_bin,
@@ -355,9 +345,27 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_step_dyad_resolves_into_both_tones() {
+        // D4 + E4 (a whole step at ~294/330 Hz) are only ~3.4 FFT bins
+        // apart at 4096 points; the old 2048-point window merged them
+        // into a phantom D#. Both real pitch classes must survive.
+        let mut samples = sine(freq(62.0), 1.0, 0.4);
+        for (i, &s) in sine(freq(64.0), 1.0, 0.4).iter().enumerate() {
+            samples[i] += s;
+        }
+        let frame = extract(&samples).frames[20];
+        assert!(frame[2] > 0.25, "D4 must carry real weight: {frame:?}");
+        assert!(frame[4] > 0.25, "E4 must carry real weight: {frame:?}");
+        assert!(
+            frame[3] < frame[2].min(frame[4]),
+            "no phantom D# between them: {frame:?}"
+        );
+    }
+
+    #[test]
     fn silence_stays_zero() {
         let chroma = extract(&vec![0.0; 44100]);
-        assert_eq!(chroma.frame_count(), 84);
+        assert_eq!(chroma.frame_count(), 87);
         assert!(chroma.frames.iter().all(|f| f.iter().all(|&v| v == 0.0)));
         assert!(chroma.energies.iter().all(|&e| e == 0.0));
     }
@@ -381,10 +389,10 @@ mod tests {
 
     #[test]
     fn frames_cover_full_duration_including_lead_out() {
-        // 1 s @ 44.1 kHz, window 2048 / hop 512:
-        // 83 windows fully cover → 1 trailing zero-padded frame = 84.
+        // 1 s @ 44.1 kHz, hop 512: frames are centered on 0, 512, …, and
+        // the track's length is tiled at the hop rate → ceil(44100/512)=87.
         let chroma = extract(&vec![0.0; 44100]);
-        assert_eq!(chroma.frame_count(), 84);
+        assert_eq!(chroma.frame_count(), 87);
         assert!((chroma.hop_time - 512.0 / 44100.0).abs() < 1e-12);
 
         let short = extract(&vec![0.0; 100]); // shorter than one window

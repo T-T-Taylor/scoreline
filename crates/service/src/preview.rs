@@ -21,7 +21,7 @@ use anyhow::{anyhow, bail, Context};
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
 
-use scoreline_alignment::align;
+use scoreline_alignment::align_with_movements;
 use scoreline_audio_features::extract_chroma_file;
 use scoreline_pdf_input::{
     default_omr_backend, transcribe_score_with_progress, PageProgress, TranscribeOptions,
@@ -34,7 +34,7 @@ use scoreline_sheet::{
 /// Bundle schema revision: bumped whenever the bundle's fields change
 /// meaning (new QA fields, geometry semantics) so cached bundles from
 /// an older build are rebuilt instead of served.
-pub const BUNDLE_VERSION: u32 = 25;
+pub const BUNDLE_VERSION: u32 = 28;
 
 /// One aligned note in audio time — everything the falling-notes layout
 /// needs and the sheet view's timing checks use.
@@ -293,7 +293,13 @@ pub fn build_preview_bundle(
     }
     let chroma =
         extract_chroma_file(recording_path).context("extracting audio features")?;
-    let aligned = align(&notes, &chroma, Default::default()).context("aligning score to recording")?;
+    let aligned = align_with_movements(
+        &notes,
+        &chroma,
+        Default::default(),
+        &score.movement_starts(),
+    )
+    .context("aligning score to recording")?;
     let confidence = aligned.overall_confidence();
     let layer = SheetLayer::build_with_strip(&score, &aligned.timeline, strip)
         .context("building the sheet layer")?;
