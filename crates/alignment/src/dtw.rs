@@ -436,6 +436,37 @@ fn refine_note_timing(
     // pins the surviving onsets onto audible events.
     let attacks = audio_attacks(audio_frames, energies, hop);
     let attack_knots = assign_onsets_to_attacks(aligned, audio_frames, hop, &attacks);
+    if std::env::var("SCORELINE_ALIGN_DEBUG").is_ok() {
+        let matched: std::collections::HashMap<u64, f64> = attack_knots
+            .iter()
+            .map(|(score, delta)| (score.to_bits(), *delta))
+            .collect();
+        let mut group_of: Vec<(f64, usize)> = Vec::new();
+        for (position, &index) in order.iter().enumerate() {
+            let start = aligned[index].score_start;
+            match group_of.last_mut() {
+                Some((first, count)) if aligned[*first as usize].score_start == start => {
+                    *count += 1;
+                }
+                _ => group_of.push((start, 1)),
+            }
+        }
+        let mut member = 0usize;
+        for (start, count) in &group_of {
+            let first = order[member];
+            let stage1 = aligned[first].audio_start;
+            match matched.get(&start.to_bits()) {
+                Some(delta) => eprintln!(
+                    "align debug: group score {start:.2} stage1 {stage1:.3} MATCHED delta {delta:+.3} -> {:.3}",
+                    stage1 + delta
+                ),
+                None => eprintln!(
+                    "align debug: group score {start:.2} stage1 {stage1:.3} skipped"
+                ),
+            }
+            member += count;
+        }
+    }
     if attack_knots.len() >= 2 {
         let correction_at = correction_curve(attack_knots.clone());
         for note in aligned.iter_mut() {
@@ -471,6 +502,7 @@ fn refine_note_timing(
     // printed next note — never early, at worst a fraction late.
     const GAP_MIN_ATTACKS: usize = 2;
     const GAP_COVER_EPS_S: f64 = 0.05;
+    let total = audio_frames.len();
     if attacks.len() >= 2 {
         // Matched score starts, so skipped groups are recognized.
         let matched: std::collections::HashSet<u64> = attack_knots
@@ -496,6 +528,31 @@ fn refine_note_timing(
             }
             let first_index = order[first_position];
             let position = aligned[first_index].audio_start;
+            // Pin only when the position is PROVABLY wrong: the
+            // group's own pitches absent where the curve parked it. A
+            // group whose pitches do sound there (weakly, under the
+            // mix — the lead-in eighth's G read 0.14 against the
+            // floor 0.08) keeps the curve position: its printed spot
+            // is between the neighbours' attacks and the stretch's
+            // end would spread the printed pair across the whole
+            // untranscribed run.
+            let pcs: std::collections::HashSet<usize> = order
+                [first_position..first_position + count]
+                .iter()
+                .map(|&i| usize::from(aligned[i].pitch % 12))
+                .collect();
+            let present_at = |t: f64, pc: usize| -> f64 {
+                let frame = ((t / hop).round() as usize).min(total - 1);
+                (frame.saturating_sub(2)..=(frame + 2).min(total - 1))
+                    .map(|f| f64::from(audio_frames[f][pc]))
+                    .fold(f64::MIN, f64::max)
+            };
+            let voiced_here = pcs
+                .iter()
+                .all(|&pc| present_at(position, pc) >= 0.08);
+            if voiced_here {
+                continue;
+            }
             // Floating: no transcribed window (any member of any other
             // group) sounds across the group's position. A window that
             // merely REACHES the position — a neighbor eighth matched a
@@ -542,6 +599,109 @@ fn refine_note_timing(
                 let note = &mut aligned[order[first_position + member]];
                 note.audio_start += shift;
                 note.audio_end = (note.audio_end + shift).max(note.audio_start + 0.05);
+            }
+        }
+        // A matched onset can still be the run's transit, not the
+        // note's strike. Inside the group's own window its own pitch
+        // set can VANISH — the flourish moves on to other material —
+        // and RETURN at a later, unclaimed attack: the strike the
+        // print depicts. The intro's closing dyad matched the run's
+        // D+E transit at 62.21 while its true strike sat at 62.80
+        // (D read 0.94 at 62.21, 0.03 at 62.46, 0.85 at 62.80), so
+        // the intro's last chord lit in the middle of the flourish
+        // and the viewer saw the next section while the old one still
+        // sounded. When the group's pitches are provably absent
+        // somewhere inside its own window and return voiced at an
+        // attack no other group claimed, the return is the onset.
+        const DIP_RETURN_MIN_S: f64 = 0.3;
+        const ABSENT_FLOOR: f64 = 0.08;
+        let group_onsets: Vec<(usize, f64)> = groups
+            .iter()
+            .map(|(first_position, _, _)| {
+                (order[*first_position], aligned[order[*first_position]].audio_start)
+            })
+            .collect();
+        for gi in 0..groups.len() {
+            let (first_position, count, _) = groups[gi];
+            let first_index = order[first_position];
+            let onset = aligned[first_index].audio_start;
+            let members: std::collections::HashSet<usize> = order
+                [first_position..first_position + count]
+                .iter()
+                .copied()
+                .collect();
+            let pcs: std::collections::HashSet<usize> = members
+                .iter()
+                .map(|&i| usize::from(aligned[i].pitch % 12))
+                .collect();
+            let end = members
+                .iter()
+                .map(|&i| aligned[i].audio_end)
+                .fold(onset, f64::max);
+            let next_onset = group_onsets
+                .get(gi + 1)
+                .map(|(_, t)| *t)
+                .unwrap_or(f64::INFINITY);
+            // The handover shape only: the group's window must END
+            // where the next group begins. A chord whose window runs
+            // on past the next group's onset is an inner voice holding
+            // under later events — its matched onset is its strike and
+            // a later same-pitch re-strike inside the window is just
+            // the accompaniment (the 34.24s chord: matched ±0.08s to
+            // its attack, window 2.3s long, decays, and an
+            // untranscribed re-strike of its pitches returns at +0.6s
+            // — pinning that to the re-strike broke a verified
+            // timing).
+            if end > next_onset + 0.15 {
+                continue;
+            }
+            let window_end = end.min(next_onset) - 0.02;
+            if window_end - onset < DIP_RETURN_MIN_S + 0.15 {
+                continue;
+            }
+            let present_at = |t: f64, pc: usize| -> f64 {
+                let frame = ((t / hop).round() as usize).min(total - 1);
+                (frame.saturating_sub(2)..=(frame + 2).min(total - 1))
+                    .map(|f| f64::from(audio_frames[f][pc]))
+                    .fold(f64::MIN, f64::max)
+            };
+            let voiced_at = |t: f64| {
+                pcs.iter()
+                    .all(|&pc| present_at(t, pc) >= ABSENT_FLOOR)
+            };
+            let in_window: Vec<f64> = attacks
+                .iter()
+                .copied()
+                .filter(|&attack| attack > onset + 0.15 && attack < window_end)
+                .collect();
+            // The last attack inside the window where the group's own
+            // pitches are provably absent.
+            let dip_t = in_window.iter().copied().filter(|&a| !voiced_at(a)).last();
+            let dip_t = match dip_t {
+                Some(t) if t - onset >= DIP_RETURN_MIN_S => t,
+                _ => continue,
+            };
+            // The first attack after the dip where the pitches return,
+            // unclaimed by any other group's onset.
+            let return_t = in_window
+                .iter()
+                .copied()
+                .filter(|&attack| {
+                    attack > dip_t
+                        && voiced_at(attack)
+                        && !group_onsets.iter().any(|(other_first, other_onset)| {
+                            *other_first != first_index
+                                && (*other_onset - attack).abs() <= 0.06
+                        })
+                })
+                .find(|&attack| attack < window_end);
+            if let Some(return_t) = return_t {
+                let shift = return_t - onset;
+                for member in 0..count {
+                    let note = &mut aligned[order[first_position + member]];
+                    note.audio_start += shift;
+                    note.audio_end = (note.audio_end + shift).max(note.audio_start + 0.05);
+                }
             }
         }
         // Restore score-order monotonicity after the pins.
@@ -1509,6 +1669,16 @@ fn assign_onsets_to_attacks(
         k = cell.prev_k;
     }
     enforce_min_gaps(&mut knots);
+    if std::env::var("SCORELINE_ALIGN_DEBUG").is_ok() {
+        for (score, delta, pos) in &knots {
+            if (40.0..46.0).contains(score) {
+                eprintln!(
+                    "align debug: knot score {score:.2} delta {delta:+.3} pos {pos:.3} -> {:+.3}",
+                    pos + delta
+                );
+            }
+        }
+    }
     let mut knots: Vec<(f64, f64)> = knots
         .into_iter()
         .map(|(score, delta, _)| (score, delta))
