@@ -230,6 +230,7 @@ pub fn align(
             &mut aligned_notes,
             &mut score_to_audio,
             frames,
+            &audio.energies[..audio_end_frame],
             hop,
             options.score_smoothing_half_frames,
         );
@@ -259,7 +260,7 @@ pub fn align(
     // transcribed; a printed head the OMR dropped has no aligned row,
     // and the sheet times that ghost from these attacks instead of
     // interpolating a scroll position that may be a beat wrong.
-    let attack_times = audio_attacks(frames, hop);
+    let attack_times = audio_attacks(frames, &audio.energies[..audio_end_frame], hop);
 
     Ok(AlignmentResult {
         timeline: AlignedTimeline::new(
@@ -316,6 +317,7 @@ fn refine_note_timing(
     aligned: &mut [AlignedNoteEvent],
     score_to_audio: &mut [f64],
     audio_frames: &[[f32; 12]],
+    energies: &[f32],
     hop: f64,
     smoothing_half_frames: usize,
 ) -> usize {
@@ -432,7 +434,8 @@ fn refine_note_timing(
     // balanced against the content fit at the attack, so weak peaks
     // and content the transcription invented skip rather than drag —
     // pins the surviving onsets onto audible events.
-    let attack_knots = assign_onsets_to_attacks(aligned, audio_frames, hop);
+    let attacks = audio_attacks(audio_frames, energies, hop);
+    let attack_knots = assign_onsets_to_attacks(aligned, audio_frames, hop, &attacks);
     if attack_knots.len() >= 2 {
         let correction_at = correction_curve(attack_knots.clone());
         for note in aligned.iter_mut() {
@@ -449,6 +452,97 @@ fn refine_note_timing(
         }
         if !score_to_audio.is_empty() {
             apply_correction_curve(score_to_audio, &attack_knots, hop);
+        }
+    }
+
+    // Floating lights must not lead the recording through un-printed
+    // material. A group the DP skipped (no attack in reach voices its
+    // full pitch set — a melody bin held under the mix floor by the
+    // accompaniment) rides the stage-1 curve; when that curve parks it
+    // inside a stretch the recording demonstrably plays but the
+    // transcription has nothing for — the intro's closing flourish,
+    // played over the printed rest before a section line — the light
+    // fires mid-flourish and the viewer sees the next section while
+    // the last one still sounds. Two or more recording attacks strictly
+    // between its position and the next group's onset mark such a
+    // stretch (a single peak is an ordinary pickup; a run of them is
+    // un-printed performance). Hold the group's light on the stretch's
+    // LAST attack, where the recorded material hands over to the
+    // printed next note — never early, at worst a fraction late.
+    const GAP_MIN_ATTACKS: usize = 2;
+    const GAP_COVER_EPS_S: f64 = 0.05;
+    if attacks.len() >= 2 {
+        // Matched score starts, so skipped groups are recognized.
+        let matched: std::collections::HashSet<u64> = attack_knots
+            .iter()
+            .map(|(score, _)| score.to_bits())
+            .collect();
+        // Score-order groups: (first member index in `order`, member
+        // count, score start).
+        let mut groups: Vec<(usize, usize, f64)> = Vec::new();
+        for (position, &index) in order.iter().enumerate() {
+            let start = aligned[index].score_start;
+            match groups.last_mut() {
+                Some((first, count, first_start)) if *first_start == start => {
+                    *count += 1;
+                }
+                _ => groups.push((position, 1, start)),
+            }
+        }
+        for gi in 0..groups.len() {
+            let (first_position, count, score_start) = groups[gi];
+            if matched.contains(&score_start.to_bits()) {
+                continue;
+            }
+            let first_index = order[first_position];
+            let position = aligned[first_index].audio_start;
+            // Floating: no transcribed window (any member of any other
+            // group) sounds across the group's position.
+            let members: std::collections::HashSet<usize> = order
+                [first_position..first_position + count]
+                .iter()
+                .copied()
+                .collect();
+            let covered = aligned.iter().enumerate().any(|(i, note)| {
+                !members.contains(&i)
+                    && note.audio_start <= position + GAP_COVER_EPS_S
+                    && note.audio_end >= position + 2.0 * GAP_COVER_EPS_S
+            });
+            if covered {
+                continue;
+            }
+            let next_onset = groups
+                .get(gi + 1)
+                .map(|(next_position, _, _)| aligned[order[*next_position]].audio_start)
+                .unwrap_or(f64::INFINITY);
+            if next_onset - position < 0.2 {
+                continue;
+            }
+            let ahead: Vec<f64> = attacks
+                .iter()
+                .copied()
+                .filter(|attack| {
+                    *attack > position + 2.0 * GAP_COVER_EPS_S && *attack < next_onset - 0.02
+                })
+                .collect();
+            if ahead.len() < GAP_MIN_ATTACKS {
+                continue;
+            }
+            let handover = ahead[ahead.len() - 1];
+            let shift = handover - position;
+            for member in 0..count {
+                let note = &mut aligned[order[first_position + member]];
+                note.audio_start += shift;
+                note.audio_end = (note.audio_end + shift).max(note.audio_start + 0.05);
+            }
+        }
+        // Restore score-order monotonicity after the pins.
+        let mut last_start = 0.0_f64;
+        for &index in &order {
+            let note = &mut aligned[index];
+            note.audio_start = note.audio_start.max(last_start);
+            note.audio_end = note.audio_end.max(note.audio_start + 0.05);
+            last_start = note.audio_start;
         }
     }
 
@@ -1023,12 +1117,59 @@ fn alignment_end_frame(
 /// diagnostic sweep's uncovered counts inflate in wall regions
 /// accordingly; that is the metric's artifact, not the alignment's —
 /// the rendered video arbitrates those regions correct.
-pub fn audio_attacks(audio_frames: &[[f32; 12]], hop: f64) -> Vec<f64> {
+pub fn audio_attacks(audio_frames: &[[f32; 12]], energies: &[f32], hop: f64) -> Vec<f64> {
     if audio_frames.len() < 8 {
         return Vec::new();
     }
-    let flux = chroma_flux(audio_frames);
-    let mut sorted: Vec<f64> = flux.clone();
+    // Chroma flux hears PITCH changes; a repeated-note run (the intro's
+    // closing flourish, a tremolo) strikes the same pitches over and
+    // over and barely moves the normalized chroma — the whole run sat
+    // under the flux floor and the stage-2 DP had no attack candidates
+    // there, so a chord following it rode stage 1 into the middle of
+    // the run and lit while the recording was still finishing the
+    // previous section. Energy flux hears the STRIKES: the log of the
+    // frame's pitched salience spikes on every re-attack however
+    // pitch-static it is. Peak-pick both and keep the union.
+    let energy_flux: Vec<f64> = {
+        let mut logs = Vec::with_capacity(energies.len());
+        for &energy in energies {
+            logs.push((f64::from(energy) + 1e-6).ln());
+        }
+        let mut flux = vec![0.0; logs.len()];
+        for f in 1..logs.len() {
+            flux[f] = (logs[f] - logs[f - 1]).max(0.0);
+        }
+        flux
+    };
+    let energy_peaks = pick_flux_peaks(&energy_flux);
+    let chroma_peaks = pick_flux_peaks(&chroma_flux(audio_frames));
+    // Union, dropping an energy peak that sits inside a chroma peak's
+    // ±2-frame smear (one attack picked by both).
+    let mut merged: Vec<f64> = Vec::new();
+    for peak in chroma_peaks
+        .into_iter()
+        .chain(energy_peaks)
+        .map(|frame: usize| frame as f64 * hop)
+    {
+        if merged
+            .last()
+            .is_some_and(|last: &f64| peak - last <= 2.0 * hop)
+        {
+            continue;
+        }
+        merged.push(peak);
+    }
+    merged
+}
+
+/// Flux peak-picking shared by the chroma and energy attack detectors:
+/// local maxima over ±2 frames above 1.5× the median, merged within
+/// two frames (one attack smears across frames).
+fn pick_flux_peaks(flux: &[f64]) -> Vec<usize> {
+    if flux.len() < 8 {
+        return Vec::new();
+    }
+    let mut sorted: Vec<f64> = flux.to_vec();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let floor = sorted[sorted.len() / 2] * 1.5;
     let mut peaks: Vec<usize> = Vec::new();
@@ -1051,7 +1192,7 @@ pub fn audio_attacks(audio_frames: &[[f32; 12]], hop: f64) -> Vec<f64> {
             _ => merged.push(f),
         }
     }
-    merged.iter().map(|&f| f as f64 * hop).collect()
+    merged
 }
 
 /// Stage 2 of the timing repair: order-preserving assignment of onset
@@ -1069,6 +1210,7 @@ fn assign_onsets_to_attacks(
     aligned: &[AlignedNoteEvent],
     audio_frames: &[[f32; 12]],
     hop: f64,
+    attacks: &[f64],
 ) -> Vec<(f64, f64)> {
     /// Search reach around each group's current position — the same
     /// ±0.5 s class as the stage-1 shift grid. The slope-constrained
@@ -1105,7 +1247,6 @@ fn assign_onsets_to_attacks(
     const MATCH_FLOOR: f64 = 0.35;
 
     let total = audio_frames.len();
-    let attacks = audio_attacks(audio_frames, hop);
     if attacks.len() < 2 || aligned.len() < 4 {
         return Vec::new();
     }
@@ -2221,6 +2362,7 @@ mod tests {
             &mut aligned,
             &mut score_to_audio,
             &chroma.frames,
+            &chroma.energies,
             chroma.hop_time,
             1,
         );
@@ -2307,6 +2449,7 @@ mod tests {
             &mut aligned,
             &mut score_to_audio,
             &chroma.frames,
+            &chroma.energies,
             chroma.hop_time,
             1,
         );
@@ -2409,7 +2552,7 @@ mod tests {
             note(62, 2.10, 2.100),
         ];
 
-        let knots = assign_onsets_to_attacks(&aligned, &frames, HOP);
+        let knots = assign_onsets_to_attacks(&aligned, &frames, HOP, &audio_attacks(&frames, &[], HOP));
         let target = |score: f64| -> f64 {
             let (_, delta) = knots
                 .iter()

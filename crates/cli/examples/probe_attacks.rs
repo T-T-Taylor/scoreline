@@ -55,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hop = chroma.hop_time;
     let frames = &chroma.frames;
     let total = frames.len();
-    let attacks = audio_attacks(frames, hop);
+    let attacks = audio_attacks(frames, &chroma.energies, hop);
     println!(
         "{} frames, hop {:.4}s, {} attacks",
         total,

@@ -15,7 +15,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::layer::Highlight;
-use crate::strip::{NoteSpot, NoteSpotOrigin};
+use crate::strip::NoteSpot;
 
 /// One proven-ink note that never lights at its onset.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -68,6 +68,17 @@ pub struct QaReport {
     /// find its notes' ink says so.
     pub inkless_notes: usize,
     pub inkless_samples: Vec<QaDarkNote>,
+    /// Recording stretches the audio demonstrably plays (a run of
+    /// strikes) while no light is on and none comes on near them —
+    /// the transcription lacks the material, so the sheet has a hole
+    /// where the recording performs. The "the sheet jumps past what I
+    /// hear" class; sampled, capped.
+    pub unaccompanied_audio: Vec<QaUnlitAttack>,
+    /// Measures whose printed noteheads are a step smaller than the
+    /// book's own (the ink-scaling fallback squeezed a dense measure
+    /// below its neighbours' glyph size) — the "this measure looks
+    /// squished" inconsistency. Capped, worst first.
+    pub squished_measures: Vec<QaSquishedMeasure>,
 }
 
 /// One band whose left edge carries sliced ink (see
@@ -93,6 +104,18 @@ pub struct QaSlicedBand {
 pub struct QaUnlitAttack {
     /// The recording time of the strike.
     pub audio_time: f64,
+}
+
+/// One measure whose printed glyph size steps below the book's own:
+/// the visible inconsistency a reader reports as a squished measure.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QaSquishedMeasure {
+    /// The measure's score-time start (stable identifier).
+    pub score_start: f64,
+    /// Median lit-notehead width in the measure, strip px.
+    pub head_width: f32,
+    /// The book's median lit-notehead width, strip px.
+    pub book_width: f32,
 }
 
 /// How far from a lit sibling a dark member may sit and still be
@@ -197,7 +220,6 @@ pub(crate) fn verify_lighting(
                             && box_of(h.spot.x) == member_box
                     })
                 });
-            let origin = spot.origin.origin_name();
             let repaired = sibling.is_some();
             if repaired {
                 let sibling = sibling.expect("repaired implies a sibling");
@@ -242,6 +264,102 @@ pub(crate) fn verify_lighting(
             .any(|h| (h.audio_start - attack).abs() <= ATTACK_LIGHT_TOLERANCE_S);
         if !lit && report.unlit_attacks.len() < 32 {
             report.unlit_attacks.push(QaUnlitAttack { audio_time: attack });
+        }
+    }
+    // Recording stretches the audio demonstrably performs (a run of
+    // strikes) while no light is on and none comes on within a
+    // tolerance of them: the transcription lacks the material — an
+    // intro flourish over a printed rest, an embellished section
+    // boundary — and the sheet runs dark or shows the next section
+    // early through it. Near transcribed material only: strikes in a
+    // between-songs void (the medley's page-turn gaps) are not a
+    // lighting defect.
+    {
+        const ACCOMPANIED_LIGHT_EPS_S: f64 = 0.15;
+        const NEAR_MUSIC_S: f64 = 6.0;
+        for &attack in attacks {
+            let near_music = highlights
+                .iter()
+                .any(|h| h.audio_start - NEAR_MUSIC_S <= attack && attack <= h.audio_end + NEAR_MUSIC_S);
+            if !near_music {
+                continue;
+            }
+            let accompanied = highlights.iter().any(|h| {
+                (h.audio_start <= attack && attack < h.audio_end + 0.05)
+                    || (h.audio_start - attack).abs() <= ACCOMPANIED_LIGHT_EPS_S
+            });
+            if !accompanied && report.unaccompanied_audio.len() < 24 {
+                report
+                    .unaccompanied_audio
+                    .push(QaUnlitAttack { audio_time: attack });
+            }
+        }
+    }
+    // Glyph-size consistency: the reader must not see one measure's
+    // noteheads a step smaller than the neighbours' (the old
+    // ink-scaling fallback squeezed dense measures that way — a
+    // "squished measure" report with nothing else wrong). Per measure,
+    // the median lit-head pixel width against the book's median; a
+    // measure that steps below 0.8× is flagged. The warp prints ink
+    // 1:1 now, so any flag is a real detector or ink problem.
+    {
+        let box_of = |x: f32| {
+            measures
+                .iter()
+                .position(|b| x >= b.x0 && x < b.x1)
+        };
+        let mut per_measure: Vec<(usize, Vec<f32>)> = Vec::new();
+        let mut all_widths: Vec<f32> = Vec::new();
+        for highlight in highlights.iter() {
+            let pixels = &highlight.spot.pixels;
+            if pixels.is_empty() {
+                continue;
+            }
+            let min_x = pixels.iter().map(|p| p.0).min().unwrap_or(0);
+            let max_x = pixels.iter().map(|p| p.0).max().unwrap_or(0);
+            let width = (max_x - min_x + 1) as f32;
+            // Heads only: a fused chord or a beam fragment reads wide,
+            // and a sliver reads narrow — the median over a measure
+            // absorbs both, so keep them all.
+            if let Some(index) = box_of(highlight.spot.x) {
+                match per_measure.iter_mut().find(|(i, _)| *i == index) {
+                    Some((_, widths)) => widths.push(width),
+                    None => per_measure.push((index, vec![width])),
+                }
+            }
+            all_widths.push(width);
+        }
+        all_widths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let book_width = all_widths
+            .get(all_widths.len() / 2)
+            .copied()
+            .unwrap_or(0.0);
+        if book_width > 4.0 {
+            let mut flagged: Vec<(f64, f32)> = Vec::new();
+            for (index, mut widths) in per_measure {
+                if widths.len() < 4 {
+                    continue;
+                }
+                widths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let median = widths[widths.len() / 2];
+                if median < book_width * 0.8 {
+                    if let Some(box_) = measures.get(index) {
+                        flagged.push((box_.score_start, median));
+                    }
+                }
+            }
+            flagged.sort_by(|a, b| {
+                (a.1 / book_width)
+                    .partial_cmp(&(b.1 / book_width))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for (score_start, head_width) in flagged.into_iter().take(16) {
+                report.squished_measures.push(QaSquishedMeasure {
+                    score_start,
+                    head_width,
+                    book_width,
+                });
+            }
         }
     }
     if !repairs.is_empty() {

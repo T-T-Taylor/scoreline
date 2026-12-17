@@ -58,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         features.total_feature_time() / features.frame_count() as f64
     };
-    let attack_times = audio_attacks(&features.frames, hop);
+    let attack_times = audio_attacks(&features.frames, &features.energies, hop);
     let flux = chroma_flux(&features.frames);
     let floor = median(&flux) * 1.5;
 

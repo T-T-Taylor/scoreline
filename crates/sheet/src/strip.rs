@@ -2651,37 +2651,37 @@ fn warp_uniform_measures(
             .map(|(run, _)| *run * norm)
             .sum();
         let gap = source - rigid;
-        // If the ink alone is wider than the target (a very dense
-        // measure squeezed into one cell), fall back to a uniform
-        // scale; otherwise every white gap shares the change equally —
-        // capped, so a misread sliver of white cannot open into a wide
-        // hole (whatever the cap costs in width comes back below).
-        let uniform = gap <= 0.5 || target <= rigid + 0.5;
-        let gap_scale = if uniform {
-            1.0
+        // Ink NEVER scales: a glyph printed at a fraction of its
+        // engraved width reads as a squished, misformed measure beside
+        // its 1:1 neighbours (the old uniform fallback printed dense
+        // measures' noteheads 22px wide next to 28px ones — a visible
+        // size step the user reports as inconsistency). Whitespace
+        // does the whole layout: gaps stretch (capped) toward the
+        // cell, and when the ink alone outruns the cell they close to
+        // zero and the measure advances past its wanted width by the
+        // excess — the cell ideal bends before a glyph does.
+        let gap_scale = if gap > 0.5 {
+            ((target - rigid) / gap).clamp(0.0, WARP_MAX_GAP_STRETCH)
         } else {
-            ((target - rigid) / gap).min(WARP_MAX_GAP_STRETCH)
+            1.0
         };
         let mut old_at = x0;
         let mut new_at = cursor;
         for (run, ink) in &runs {
             let run = *run * norm;
-            let new = if uniform {
-                run * target / source
-            } else if *ink {
-                run
-            } else {
-                run * gap_scale
-            };
+            let new = if *ink { run } else { run * gap_scale };
             old_at += run;
             new_at += new;
             push_knot(&mut olds, &mut news, old_at, new_at);
         }
         // The width the runs actually produced: with the gap cap in
-        // force this can fall short of the wanted cell — honor it
-        // rather than forcing the remainder through the box-edge pin,
-        // which would smear the last run instead.
-        let target = (new_at - cursor).min(target);
+        // force this can fall short of the wanted cell, and with the
+        // ink at 1:1 it can exceed it — honor the actual either way
+        // rather than clipping the advance (a clipped advance would
+        // start the next measure inside this one's ink) or forcing the
+        // remainder through the box-edge pin, which would smear the
+        // last run instead.
+        let target = new_at - cursor;
         // Pin the box edge exactly even when the last run's rounded
         // width left a fraction.
         if (old_at - x1).abs() < 0.05 {
@@ -2701,7 +2701,7 @@ fn warp_uniform_measures(
             let _ = writeln!(
                 file,
                 "measure {} x {:.2}..{:.2} source {source:.2} wanted {wanted:.2} target {target:.2} \
-                 rigid {rigid:.2} gap {gap:.2} uniform {uniform} covered {covered:.2} cursor {cursor:.2}",
+                 rigid {rigid:.2} gap {gap:.2} gap_scale {gap_scale:.2} covered {covered:.2} cursor {cursor:.2}",
                 box_.measure, box_.x0, box_.x1,
             );
         }

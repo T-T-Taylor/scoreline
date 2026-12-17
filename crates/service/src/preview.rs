@@ -34,7 +34,7 @@ use scoreline_sheet::{
 /// Bundle schema revision: bumped whenever the bundle's fields change
 /// meaning (new QA fields, geometry semantics) so cached bundles from
 /// an older build are rebuilt instead of served.
-pub const BUNDLE_VERSION: u32 = 13;
+pub const BUNDLE_VERSION: u32 = 14;
 
 /// One aligned note in audio time — everything the falling-notes layout
 /// needs and the sheet view's timing checks use.
@@ -431,6 +431,41 @@ pub fn build_preview_bundle(
             sliced.page + 1,
             sliced.system
         );
+    }
+    if !qa.unaccompanied_audio.is_empty() {
+        tracing::warn!(
+            count = qa.unaccompanied_audio.len(),
+            "highlight QA: the recording performs {} strikes with no light on and none \
+             coming on near them — the transcription lacks that material, so the sheet \
+             runs through it showing nothing (or the next section early)",
+            qa.unaccompanied_audio.len()
+        );
+        for attack in qa.unaccompanied_audio.iter().take(8) {
+            tracing::warn!(
+                audio_time = attack.audio_time,
+                "highlight QA: unaccompanied recording stretch at {}s",
+                attack.audio_time
+            );
+        }
+    }
+    if !qa.squished_measures.is_empty() {
+        tracing::warn!(
+            count = qa.squished_measures.len(),
+            "strip QA: {} measures print their noteheads a step smaller than the book's \
+             own — the reader sees a squished measure among full-size neighbours",
+            qa.squished_measures.len()
+        );
+        for measure in qa.squished_measures.iter().take(8) {
+            tracing::warn!(
+                score_start = measure.score_start,
+                head_width = measure.head_width,
+                book_width = measure.book_width,
+                "strip QA: measure at score {} prints heads {}px wide against the book's {}px",
+                measure.score_start,
+                measure.head_width,
+                measure.book_width
+            );
+        }
     }
     Ok(BuiltPreview {
         bundle,
