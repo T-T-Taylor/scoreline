@@ -458,8 +458,49 @@ impl SheetLayer {
             })
             .collect();
         qa_events.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        let qa = crate::qa::verify_lighting(&qa_events, &mut highlights, &strip.measures);
+        // The audit's blind spot, made visible: aligned notes whose
+        // spot carries no ink at all (the head was never found) are
+        // not proven and escape the coverage check. Count them — the
+        // aggregate must not look clean while a chord's ink was
+        // never located.
+        let mut inkless_samples: Vec<crate::qa::QaDarkNote> = Vec::new();
+        let mut inkless_notes = 0_usize;
+        for aligned in &timeline.notes {
+            let proven = spot_of
+                .get(&(
+                    aligned.score_start.to_bits(),
+                    aligned.pitch,
+                    aligned.track,
+                ))
+                .and_then(|index| strip.notes.get(*index))
+                .and_then(|spot| spot.as_ref())
+                .is_some_and(|spot| !spot.pixels.is_empty());
+            if proven {
+                continue;
+            }
+            inkless_notes += 1;
+            if inkless_samples.len() < 16 {
+                inkless_samples.push(crate::qa::QaDarkNote {
+                    pitch: aligned.pitch,
+                    track: aligned.track,
+                    score_time: aligned.score_start,
+                    audio_time: aligned.audio_start,
+                    x: 0.0,
+                    y: 0.0,
+                    origin: "Inkless".to_string(),
+                    repaired: false,
+                });
+            }
+        }
+        let qa = crate::qa::verify_lighting(
+            &qa_events,
+            &mut highlights,
+            &strip.measures,
+            &timeline.audio_attack_times,
+        );
         let mut qa = qa;
+        qa.inkless_notes = inkless_notes;
+        qa.inkless_samples = inkless_samples;
         qa.sliced_bands = strip
             .sliced_bands
             .iter()
@@ -1575,7 +1616,7 @@ mod tests {
             (&collapsed, 10.0, 12.0, 18.5, 64, 0),
             (&other_measure, 30.0, 32.0, 40.0, 67, 0),
         ];
-        let report = crate::qa::verify_lighting(&events, &mut highlights, &measures);
+        let report = crate::qa::verify_lighting(&events, &mut highlights, &measures, &[]);
         assert_eq!(report.repaired_notes, 1, "the collapsed beat was adopted");
         assert!(report.dark_notes.iter().all(|d| d.pitch == 67),
             "only the other-box note stays dark: {:?}", report.dark_notes);
@@ -1656,7 +1697,7 @@ mod tests {
             (&treble, 10.0_f64, 12.0_f64, 20.0_f64, 60_u8, 0_u16),
             (&second, 10.0, 12.0, 20.0, 64, 0),
         ];
-        let report = crate::qa::verify_lighting(&events, &mut highlights, &[]);
+        let report = crate::qa::verify_lighting(&events, &mut highlights, &[], &[]);
         assert_eq!(report.proven_notes, 2);
         assert_eq!(report.lit_notes, 1);
         assert_eq!(report.repaired_notes, 1, "the sibling adopted it");
@@ -1696,7 +1737,7 @@ mod tests {
             (&lit, 10.0_f64, 12.0_f64, 20.0_f64, 60_u8, 0_u16),
             (&far, 30.0, 32.0, 40.0, 64, 1),
         ];
-        let report = crate::qa::verify_lighting(&events, &mut highlights, &[]);
+        let report = crate::qa::verify_lighting(&events, &mut highlights, &[], &[]);
         assert_eq!(report.proven_notes, 2);
         assert_eq!(report.lit_notes, 1);
         assert_eq!(report.repaired_notes, 0);

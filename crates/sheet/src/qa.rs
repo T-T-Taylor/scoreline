@@ -57,6 +57,17 @@ pub struct QaReport {
     /// chopped notehead prints as a stem with a sliver, the "a note has
     /// been cut off" defect, even when its light is repaired.
     pub sliced_bands: Vec<QaSlicedBand>,
+    /// Recording strikes no light comes on for (isolated attacks
+    /// only), capped — the audible "it didn't light when I played it"
+    /// defect list.
+    pub unlit_attacks: Vec<QaUnlitAttack>,
+    /// Aligned notes with NO proven ink at all — the QA's coverage
+    /// audits proven-ink notes, so a note whose spot never found its
+    /// notehead escapes the audit silently. These are counted (and
+    /// sampled, earliest first, capped) so a build that cannot even
+    /// find its notes' ink says so.
+    pub inkless_notes: usize,
+    pub inkless_samples: Vec<QaDarkNote>,
 }
 
 /// One band whose left edge carries sliced ink (see
@@ -69,6 +80,19 @@ pub struct QaSlicedBand {
     pub page: usize,
     /// System index on that page.
     pub system: usize,
+}
+
+/// Recording attacks no light comes on for: the artist struck a note
+/// and nothing lit — either the alignment dropped the onset or the
+/// lights pin to wrong instants. The "chord did not light with its
+/// chord" class, audible as silence where a light should be.
+/// Only isolated attacks are audited (no neighbour attack within
+/// [`ATTACK_ISOLATION_S`]): a fast run's cluster members are
+/// indistinguishable from the attack detector's own echoes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QaUnlitAttack {
+    /// The recording time of the strike.
+    pub audio_time: f64,
 }
 
 /// How far from a lit sibling a dark member may sit and still be
@@ -89,11 +113,13 @@ const SAME_HEAD_PX: f32 = 6.0;
 /// collapse two printed beats into one instant, stranding the far
 /// beat's head), while ink in a *different* box stays dark — that is
 /// the cut-measure protection, and the audit must not light a measure
-/// the performance skipped.
+/// the performance skipped. `attacks` are the recording's own attack
+/// times: every isolated one must have a light starting near it.
 pub(crate) fn verify_lighting(
     events: &[(&NoteSpot, f64, f64, f64, u8, u16)],
     highlights: &mut Vec<Highlight>,
     measures: &[crate::strip::MeasureBox],
+    attacks: &[f64],
 ) -> QaReport {
     let mut report = QaReport::default();
     let onset_eps = 0.004_f64;
@@ -201,6 +227,28 @@ pub(crate) fn verify_lighting(
             }
         }
         index = end + 1;
+    }
+    // Isolated recording strikes with no light starting near them.
+    // The repair pass above saves *transcribed* notes; this audits
+    // the *recording* side — a strike the sheet never transcribed
+    // (the ghost pass should have lit its own ink) or a light pinned
+    // to the wrong instant both show up here.
+    const ATTACK_ISOLATION_S: f64 = 0.25;
+    const ATTACK_LIGHT_TOLERANCE_S: f64 = 0.15;
+    for (i, &attack) in attacks.iter().enumerate() {
+        let isolated = attacks
+            .iter()
+            .enumerate()
+            .all(|(j, &other)| j == i || (other - attack).abs() > ATTACK_ISOLATION_S);
+        if !isolated {
+            continue;
+        }
+        let lit = highlights
+            .iter()
+            .any(|h| (h.audio_start - attack).abs() <= ATTACK_LIGHT_TOLERANCE_S);
+        if !lit && report.unlit_attacks.len() < 32 {
+            report.unlit_attacks.push(QaUnlitAttack { audio_time: attack });
+        }
     }
     if !repairs.is_empty() {
         highlights.extend(repairs);

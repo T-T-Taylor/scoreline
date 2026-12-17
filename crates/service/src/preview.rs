@@ -34,7 +34,7 @@ use scoreline_sheet::{
 /// Bundle schema revision: bumped whenever the bundle's fields change
 /// meaning (new QA fields, geometry semantics) so cached bundles from
 /// an older build are rebuilt instead of served.
-pub const BUNDLE_VERSION: u32 = 3;
+pub const BUNDLE_VERSION: u32 = 11;
 
 /// One aligned note in audio time — everything the falling-notes layout
 /// needs and the sheet view's timing checks use.
@@ -388,6 +388,31 @@ pub fn build_preview_bundle(
             origin = %dark.origin,
             "highlight QA: dark note at onset"
         );
+    }
+    for attack in qa.unlit_attacks.iter().take(12) {
+        tracing::warn!(
+            audio_time = attack.audio_time,
+            "highlight QA: the recording strikes at {}s but no light comes on \
+             near it — the onset was dropped or the light pins to the wrong \
+             instant",
+            attack.audio_time
+        );
+    }
+    if qa.inkless_notes > 0 {
+        tracing::warn!(
+            count = qa.inkless_notes,
+            "highlight QA: {} aligned notes carry no proven ink at all — \
+             their noteheads were never located, so the coverage audit \
+             cannot see them",
+            qa.inkless_notes
+        );
+        for sample in qa.inkless_samples.iter().take(8) {
+            tracing::warn!(
+                pitch = sample.pitch,
+                audio_time = sample.audio_time,
+                "highlight QA: inkless note at onset"
+            );
+        }
     }
     for sliced in qa.sliced_bands.iter().take(24) {
         tracing::warn!(
