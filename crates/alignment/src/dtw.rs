@@ -442,7 +442,7 @@ fn refine_note_timing(
             .map(|(score, delta)| (score.to_bits(), *delta))
             .collect();
         let mut group_of: Vec<(f64, usize)> = Vec::new();
-        for (position, &index) in order.iter().enumerate() {
+        for (_position, &index) in order.iter().enumerate() {
             let start = aligned[index].score_start;
             match group_of.last_mut() {
                 Some((first, count)) if aligned[*first as usize].score_start == start => {
@@ -669,6 +669,15 @@ fn refine_note_timing(
                 pcs.iter()
                     .all(|&pc| present_at(t, pc) >= ABSENT_FLOOR)
             };
+            // A confident re-strike: EVERY pitch of the group clearly
+            // sounding. A weak return is the next chord's onset
+            // transient smearing a bin back over the floor (the
+            // 33.36s chord's D read 0.24 at 34.93 — transient), not
+            // the note returning.
+            let strong_at = |t: f64| {
+                pcs.iter()
+                    .all(|&pc| present_at(t, pc) >= 0.5)
+            };
             let in_window: Vec<f64> = attacks
                 .iter()
                 .copied()
@@ -683,12 +692,14 @@ fn refine_note_timing(
             };
             // The first attack after the dip where the pitches return,
             // unclaimed by any other group's onset.
+            // The first attack after the dip where the pitches return
+            // STRONGLY, unclaimed by any other group's onset.
             let return_t = in_window
                 .iter()
                 .copied()
                 .filter(|&attack| {
                     attack > dip_t
-                        && voiced_at(attack)
+                        && strong_at(attack)
                         && !group_onsets.iter().any(|(other_first, other_onset)| {
                             *other_first != first_index
                                 && (*other_onset - attack).abs() <= 0.06
