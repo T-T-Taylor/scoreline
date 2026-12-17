@@ -365,7 +365,6 @@ pub(crate) fn build_played_sequence(repeats: &[MeasureRepeat]) -> Vec<usize> {
             // Out of the ending region: the next section's endings
             // count passes from one again.
             pass = 1;
-            leaving_ending = false;
         }
         if repeat.forward && !section_open {
             repeat_start = i;

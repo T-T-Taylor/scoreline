@@ -1568,7 +1568,7 @@ fn refine_note_timing(
     // and content the transcription invented skip rather than drag —
     // pins the surviving onsets onto audible events.
     let attacks = audio_attacks(audio_frames, energies, hop);
-    let attack_knots = assign_onsets_to_attacks(aligned, audio_frames, hop, &attacks);
+    let attack_knots = assign_onsets_to_attacks(aligned, audio_frames, energies, hop, &attacks);
     if std::env::var("SCORELINE_ALIGN_DEBUG").is_ok() {
         let matched: std::collections::HashMap<u64, f64> = attack_knots
             .iter()
@@ -1753,7 +1753,39 @@ fn refine_note_timing(
             if ahead.len() < GAP_MIN_ATTACKS {
                 continue;
             }
-            let handover = ahead[ahead.len() - 1];
+            // A group parked just before its own strike (silence/decay,
+            // no attack near its position) is not sitting in an
+            // unprinted flourish: if the first attack ahead already
+            // voices the group's chord, that attack is the group's
+            // onset, not the run's handover point. Without this, a
+            // skipped chord before another chord's attack was pushed
+            // onto the NEXT chord's last transient peak.
+            let first_ahead = ahead[0];
+            let first_voiced = {
+                let frame = ((first_ahead / hop).round() as usize).min(total - 1);
+                let presence = |pc: usize| -> f64 {
+                    (frame.saturating_sub(2)..=(frame + 8).min(total - 1))
+                        .map(|f| f64::from(audio_frames[f][pc]))
+                        .fold(f64::MIN, f64::max)
+                };
+                if pcs.len() >= 3 {
+                    let present = pcs.iter().filter(|&&pc| presence(pc) >= 0.08).count();
+                    present + 1 >= pcs.len()
+                } else {
+                    pcs.iter().all(|&pc| presence(pc) >= 0.08)
+                }
+            };
+            let attack_near_position = attacks
+                .iter()
+                .any(|&attack| (attack - position).abs() <= 0.15);
+            let handover = if !attack_near_position
+                && first_ahead - position <= 0.5
+                && first_voiced
+            {
+                first_ahead
+            } else {
+                ahead[ahead.len() - 1]
+            };
             let shift = handover - position;
             for member in 0..count {
                 let note = &mut aligned[order[first_position + member]];
@@ -2737,6 +2769,7 @@ fn pick_flux_peaks(flux: &[f64], absolute_floor: f64) -> Vec<usize> {
 fn assign_onsets_to_attacks(
     aligned: &[AlignedNoteEvent],
     audio_frames: &[[f32; 12]],
+    energies: &[f32],
     hop: f64,
     attacks: &[f64],
 ) -> Vec<(f64, f64)> {
@@ -2759,8 +2792,17 @@ fn assign_onsets_to_attacks(
     /// attack it actually sounds on. The medley's E+F# at 1:15 sat
     /// 0.57 s past its printed attack — just outside ±0.51 s.
     const RESCUE_REACH: i32 = 18;
+    /// When there is no attack in the ordinary reach at all, the group
+    /// is parked on a sustain/decay plateau (typically a final chord
+    /// whose long ring the warp spread its onset into). A strong
+    /// earlier attack that voices the whole chord and whose decay the
+    /// group is sitting in is then the true strike even seconds back.
+    const LONG_RESCUE_REACH: i32 = 44;
     /// A rescue match must be this well voiced to earn the long move.
     const RESCUE_FIT_FLOOR: f64 = 0.50;
+    /// With no attack at all nearby, sitting in a long decay: the move
+    /// to the voiced strike the decay belongs to is nearly certain.
+    const LONG_RESCUE_DEVIATION_COST: f64 = 0.05;
     /// Per second of deviation for a rescue match. The ordinary
     /// deviation price doubles as "staying is probably right"; here
     /// staying is *provably* wrong (no attack in reach voices the
@@ -2783,6 +2825,16 @@ fn assign_onsets_to_attacks(
     // Unit-normalized audio: presence reads pitch-class bins, not raw
     // magnitudes (the mix's loudness contour must not bias votes).
     let audio: Vec<[f32; 12]> = audio_frames.iter().map(unit).collect();
+
+    let peak_energy = energies.iter().copied().fold(0.0_f32, f32::max);
+    let local_energy = |frame: usize| -> f32 {
+        let lo = frame.saturating_sub(2);
+        let hi = (frame + 2).min(energies.len().saturating_sub(1));
+        energies
+            .get(lo..=hi)
+            .map(|slice| slice.iter().copied().fold(0.0_f32, f32::max))
+            .unwrap_or(0.0)
+    };
 
     // Onset groups in score order (chord members share a score start).
     let mut order: Vec<usize> = (0..aligned.len()).collect();
@@ -2890,6 +2942,15 @@ fn assign_onsets_to_attacks(
     for g in 0..groups.len() {
         let start = aligned[groups[g].1[0]].audio_start;
         let pcs = &group_pcs[g];
+        let current_frame = frame_of(start);
+        // Skipping an onset parked in true silence (below 0.05% of
+        // the recording's peak, i.e. digital quiet, not a soft decay
+        // tail) earns no reward: a note cannot begin where nothing
+        // sounds.
+        let in_silence = peak_energy > 0.0
+            && f64::from(local_energy(current_frame))
+                < f64::from(peak_energy) * 0.0005;
+        let silence_skip_penalty = if in_silence { 0.3 } else { 0.0 };
         let voiced = |attack_frame: usize| -> bool {
             if pcs.len() >= 3 {
                 // In a larger chord one printed member can be masked
@@ -2918,11 +2979,13 @@ fn assign_onsets_to_attacks(
         // landing the printed eighth 0.57 s early.
         let mut matches: Vec<(usize, f64)> = Vec::new(); // (attack index, cost)
         let mut voiced_in_reach = false;
+        let mut any_attack_in_reach = false;
         for (j, &attack_t) in attacks.iter().enumerate() {
             let dt = attack_t - start;
             if dt.abs() > reach {
                 continue;
             }
+            any_attack_in_reach = true;
             let af = frame_of(attack_t);
             if pcs.len() >= 2 && !voiced(af) {
                 continue;
@@ -2938,10 +3001,22 @@ fn assign_onsets_to_attacks(
         // really voices the chord, demanding a strong fit so masked
         // or invented notes stay on their stage-1 position.
         if pcs.len() >= 2 && !voiced_in_reach {
-            let rescue = RESCUE_REACH as f64 * SHIFT_STEP as f64 * hop;
+            let rescue_units = if any_attack_in_reach {
+                RESCUE_REACH
+            } else {
+                LONG_RESCUE_REACH
+            };
+            let base_rescue = RESCUE_REACH as f64 * SHIFT_STEP as f64 * hop;
+            let rescue = rescue_units as f64 * SHIFT_STEP as f64 * hop;
             for (j, &attack_t) in attacks.iter().enumerate() {
                 let dt = attack_t - start;
                 if dt.abs() <= reach || dt.abs() > rescue {
+                    continue;
+                }
+                // The extended reach is specifically for an onset
+                // parked in the decay of an earlier strike; forward
+                // moves stay within the ordinary rescue reach.
+                if !any_attack_in_reach && dt > base_rescue {
                     continue;
                 }
                 let af = frame_of(attack_t);
@@ -2952,7 +3027,12 @@ fn assign_onsets_to_attacks(
                 if fit < RESCUE_FIT_FLOOR {
                     continue;
                 }
-                matches.push((j, -fit + RESCUE_DEVIATION_COST * dt.abs()));
+                let rescue_deviation = if any_attack_in_reach {
+                    RESCUE_DEVIATION_COST
+                } else {
+                    LONG_RESCUE_DEVIATION_COST
+                };
+                matches.push((j, -fit + rescue_deviation * dt.abs()));
             }
         }
         let mut next: Vec<Cell> = Vec::with_capacity(a_count);
@@ -2985,7 +3065,7 @@ fn assign_onsets_to_attacks(
             // the DP had actually chosen (the 42 s melody A skipped
             // although its match beat skip by 0.7).
             let skip_cell = Cell {
-                cost: inherited.cost - MATCH_FLOOR,
+                cost: inherited.cost - MATCH_FLOOR + silence_skip_penalty,
                 decision: None,
                 prev_k: k,
             };
@@ -4113,7 +4193,7 @@ mod tests {
             note(62, 2.10, 2.100),
         ];
 
-        let knots = assign_onsets_to_attacks(&aligned, &frames, HOP, &audio_attacks(&frames, &[], HOP));
+        let knots = assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &audio_attacks(&frames, &[], HOP));
         let target = |score: f64| -> f64 {
             let (_, delta) = knots
                 .iter()
@@ -4167,6 +4247,105 @@ mod tests {
             assert!(t >= previous, "knots must stay ordered: {knots:?}");
             previous = t;
         }
+    }
+
+    #[test]
+    fn a_chord_parked_in_its_decay_rescues_to_the_earlier_strike() {
+        // The end-of-song case: stage 1 spreads the final chord's long
+        // ring across the printed duration and parks its onset inside
+        // that decay, seconds past the real strike. With no attack in
+        // the ordinary reach, the extended rescue must find the
+        // earlier attack that voices the whole chord.
+        const HOP: f64 = 0.01;
+        let total = 400_usize;
+        let mut frames = vec![[0.0_f32; 12]; total];
+        for range in [50..=99_usize, 150..=399] {
+            for f in range {
+                let wobble = 1.0 + 0.01 * (f % 3) as f32;
+                for &pc in &[0_usize, 4, 7] {
+                    frames[f][pc] = wobble;
+                }
+            }
+        }
+        let mut energies = vec![1.0_f32; total];
+        for f in 50..=99 {
+            energies[f] = 10_000.0;
+        }
+        for f in 150..=399 {
+            energies[f] = 10_000.0;
+        }
+        let note = |pitch: u8, score: f64, audio: f64| AlignedNoteEvent {
+            pitch,
+            audio_start: audio,
+            audio_end: audio + 0.5,
+            score_start: score,
+            score_end: score + 0.5,
+            velocity: 90,
+            track: 0,
+            confidence: 1.0,
+        };
+        let aligned = vec![
+            note(60, 0.50, 0.50),
+            note(64, 0.50, 0.50),
+            note(67, 0.50, 0.50),
+            note(60, 1.50, 2.60),
+            note(64, 1.50, 2.60),
+            note(67, 1.50, 2.60),
+        ];
+        let knots = assign_onsets_to_attacks(&aligned, &frames, &energies, HOP, &[0.50, 1.50]);
+        let target = knots
+            .iter()
+            .find(|(score, _)| (score - 1.50).abs() < 1e-9)
+            .map(|(_, delta)| 2.60 + delta)
+            .expect("final chord must pin");
+        assert!(
+            (target - 1.50).abs() < 0.03,
+            "chord parked in its decay must rescue to the 1.50 strike: {target:.3}"
+        );
+    }
+
+    #[test]
+    fn a_group_parked_in_silence_matches_the_attack_just_beyond_normal_pricing() {
+        // Stage 1 put the chord's onset in digital silence before its
+        // strike; the ordinary deviation price would skip the attack
+        // (three-bin fit ≈0.58, delta 0.30 s: -0.58 + 0.45 = -0.13 >
+        // skip -0.35). A note cannot begin where nothing sounds, so the
+        // silence skip penalty lets the voiced attack win.
+        const HOP: f64 = 0.01;
+        let total = 200_usize;
+        let mut frames = vec![[0.0_f32; 12]; total];
+        for f in 90..=199 {
+            let wobble = 1.0 + 0.01 * (f % 3) as f32;
+            for &pc in &[0_usize, 4, 7] {
+                frames[f][pc] = wobble;
+            }
+        }
+        let mut energies = vec![1.0_f32; total];
+        for f in 90..=199 {
+            energies[f] = 10_000.0;
+        }
+        let notes: Vec<AlignedNoteEvent> = [60_u8, 64, 67, 72]
+            .iter()
+            .map(|&pitch| AlignedNoteEvent {
+                pitch,
+                audio_start: 0.60,
+                audio_end: 0.85,
+                score_start: 0.50,
+                score_end: 0.75,
+                velocity: 90,
+                track: 0,
+                confidence: 1.0,
+            })
+            .collect();
+        let knots = assign_onsets_to_attacks(&notes, &frames, &energies, HOP, &[0.90, 1.90]);
+        let target = knots
+            .first()
+            .map(|(_, delta)| 0.60 + delta)
+            .expect("silent onset must pin");
+        assert!(
+            (target - 0.90).abs() < 0.03,
+            "silent onset must match the 0.90 attack: {target:.3}"
+        );
     }
 
     #[test]
