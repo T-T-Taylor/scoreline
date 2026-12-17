@@ -34,7 +34,7 @@ use scoreline_sheet::{
 /// Bundle schema revision: bumped whenever the bundle's fields change
 /// meaning (new QA fields, geometry semantics) so cached bundles from
 /// an older build are rebuilt instead of served.
-pub const BUNDLE_VERSION: u32 = 19;
+pub const BUNDLE_VERSION: u32 = 24;
 
 /// One aligned note in audio time — everything the falling-notes layout
 /// needs and the sheet view's timing checks use.

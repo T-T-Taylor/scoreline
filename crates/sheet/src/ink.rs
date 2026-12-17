@@ -969,6 +969,18 @@ pub(crate) fn head_from_center(
 /// ~1.15× taller than wide. The bass clef's ball gathers its two
 /// dots into a window ~1.3× taller than wide; a flat's bowl and stem
 /// reach ~1.7. Measured across this score's 14 bands.
+///
+/// A chord's inner head has its stem running THROUGH the window —
+/// up past the top note and down past the bottom — so the stem's
+/// sliver spans the window's full height and pushes a plain head
+/// past the gate (a 27×33 window, 1.22×, on the 956.63s dyad's
+/// upper head). Glyph ascenders and dots run one way only: a flat's
+/// stem never reaches the bowl's bottom row, the bass clef's dots
+/// never reach its top row. Columns inked from the window's top row
+/// to its bottom row are a passing stem; drop them and measure the
+/// head's own box. Head pixels are distinct coordinates, so a
+/// column's pixel count equals the window height exactly when it
+/// spans every row.
 fn window_too_tall(pixels: &[(i32, i32)]) -> bool {
     let Some((min_x, min_y)) = pixels
         .iter()
@@ -986,6 +998,37 @@ fn window_too_tall(pixels: &[(i32, i32)]) -> bool {
     };
     let w = (max_x - min_x + 1) as f32;
     let h = (max_y - min_y + 1) as f32;
+    if h <= w * 1.2 {
+        return false;
+    }
+    let width = (max_x - min_x + 1) as usize;
+    let mut column = vec![0_u32; width];
+    for &(x, _) in pixels {
+        column[(x - min_x) as usize] += 1;
+    }
+    let span = (max_y - min_y + 1) as u32;
+    let through: Vec<bool> = column.iter().map(|&n| n == span).collect();
+    if !through.iter().any(|&t| t) {
+        return true;
+    }
+    let mut rest_min_x = i32::MAX;
+    let mut rest_min_y = i32::MAX;
+    let mut rest_max_x = i32::MIN;
+    let mut rest_max_y = i32::MIN;
+    for &(x, y) in pixels {
+        if through[(x - min_x) as usize] {
+            continue;
+        }
+        rest_min_x = rest_min_x.min(x);
+        rest_min_y = rest_min_y.min(y);
+        rest_max_x = rest_max_x.max(x);
+        rest_max_y = rest_max_y.max(y);
+    }
+    if rest_min_x == i32::MAX {
+        return true;
+    }
+    let w = (rest_max_x - rest_min_x + 1) as f32;
+    let h = (rest_max_y - rest_min_y + 1) as f32;
     h > w * 1.2
 }
 
@@ -1686,6 +1729,63 @@ mod tests {
             !heads.iter().any(|h| h.kind == HeadKind::Hollow),
             "a flat's bowl must not claim a hollow head: {heads:?}"
         );
+    }
+
+    #[test]
+    fn a_chord_heads_through_stem_does_not_trip_the_tall_gate() {
+        // An oval head with a stem passing the window's full height
+        // at its right edge: the stem alone makes the window too
+        // tall, but the head is a plain slanted oval.
+        let space = 20.0_f32;
+        let reach = (space * 0.75) as i32;
+        let mut pixels: Vec<(i32, i32)> = Vec::new();
+        for y in -reach..=reach {
+            for x in -reach..=reach {
+                let fx = x as f32 / (space * 0.48);
+                let fy = y as f32 / (space * 0.52);
+                if fx * fx + fy * fy <= 1.0 {
+                    pixels.push((x, y));
+                }
+            }
+        }
+        // The head oval alone passes.
+        assert!(!window_too_tall(&pixels), "plain oval head");
+        // A through-stem at the right edge, spanning the window.
+        let stem: Vec<(i32, i32)> = (-reach..=reach)
+            .flat_map(|y| [(reach - 3, y), (reach - 2, y), (reach - 1, y)])
+            .filter(|p| !pixels.contains(p))
+            .collect();
+        let mut with_stem = pixels.clone();
+        with_stem.extend(stem);
+        let (min_x, _) = with_stem.iter().fold((i32::MAX, 0), |a, p| (a.0.min(p.0), 0));
+        let (max_x, _) = with_stem.iter().fold((i32::MIN, 0), |a, p| (a.0.max(p.0), 0));
+        let (_, min_y) = with_stem.iter().fold((0, i32::MAX), |a, p| (0, a.1.min(p.1)));
+        let (_, max_y) = with_stem.iter().fold((0, i32::MIN), |a, p| (0, a.1.max(p.1)));
+        assert!(
+            (max_y - min_y + 1) as f32 > (max_x - min_x + 1) as f32 * 1.2,
+            "the through-stem window really is too tall before the stem is dropped"
+        );
+        assert!(
+            !window_too_tall(&with_stem),
+            "a through-stem is not the head's height"
+        );
+        // A flat-like ascender (one-sided stem, bowl at its foot)
+        // still trips the gate.
+        let mut flat: Vec<(i32, i32)> = Vec::new();
+        for y in -reach..=(reach - 6) {
+            flat.push((-reach + 4, y));
+            flat.push((-reach + 5, y));
+        }
+        for y in (reach - 14)..=reach {
+            for x in (-reach + 2)..=(reach - 6) {
+                let fx = (x - (-reach + 8)) as f32 / 9.0;
+                let fy = (y - (reach - 5)) as f32 / 7.0;
+                if fx * fx + fy * fy <= 1.0 {
+                    flat.push((x, y));
+                }
+            }
+        }
+        assert!(window_too_tall(&flat), "flat bowl + ascender stays rejected");
     }
 
     #[test]

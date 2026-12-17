@@ -713,6 +713,67 @@ fn refine_note_timing(
                     note.audio_start += shift;
                     note.audio_end = (note.audio_end + shift).max(note.audio_start + 0.05);
                 }
+                continue;
+            }
+            // Whole-chord transit: the attack-list rule above needs
+            // an unvoiced attack after the last dip; a dense flourish
+            // can hide the return before a later decay dip, and its
+            // global flux floor misses soft run peaks. A multi-pitch
+            // chord whose matched onset is not confidently sounding
+            // (every pitch's ±2-frame mean below 0.5 — the mean
+            // smooths frame alternation without letting a one-frame
+            // spike count as a strike), whose whole pitch set is
+            // simultaneously absent inside its own window, and which
+            // then sounds every pitch strongly at an unclaimed time
+            // cannot be sitting on its real strike. The boundary-2
+            // dyad matched the run's transit at 65.34 and truly
+            // strikes at 66.91. Single-pitch dips are decay/re-strike
+            // coincidences and stay on their attacked onset; a chord
+            // already sounding at its matched onset is not a transit.
+            if pcs.len() < 2 {
+                continue;
+            }
+            let onset_frame = ((onset / hop).round() as usize).min(total - 1);
+            let onset_weak = pcs.iter().all(|&pc| {
+                let lo = onset_frame.saturating_sub(2);
+                let hi = (onset_frame + 2).min(total - 1);
+                let mean = (lo..=hi)
+                    .map(|f| f64::from(audio_frames[f][pc]))
+                    .sum::<f64>()
+                    / (hi - lo + 1) as f64;
+                mean < 0.5
+            });
+            if !onset_weak {
+                continue;
+            }
+            let lo_frame = (((onset + 0.15) / hop).ceil() as usize).min(total - 1);
+            let hi_frame = ((window_end / hop).round() as usize).min(total - 1);
+            let mut dipped = false;
+            let mut chord_return = None;
+            for frame in lo_frame..=hi_frame {
+                let t = frame as f64 * hop;
+                if pcs.iter().all(|&pc| present_at(t, pc) < ABSENT_FLOOR) {
+                    dipped = true;
+                }
+                if dipped
+                    && t - onset >= DIP_RETURN_MIN_S
+                    && pcs.iter().all(|&pc| present_at(t, pc) >= 0.5)
+                {
+                    if !group_onsets.iter().any(|(other_first, other_onset)| {
+                        *other_first != first_index && (*other_onset - t).abs() <= 0.06
+                    }) {
+                        chord_return = Some(t);
+                    }
+                    break;
+                }
+            }
+            if let Some(return_t) = chord_return {
+                let shift = return_t - onset;
+                for member in 0..count {
+                    let note = &mut aligned[order[first_position + member]];
+                    note.audio_start += shift;
+                    note.audio_end = (note.audio_end + shift).max(note.audio_start + 0.05);
+                }
             }
         }
         // Restore score-order monotonicity after the pins.
