@@ -1645,29 +1645,32 @@ pub fn build_strip_with(
         // Matcher trace: the prediction each note placed at and the
         // head the assignment gave it (SCORELINE_STRIP_DEBUG_DIR) —
         // pairing defects (a stolen neighbour head, a stranded own
-        // head) are invisible in the aggregate counts.
+        // head) are invisible in the aggregate counts. Best-effort: a
+        // missing debug directory must never kill a build.
         if let Ok(dir) = std::env::var("SCORELINE_STRIP_DEBUG_DIR") {
             use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
+            if let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(std::path::Path::new(&dir).join("matches.txt"))
-                .unwrap();
-            for (ni, &note_index) in note_indices.iter().enumerate() {
-                let (px, py, _) = predictions[note_index].expect("band holds placed notes only");
-                let matched = pairs.iter().find(|&&(i, _)| i == ni);
-                let head = matched.map(|&(_, hj)| &band_heads[hj]);
-                let _ = writeln!(
-                    file,
-                    "note {} pitch {} pred ({:.1}, {:.1}) -> {} ({:.1}, {:.1})",
-                    note_index,
-                    score.notes.get(note_index).map_or(0, |n| n.pitch),
-                    px,
-                    py,
-                    head.map_or("SKIP", |_| "head"),
-                    head.map_or(0.0, |h| h.cx),
-                    head.map_or(0.0, |h| h.cy),
-                );
+            {
+                for (ni, &note_index) in note_indices.iter().enumerate() {
+                    let (px, py, _) =
+                        predictions[note_index].expect("band holds placed notes only");
+                    let matched = pairs.iter().find(|&&(i, _)| i == ni);
+                    let head = matched.map(|&(_, hj)| &band_heads[hj]);
+                    let _ = writeln!(
+                        file,
+                        "note {} pitch {} pred ({:.1}, {:.1}) -> {} ({:.1}, {:.1})",
+                        note_index,
+                        score.notes.get(note_index).map_or(0, |n| n.pitch),
+                        px,
+                        py,
+                        head.map_or("SKIP", |_| "head"),
+                        head.map_or(0.0, |h| h.cx),
+                        head.map_or(0.0, |h| h.cy),
+                    );
+                }
             }
         }
         for &(ni, hj) in &pairs {
@@ -2693,17 +2696,20 @@ fn warp_uniform_measures(
         }
         if let Ok(dir) = std::env::var("SCORELINE_STRIP_DEBUG_DIR") {
             use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
+            // Best-effort: a missing debug directory must never kill a
+            // build that took twelve minutes.
+            if let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(std::path::Path::new(&dir).join("boxes.txt"))
-                .unwrap();
-            let _ = writeln!(
-                file,
-                "measure {} x {:.2}..{:.2} source {source:.2} wanted {wanted:.2} target {target:.2} \
-                 rigid {rigid:.2} gap {gap:.2} gap_scale {gap_scale:.2} covered {covered:.2} cursor {cursor:.2}",
-                box_.measure, box_.x0, box_.x1,
-            );
+            {
+                let _ = writeln!(
+                    file,
+                    "measure {} x {:.2}..{:.2} source {source:.2} wanted {wanted:.2} target {target:.2} \
+                     rigid {rigid:.2} gap {gap:.2} gap_scale {gap_scale:.2} covered {covered:.2} cursor {cursor:.2}",
+                    box_.measure, box_.x0, box_.x1,
+                );
+            }
         }
         cursor += target;
         previous_x1 = x1;
