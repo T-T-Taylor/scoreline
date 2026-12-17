@@ -127,6 +127,21 @@ pub enum NoteSpotOrigin {
     Prediction,
 }
 
+impl NoteSpotOrigin {
+    /// The QA/bundle name for this mint (`HeadInk`, `ChordInk`, …) —
+    /// carried on every highlight so a light sitting on the wrong ink
+    /// names its maker.
+    pub fn origin_name(&self) -> &'static str {
+        match self {
+            NoteSpotOrigin::HeadInk => "HeadInk",
+            NoteSpotOrigin::SnappedInk => "SnappedInk",
+            NoteSpotOrigin::ChordInk => "ChordInk",
+            NoteSpotOrigin::ProvenInk => "ProvenInk",
+            NoteSpotOrigin::Prediction => "Prediction",
+        }
+    }
+}
+
 /// A filled-head erosion core the detector rejected, with the gate
 /// that rejected it — the fusion diagnostic for never-lit notes. When
 /// a printed notehead never highlights, a real core that failed a
@@ -1819,6 +1834,19 @@ pub fn build_strip_with(
                             space,
                             &placement_staff_rows[band],
                         );
+                        if std::env::var("SCORELINE_SNAP_DEBUG").is_ok() {
+                            eprintln!(
+                                "snap debug: note {} pitch {} blob ({:.1},{:.1}) {}px \
+                                 pitch row {:.1} grown {}px",
+                                note_index,
+                                score.notes.get(note_index).map_or(0, |n| n.pitch),
+                                snapped_spot.x,
+                                snapped_spot.y,
+                                pixels.len(),
+                                y,
+                                grown.len(),
+                            );
+                        }
                         if !grown.is_empty() {
                             pixels.extend(grown);
                             pixels

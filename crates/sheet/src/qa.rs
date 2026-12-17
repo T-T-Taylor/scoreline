@@ -197,13 +197,7 @@ pub(crate) fn verify_lighting(
                             && box_of(h.spot.x) == member_box
                     })
                 });
-            let origin = match spot.origin {
-                NoteSpotOrigin::HeadInk => "HeadInk",
-                NoteSpotOrigin::SnappedInk => "SnappedInk",
-                NoteSpotOrigin::ChordInk => "ChordInk",
-                NoteSpotOrigin::ProvenInk => "ProvenInk",
-                NoteSpotOrigin::Prediction => "Prediction",
-            };
+            let origin = spot.origin.origin_name();
             let repaired = sibling.is_some();
             if repaired {
                 let sibling = sibling.expect("repaired implies a sibling");
@@ -221,7 +215,7 @@ pub(crate) fn verify_lighting(
                     audio_time: audio_start,
                     x: spot.x,
                     y: spot.y,
-                    origin: origin.to_string(),
+                    origin: spot.origin.origin_name().to_string(),
                     repaired: false,
                 });
             }

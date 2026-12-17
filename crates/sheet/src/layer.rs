@@ -1271,6 +1271,30 @@ fn deduplicate_highlights(highlights: &mut Vec<Highlight>) {    if highlights.le
                 && (existing.spot.y - highlight.spot.y).abs() <= DEDUP_SAME_HEAD_PX
             {
                 existing.audio_end = existing.audio_end.max(highlight.audio_end);
+                // The merged light keeps BOTH sets' ink: a mate riding
+                // the same head can carry pitch-row growth the other
+                // lacks (the 38.24s chord's top arc lived only in the
+                // rider's set and went dark when the rider merged away).
+                let mut pixels = existing.spot.pixels.clone();
+                pixels.extend(highlight.spot.pixels.iter().copied());
+                pixels.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                pixels.dedup();
+                let (min_x, min_y) = pixels
+                    .iter()
+                    .copied()
+                    .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+                    .expect("merged pixels non-empty");
+                let (max_x, max_y) = pixels
+                    .iter()
+                    .copied()
+                    .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+                    .expect("merged pixels non-empty");
+                let space = (existing.spot.half_w / 0.35).max(existing.spot.half_h / 0.3);
+                existing.spot.half_w = ((max_x - min_x + 1) as f32 * 0.5)
+                    .max(space * 0.35);
+                existing.spot.half_h = ((max_y - min_y + 1) as f32 * 0.5)
+                    .max(space * 0.3);
+                existing.spot.pixels = pixels;
                 merged = true;
                 break;
             }

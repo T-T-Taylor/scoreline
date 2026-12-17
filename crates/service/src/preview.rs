@@ -34,7 +34,7 @@ use scoreline_sheet::{
 /// Bundle schema revision: bumped whenever the bundle's fields change
 /// meaning (new QA fields, geometry semantics) so cached bundles from
 /// an older build are rebuilt instead of served.
-pub const BUNDLE_VERSION: u32 = 11;
+pub const BUNDLE_VERSION: u32 = 13;
 
 /// One aligned note in audio time — everything the falling-notes layout
 /// needs and the sheet view's timing checks use.
@@ -59,6 +59,10 @@ pub struct PreviewHighlight {
     pub half_w: f32,
     pub half_h: f32,
     pub track: u16,
+    /// Which mint produced the light's ink (`HeadInk`, `SnappedInk`,
+    /// `ChordInk`, `ProvenInk`, `Ghost`) — triage for lights that sit
+    /// on the wrong ink.
+    pub origin: String,
     /// Exact ink pixels of the notehead in strip coordinates.
     pub pixels: Vec<[i32; 2]>,
 }
@@ -317,6 +321,7 @@ pub fn build_preview_bundle(
             half_w: highlight.spot.half_w,
             half_h: highlight.spot.half_h,
             track: highlight.spot.track,
+            origin: highlight.spot.origin.origin_name().to_string(),
             pixels: highlight
                 .spot
                 .pixels
