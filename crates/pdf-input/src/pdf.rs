@@ -132,6 +132,124 @@ pub fn page_glyphs(pdf_path: &Path, dpi: u32) -> Result<Vec<Vec<PageGlyph>>, Pdf
     Ok(pages)
 }
 
+/// Extracts each page's printed *title* — the large text line a
+/// songbook prints above the first system — in page order.
+///
+/// A title page opens a new song (movement): the strip keeps that
+/// page's clef/key/time header instead of splicing its first system
+/// into the previous song's run. Detection reads the PDF's text layer,
+/// so scanned PDFs return one `None` per page (the strip then keeps
+/// cutting repeated headers as before). A title is a large glyph line
+/// (≥ 1.3% of the page height — body text and side notes run ~0.9%,
+/// titles ~2%) in the page's top third.
+pub fn page_titles(pdf_path: &Path, dpi: u32) -> Result<Vec<Option<String>>, PdfInputError> {
+    let pdfium = bind_pdfium()?;
+    let document = pdfium.load_pdf_from_file(pdf_path, None)?;
+    let mut pages = Vec::with_capacity(document.pages().len() as usize);
+    for index in 0..document.pages().len() {
+        let page = document.pages().get(index)?;
+        if !matches!(page.rotation(), Ok(PdfPageRenderRotation::None)) {
+            pages.push(None);
+            continue;
+        }
+        let page_width = page.width().value;
+        let page_height = page.height().value;
+        if page_width <= 0.0 || page_height <= 0.0 {
+            pages.push(None);
+            continue;
+        }
+        let target_width = (page_width * dpi as f32 / 72.0).round().max(1000.0);
+        let scale = target_width / page_width;
+        let Ok(text) = page.text() else {
+            pages.push(None);
+            continue;
+        };
+        // (left, right, top, bottom, symbol) in page-image pixels.
+        let mut glyphs: Vec<(f32, f32, f32, f32, char)> = Vec::new();
+        for ch in text.chars().iter() {
+            if is_notation_font(&ch.font_name()) {
+                continue;
+            }
+            let Ok(bounds) = ch.tight_bounds() else {
+                continue;
+            };
+            let (left, right) = (bounds.left().value * scale, bounds.right().value * scale);
+            let top = (page_height - bounds.top().value) * scale;
+            let bottom = (page_height - bounds.bottom().value) * scale;
+            let (top, bottom) = (top.min(bottom), top.max(bottom));
+            if right <= left || bottom <= top {
+                continue;
+            }
+            glyphs.push((left, right, top, bottom, ch.unicode_char().unwrap_or(' ')));
+        }
+        pages.push(find_title(&glyphs, page_height * scale));
+    }
+    Ok(pages)
+}
+
+/// Picks a page's title line among its non-notation glyphs: glyphs
+/// clustered by vertical overlap, then the tallest line that clears the
+/// title height gate and sits in the top third of the page.
+fn find_title(glyphs: &[(f32, f32, f32, f32, char)], page_height: f32) -> Option<String> {
+    struct Line {
+        top: f32,
+        bottom: f32,
+        height: f32,
+        glyphs: Vec<(f32, f32, char)>,
+    }
+    let mut lines: Vec<Line> = Vec::new();
+    for &(left, right, top, bottom, symbol) in glyphs {
+        let height = bottom - top;
+        let center = (top + bottom) * 0.5;
+        let line = lines.iter_mut().find(|line| {
+            let line_center = (line.top + line.bottom) * 0.5;
+            let span = line.height.max(height);
+            (line_center - center).abs() <= 0.5 * span && (line.top - top).abs() <= 0.45 * span
+        });
+        match line {
+            Some(line) => {
+                line.top = line.top.min(top);
+                line.bottom = line.bottom.max(bottom);
+                line.height = (line.bottom - line.top).max(line.height);
+                line.glyphs.push((left, right, symbol));
+            }
+            None => lines.push(Line {
+                top,
+                bottom,
+                height,
+                glyphs: vec![(left, right, symbol)],
+            }),
+        }
+    }
+    let title = lines
+        .into_iter()
+        .filter(|line| {
+            let center = (line.top + line.bottom) * 0.5;
+            line.height >= 0.013 * page_height && center <= 0.35 * page_height
+        })
+        .max_by(|a, b| {
+            a.height
+                .partial_cmp(&b.height)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })?;
+    let height = title.height.max(1.0);
+    let mut chars = title.glyphs;
+    chars.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut text = String::new();
+    let mut last_right: Option<f32> = None;
+    for (left, right, symbol) in chars {
+        if let Some(previous) = last_right {
+            if left - previous > 0.25 * height && !symbol.is_whitespace() && !text.ends_with(' ') {
+                text.push(' ');
+            }
+        }
+        text.push(symbol);
+        last_right = Some(last_right.map_or(right, |previous| previous.max(right)));
+    }
+    let text = text.trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
 /// Binds pdfium, in order: an explicit library file from
 /// `SCORELINE_PDFIUM_LIB`, a dev checkout's own copy under
 /// `testdata/lib` (the workspace fixture, gitignored), then the system
@@ -216,4 +334,54 @@ pub fn render_pages(
         images.push(path);
     }
     Ok(images)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_title;
+
+    #[test]
+    fn a_large_title_line_is_found_and_smaller_lines_are_ignored() {
+        // A letter page at 300 dpi is ~3300 px tall.
+        let page_height = 3300.0;
+        let mut glyphs = Vec::new();
+        // Side notes at the top: ~32 px tall (0.97% of the page).
+        for (i, ch) in "Side Notes about the carol".chars().enumerate() {
+            let x = 180.0 + i as f32 * 22.0;
+            glyphs.push((x, x + 18.0, 240.0, 272.0, ch));
+        }
+        // The title line: 68 px tall (2.1%), in the top third. Word
+        // gaps are wider than the 0.25·height word-space threshold.
+        let mut x = 1000.0;
+        for ch in "The First Noel".chars() {
+            if ch == ' ' {
+                x += 34.0;
+                continue;
+            }
+            glyphs.push((x, x + 28.0, 620.0, 688.0, ch));
+            x += 34.0;
+        }
+        // A footer: tall enough, but below the top third.
+        for (i, ch) in "Footer".chars().enumerate() {
+            let x = 800.0 + i as f32 * 60.0;
+            glyphs.push((x, x + 28.0, 3050.0, 3120.0, ch));
+        }
+        assert_eq!(
+            find_title(&glyphs, page_height).as_deref(),
+            Some("The First Noel")
+        );
+    }
+
+    #[test]
+    fn a_page_with_only_body_text_has_no_title() {
+        let glyphs: Vec<(f32, f32, f32, f32, char)> = "Allegro"
+            .chars()
+            .enumerate()
+            .map(|(i, ch)| {
+                let x = 500.0 + i as f32 * 22.0;
+                (x, x + 18.0, 500.0, 532.0, ch)
+            })
+            .collect();
+        assert_eq!(find_title(&glyphs, 3300.0), None);
+    }
 }

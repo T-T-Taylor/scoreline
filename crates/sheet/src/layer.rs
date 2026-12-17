@@ -1453,6 +1453,7 @@ mod tests {
             sheet: vec![meta(0, 0, 4), meta(1, 2, 4)],
             pages: vec![scoreline_pdf_input::PageTranscription {
                 glyphs: Vec::new(),
+                title: None,
                 image: Some(tiny_page()),
                 notes: Vec::new(),
                 sheet: Vec::new(),

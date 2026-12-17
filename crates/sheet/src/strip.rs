@@ -679,7 +679,9 @@ pub fn build_strip_with(
     // printed clef/key header — the strip reads as one continuous run
     // of measures instead of restarting at every system (and page)
     // break. A header ending in a time signature keeps that glyph:
-    // the meter changed at this system.
+    // the meter changed at this system. A page carrying a song title
+    // opens a new movement, so its first system keeps the whole
+    // header: the new song prints its own clef and time signature.
     let target_span = median(&staff_spans).unwrap_or(300.0).max(8.0);
     // The scale per system is `target / span`; the strip-space staff
     // space follows. The band height carries that space's margin on
@@ -769,7 +771,12 @@ pub fn build_strip_with(
             // box's inset (build-measures pass) reuses the crop in that
             // case instead of re-walking the raster.
             let mut cut_from_glyphs = false;
-            if band_index > 0 {
+            // A page with a printed title opens a new song: its first
+            // system keeps the clef/key/time header so the movement
+            // starts as a movement, not as a spliced continuation.
+            // Every other band after the first still drops the repeat.
+            let movement_start = system_index == 0 && score.pages[page].title.is_some();
+            if band_index > 0 && !movement_start {
                 // Drop the repeated clef/key header — mid-gap past it,
                 // or at its meter glyph when one is printed there.
                 let boxes = system.measure_boxes();
@@ -3915,6 +3922,7 @@ mod tests {
         };
         let page = || PageTranscription {
             glyphs: Vec::new(),
+            title: None,
             image: Some(staff_page()),
             notes: Vec::new(),
             sheet: Vec::new(),
@@ -4033,6 +4041,7 @@ mod tests {
     fn blob_page(blobs: &[(f32, f32)]) -> PageTranscription {
         PageTranscription {
             glyphs: Vec::new(),
+            title: None,
             image: Some(staff_page_with_heads(blobs)),
             notes: Vec::new(),
             sheet: Vec::new(),
@@ -4194,6 +4203,7 @@ mod tests {
             sheet: vec![meta(0, 6.0, 8.0, 0)],
             pages: vec![PageTranscription {
                 glyphs: Vec::new(),
+                title: None,
                 image: Some(image),
                 notes: Vec::new(),
                 sheet: Vec::new(),
@@ -4283,6 +4293,7 @@ mod tests {
             sheet: Vec::new(),
             pages: vec![PageTranscription {
                 glyphs: Vec::new(),
+                title: None,
                 image: Some(image),
                 notes: Vec::new(),
                 sheet: Vec::new(),
@@ -4350,6 +4361,7 @@ mod tests {
             sheet: Vec::new(),
             pages: vec![PageTranscription {
                 glyphs: Vec::new(),
+                title: None,
                 image: Some(image),
                 notes: Vec::new(),
                 sheet: Vec::new(),
@@ -4484,6 +4496,7 @@ mod tests {
             sheet: vec![meta(0, 0.0, 4.0, 0), meta(0, 0.0, 4.0, 3)],
             pages: vec![PageTranscription {
                 glyphs: Vec::new(),
+                title: None,
                 image: Some(image),
                 notes: Vec::new(),
                 sheet: Vec::new(),
@@ -4549,6 +4562,7 @@ mod tests {
             sheet: vec![meta(0, 0.0, 4.0, 0), meta(0, 0.316, 4.0, 3)],
             pages: vec![PageTranscription {
                 glyphs: Vec::new(),
+                title: None,
                 image: Some(image),
                 notes: Vec::new(),
                 sheet: Vec::new(),
@@ -4916,6 +4930,7 @@ mod tests {
             sheet: metas,
             pages: vec![PageTranscription {
                 glyphs: Vec::new(),
+                title: None,
                 image: Some(image),
                 notes: Vec::new(),
                 sheet: Vec::new(),
@@ -5136,6 +5151,116 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stitching_keeps_a_title_pages_first_system_header() {
+        // Page 2 opens a new song: its PDF page carries a title, so
+        // its first system keeps the clef/key header (the ink survives
+        // and the head follows the uncut crop). The same page without
+        // a title is a continuation: the repeated header drops.
+        let page_image = |with_header: bool| -> PageImage {
+            let mut image = staff_page();
+            let mut canvas = RgbaImage::from_raw(image.width, image.height, image.rgba.clone())
+                .expect("fixture canvas");
+            if with_header {
+                fill_ellipse(&mut canvas, 30.0, 30.0, 7.0, 16.0); // clef
+                fill_ellipse(&mut canvas, 50.0, 30.0, 6.0, 4.0); // key accidental
+            }
+            fill_ellipse(&mut canvas, 106.0, 50.0, 6.0, 4.0); // notehead
+            image.rgba = canvas.into_raw();
+            image
+        };
+        let build = |titled: bool| {
+            let span = |measure: u32| MeasureSpan {
+                measure,
+                start_time: f64::from(measure) * 4.0,
+                duration: 4.0,
+                length_q: 4.0,
+            };
+            // The box opens at the lead-in gap (page 78): the head at
+            // page 106 sits at beat 1.36585 of the measure.
+            let sheet_meta = |page: u16, measure: u32| SheetNoteMeta {
+                page,
+                ..meta(measure, 1.365_85, 4.0, 0)
+            };
+            let page = |title: Option<&str>| PageTranscription {
+                glyphs: Vec::new(),
+                title: title.map(str::to_string),
+                image: Some(page_image(true)),
+                notes: Vec::new(),
+                sheet: Vec::new(),
+                // Page-local measure lists restart at 0 on every page.
+                measures: vec![span(0)],
+            };
+            let metas = vec![sheet_meta(0, 0), sheet_meta(1, 0)];
+            let notes = metas
+                .iter()
+                .enumerate()
+                .map(|(index, _)| {
+                    let start = 4.0 * index as f64 + 1.365_85;
+                    NoteEvent {
+                        pitch: 64,
+                        start_time: start,
+                        end_time: start + 1.0,
+                        velocity: 100,
+                        track: 0,
+                        instrument: None,
+                    }
+                })
+                .collect();
+            TranscribedScore {
+                notes,
+                sheet: metas,
+                pages: vec![
+                    page(Some("First Song")),
+                    page(titled.then_some("Second Song")),
+                ],
+                measures: vec![span(0), span(1)],
+                staves_per_system: 1,
+            }
+        };
+        let cut = build_fixed(&build(false));
+        let kept = build_fixed(&build(true));
+
+        let cut1 = cut.notes[1].as_ref().expect("band 1 note placed");
+        let kept1 = kept.notes[1].as_ref().expect("band 1 note placed");
+        assert_eq!(cut1.origin, NoteSpotOrigin::HeadInk);
+        assert_eq!(kept1.origin, NoteSpotOrigin::HeadInk);
+        let sx = scale_of(&kept, 106.0);
+        // The continuation band's first measure box opens at the crop
+        // itself (the header was cut at page 78), so its x0 is the
+        // band origin.
+        let band1_offset = cut
+            .measures
+            .iter()
+            .find(|box_| box_.band == 1)
+            .expect("page 2 box")
+            .x0;
+        assert!(
+            (cut1.x - (band1_offset + 28.0 * sx)).abs() < 2.0,
+            "continuation cuts the header (head at +28·sx): {}",
+            cut1.x
+        );
+        assert!(
+            (kept1.x - (band1_offset + 106.0 * sx)).abs() < 2.0,
+            "titled page keeps the whole header (head at +106·sx): {}",
+            kept1.x
+        );
+        // The clef's ink (page 30, row 25 — clear of the staff lines)
+        // survives in the titled band's left margin.
+        assert!(
+            dark_at(&kept, band1_offset + 30.0 * sx, kept1.y - 25.0 * sx),
+            "titled page keeps its clef"
+        );
+        // Titled band is wider by exactly the kept header (page 78..end
+        // cropped on the continuation, 0..end on the titled page).
+        assert!(
+            ((kept.width as f32) - (cut.width as f32) - 78.0 * sx).abs() < 3.0,
+            "kept header adds its own width: {} vs {}",
+            kept.width,
+            cut.width
+        );
+    }
+
     /// `barline_page` with barlines at 20 / 320 / 420 / 520: measure
     /// 0 prints 300 px wide (4q), measure 1 only 100 px (2q), measure
     /// 2 only 100 px (4q) — and one notehead blob at page (170, 50),
@@ -5170,6 +5295,7 @@ mod tests {
             sheet: vec![meta(0, 2.0, 4.0, 0)],
             pages: vec![PageTranscription {
                 glyphs: Vec::new(),
+                title: None,
                 image: Some(image),
                 notes: Vec::new(),
                 sheet: Vec::new(),
@@ -5265,6 +5391,7 @@ mod tests {
             sheet: vec![meta(0, 0.666_67, 1.0, 0)],
             pages: vec![PageTranscription {
                 glyphs: Vec::new(),
+                title: None,
                 image: Some(image),
                 notes: Vec::new(),
                 sheet: Vec::new(),
@@ -5347,6 +5474,7 @@ mod tests {
             sheet: Vec::new(),
             pages: vec![PageTranscription {
                 glyphs: Vec::new(),
+                title: None,
                 image: Some(barline_page(&[20.0, 320.0, 620.0])),
                 notes: Vec::new(),
                 sheet: Vec::new(),
@@ -5505,6 +5633,7 @@ mod tests {
             sheet: Vec::new(),
             pages: vec![PageTranscription {
                 glyphs: Vec::new(),
+                title: None,
                 image: Some(barline_page(&[20.0, 220.0, 420.0])),
                 notes: Vec::new(),
                 sheet: Vec::new(),
@@ -5552,6 +5681,7 @@ mod tests {
             sheet: Vec::new(),
             pages: vec![PageTranscription {
                 glyphs: Vec::new(),
+                title: None,
                 image: Some(barline_page(&[20.0, 160.0, 300.0, 440.0, 580.0])),
                 notes: Vec::new(),
                 sheet: Vec::new(),

@@ -192,6 +192,11 @@ pub struct PageTranscription {
     /// strip then falls back to raster head detection. See
     /// [`pdf::page_glyphs`].
     pub glyphs: Vec<crate::pdf::PageGlyph>,
+    /// The page's printed title, when the PDF's text layer carries one
+    /// above the first system (see [`pdf::page_titles`]). `Some` marks
+    /// a song/movement start: the strip keeps this page's first system
+    /// header (clef, key, time) so the new song reads as a new start.
+    pub title: Option<String>,
 }
 
 /// A fully transcribed PDF: merged notes for alignment, plus everything
@@ -287,6 +292,13 @@ fn transcribe_with_scratch(
     // detection. Never fatal: this is an optimization with a fallback.
     let glyphs: Vec<Vec<pdf::PageGlyph>> = if collect_images {
         pdf::page_glyphs(pdf_path, options.dpi).unwrap_or_else(|_| vec![Vec::new(); images.len()])
+    } else {
+        Vec::new()
+    };
+    // Song titles mark movement starts; only the full transcript needs
+    // them (the strip keeps those pages' clef/time headers).
+    let titles: Vec<Option<String>> = if collect_images {
+        pdf::page_titles(pdf_path, options.dpi).unwrap_or_else(|_| vec![None; images.len()])
     } else {
         Vec::new()
     };
@@ -436,6 +448,7 @@ fn transcribe_with_scratch(
             sheet: page_sheet,
             measures: page_measures,
             glyphs: glyphs.get(page).cloned().unwrap_or_default(),
+            title: titles.get(page).cloned().flatten(),
         });
 
         page_offset += page_length;
