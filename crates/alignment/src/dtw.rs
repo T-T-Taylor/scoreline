@@ -1641,37 +1641,6 @@ fn refine_note_timing(
     // pins the surviving onsets onto audible events.
     let attacks = audio_attacks(audio_frames, energies, hop);
     let attack_knots = assign_onsets_to_attacks(aligned, audio_frames, energies, hop, &attacks);
-    if std::env::var("SCORELINE_ALIGN_DEBUG").is_ok() {
-        let matched: std::collections::HashMap<u64, f64> = attack_knots
-            .iter()
-            .map(|(score, delta)| (score.to_bits(), *delta))
-            .collect();
-        let mut group_of: Vec<(f64, usize)> = Vec::new();
-        for (_position, &index) in order.iter().enumerate() {
-            let start = aligned[index].score_start;
-            match group_of.last_mut() {
-                Some((first, count)) if aligned[*first as usize].score_start == start => {
-                    *count += 1;
-                }
-                _ => group_of.push((start, 1)),
-            }
-        }
-        let mut member = 0usize;
-        for (start, count) in &group_of {
-            let first = order[member];
-            let stage1 = aligned[first].audio_start;
-            match matched.get(&start.to_bits()) {
-                Some(delta) => eprintln!(
-                    "align debug: group score {start:.2} stage1 {stage1:.3} MATCHED delta {delta:+.3} -> {:.3}",
-                    stage1 + delta
-                ),
-                None => eprintln!(
-                    "align debug: group score {start:.2} stage1 {stage1:.3} skipped"
-                ),
-            }
-            member += count;
-        }
-    }
     if attack_knots.len() >= 2 {
         let correction_at = correction_curve(attack_knots.clone());
         for note in aligned.iter_mut() {
@@ -2943,6 +2912,21 @@ fn assign_onsets_to_attacks(
     /// A match must beat skipping by this much presence fit (same
     /// scale as the stage-1 fit floor).
     const MATCH_FLOOR: f64 = 0.24;
+    /// An attack whose loudest pitch is not in this group is weaker
+    /// evidence of the group's onset: the note's pitch may only be
+    /// ringing from an earlier strike while another note is played.
+    /// Discount the fit by this share of how far the foreign peak
+    /// exceeds the group's own strongest present pitch.
+    const FOREIGN_DOMINANCE_COST: f64 = 0.6;
+    const FOREIGN_DOMINANCE_MARGIN: f64 = 0.05;
+    /// A later attack inside the note's stage-1 span that sounds its
+    /// pitches cleanly while every in-reach attack is either weak or
+    /// mixed with a louder foreign pitch is the real strike (the
+    /// stage-1 warp parked the onset on the pitch's earlier ring).
+    /// Such a clean rescue must reach this high and this pure.
+    const CLEAN_RESCUE_FIT_FLOOR: f64 = 0.90;
+    const CLEAN_RESCUE_FOREIGN_MAX: f64 = 0.30;
+    const CLEAN_RESCUE_GAIN: f64 = 0.08;
 
     let total = audio_frames.len();
     if attacks.len() < 2 || aligned.len() < 4 {
@@ -3027,6 +3011,27 @@ fn assign_onsets_to_attacks(
         }
     };
 
+    // Strongest sounding pitch class outside a group's own set over
+    // the post-attack window (the same span `pc_presence` reads, minus
+    // the pre-onset frames that still belong to the previous chord).
+    // Mean rather than max: a one-frame transient of the decaying
+    // chord must not outweigh pitch classes that sound throughout.
+    let window_mean = |pc: usize, attack_frame: usize| -> f64 {
+        let lo = attack_frame;
+        let hi = (attack_frame + 8).min(total - 1);
+        let count = (hi - lo + 1) as f64;
+        (lo..=hi)
+            .map(|f| f64::from(audio[f][pc]))
+            .sum::<f64>()
+            / count
+    };
+    let foreign_at = |pcs: &[usize], attack_frame: usize| -> f64 {
+        (0..12)
+            .filter(|pc| !pcs.contains(pc))
+            .map(|pc| window_mean(pc, attack_frame))
+            .fold(0.0_f64, f64::max)
+    };
+
     // Each group's distinct pitch classes, for the member-absence gate
     // below: a chord cannot be sounding where one of its printed
     // pitches is absent, however well the others fit.
@@ -3043,16 +3048,21 @@ fn assign_onsets_to_attacks(
         })
         .collect();
 
-    // DP over groups. State: for each attack index k, the best cost
-    // covering groups 0..=g with the last USED attack ≤ k — plus the
-    // backpointer that produced it.
+    // DP over groups. State index k (0..=attacks.len()) is the attack
+    // ceiling: k means only attacks with index < k may have been used
+    // (k = 0 is the "no attack yet" state), and each state holds the
+    // best cost covering groups 0..=g under that ceiling plus the
+    // backpointer that produced it. States are prefix-minimum closed,
+    // so state k also covers every smaller ceiling.
     #[derive(Clone, Copy)]
     struct Cell {
         cost: f64,
         /// Group g's decision when in this state: None = skipped,
         /// Some(attack) = matched.
         decision: Option<usize>,
-        /// Previous state's attack ceiling this cell came from.
+        /// Previous group's state index this cell came from: `j` for a
+        /// match at attack j (only attacks < j used before), or the
+        /// same ceiling for a skip.
         prev_k: usize,
     }
     let a_count = attacks.len();
@@ -3062,9 +3072,9 @@ fn assign_onsets_to_attacks(
             decision: None,
             prev_k: 0,
         };
-        a_count
+        a_count + 1
     ];
-    // Before any group: cost 0 with attack ceiling = every k.
+    // Before any group: cost 0 at every ceiling (no attacks used yet).
     // Walk groups, rebuild prefix.
     let mut back: Vec<Vec<Cell>> = Vec::with_capacity(groups.len());
     for g in 0..groups.len() {
@@ -3108,6 +3118,8 @@ fn assign_onsets_to_attacks(
         let mut matches: Vec<(usize, f64)> = Vec::new(); // (attack index, cost)
         let mut voiced_in_reach = false;
         let mut any_attack_in_reach = false;
+        let mut best_in_reach_fit = 0.0_f64;
+        let mut clean_in_reach = false;
         for (j, &attack_t) in attacks.iter().enumerate() {
             let dt = attack_t - start;
             if dt.abs() > reach {
@@ -3119,7 +3131,18 @@ fn assign_onsets_to_attacks(
                 continue;
             }
             voiced_in_reach = true;
-            let fit = presence_at(g, af);
+            let own = presence_at(g, af);
+            let foreign = foreign_at(pcs, af);
+            let own_mean = pcs
+                .iter()
+                .map(|&pc| window_mean(pc, af))
+                .fold(0.0_f64, f64::max);
+            best_in_reach_fit = best_in_reach_fit.max(own);
+            if own >= 0.85 && foreign <= 0.35 {
+                clean_in_reach = true;
+            }
+            let dominance = (foreign - own_mean + FOREIGN_DOMINANCE_MARGIN).max(0.0);
+            let fit = (own - FOREIGN_DOMINANCE_COST * dominance).max(0.0);
             matches.push((j, -fit + DEVIATION_COST * dt.abs()));
         }
         // Nothing in the ordinary reach sounds every member: the
@@ -3151,7 +3174,14 @@ fn assign_onsets_to_attacks(
                 if !voiced(af) {
                     continue;
                 }
-                let fit = presence_at(g, af);
+                let own = presence_at(g, af);
+                let foreign = foreign_at(pcs, af);
+                let own_mean = pcs
+                    .iter()
+                    .map(|&pc| window_mean(pc, af))
+                    .fold(0.0_f64, f64::max);
+                let dominance = (foreign - own_mean + FOREIGN_DOMINANCE_MARGIN).max(0.0);
+                let fit = (own - FOREIGN_DOMINANCE_COST * dominance).max(0.0);
                 if fit < RESCUE_FIT_FLOOR {
                     continue;
                 }
@@ -3163,53 +3193,79 @@ fn assign_onsets_to_attacks(
                 matches.push((j, -fit + rescue_deviation * dt.abs()));
             }
         }
-        let mut next: Vec<Cell> = Vec::with_capacity(a_count);
-        let mut running = Cell {
-            cost: f64::INFINITY,
-            decision: None,
-            prev_k: 0,
-        };
-        let mut match_by_j: std::collections::HashMap<usize, Cell> =
-            std::collections::HashMap::new();
+        // A note whose pitch is audible in reach only as the ring of an
+        // earlier strike (mixed with a louder foreign pitch) and whose
+        // stage-1 span holds a later clean strike of the same pitch
+        // belongs on that strike. Stage 1 spreads the note's onset over
+        // the earlier ring because the pitch class is already present;
+        // the onset's own printed span ends before the next printed
+        // onset, so a clean attack inside it is not the next note.
+        if !clean_in_reach && best_in_reach_fit < CLEAN_RESCUE_FIT_FLOOR {
+            let note_end = groups[g]
+                .1
+                .iter()
+                .map(|&m| aligned[m].audio_end)
+                .fold(f64::INFINITY, f64::min);
+            let rescue = RESCUE_REACH as f64 * SHIFT_STEP as f64 * hop;
+            for (j, &attack_t) in attacks.iter().enumerate() {
+                let dt = attack_t - start;
+                if dt <= reach || dt > rescue || attack_t > note_end + hop {
+                    continue;
+                }
+                let af = frame_of(attack_t);
+                if pcs.len() >= 2 && !voiced(af) {
+                    continue;
+                }
+                let own = presence_at(g, af);
+                let foreign = foreign_at(pcs, af);
+                if own < CLEAN_RESCUE_FIT_FLOOR
+                    || foreign > CLEAN_RESCUE_FOREIGN_MAX
+                    || own < best_in_reach_fit + CLEAN_RESCUE_GAIN
+                {
+                    continue;
+                }
+                matches.push((j, -own + RESCUE_DEVIATION_COST * dt.abs()));
+            }
+        }
+        let mut next: Vec<Cell> = Vec::with_capacity(a_count + 1);
+        let mut match_at: Vec<Option<Cell>> = vec![None; a_count];
         for (j, cost) in &matches {
-            // prefix[j-1], not j: one attack pins at most one group —
-            // simultaneities are the clamp's business (it re-spaces
-            // stacked knots to half the notated gaps), not the DP's.
-            let base = if *j == 0 { 0.0 } else { prefix[*j - 1].cost };
-            let cell = Cell {
+            // A match at attack j can only follow attacks strictly
+            // before j: base state j allows indices < j. One attack
+            // pins at most one group — simultaneities are the clamp's
+            // business (it re-spaces stacked knots to half the notated
+            // gaps), not the DP's. Reconstruction must walk to state j
+            // (not j+1) so the previous group cannot reuse attack j.
+            let base = prefix[*j].cost;
+            match_at[*j] = Some(Cell {
                 cost: cost + base,
                 decision: Some(*j),
                 prev_k: *j,
-            };
-            match_by_j.insert(*j, cell);
+            });
         }
-        for (k, inherited) in prefix.iter().enumerate() {
-            // Skip branch: leave the group on its stage-1 position. The
-            // cost inherits the best state AT THIS CEILING (`prefix[k]`)
-            // — a state using attacks beyond k is unreachable here, and
-            // pricing skips off the global argmin both faked cheap
-            // skips at low ceilings and (via prev_k) let the
-            // reconstruction jump the ceiling backward, hiding matches
-            // the DP had actually chosen (the 42 s melody A skipped
-            // although its match beat skip by 0.7).
-            let skip_cell = Cell {
-                cost: inherited.cost - MATCH_FLOOR + silence_skip_penalty,
+        let skip_cost = |k: usize| prefix[k].cost - MATCH_FLOOR + silence_skip_penalty;
+        let mut running = Cell {
+            cost: skip_cost(0),
+            decision: None,
+            prev_k: 0,
+        };
+        next.push(running);
+        for k in 1..=a_count {
+            // Match at attack k-1 becomes legal under ceiling k.
+            if let Some(cell) = match_at[k - 1] {
+                if cell.cost < running.cost {
+                    running = cell;
+                }
+            }
+            // Skip branch: leave the group on its stage-1 position,
+            // inheriting the best state at this ceiling.
+            let skipped = Cell {
+                cost: skip_cost(k),
                 decision: None,
                 prev_k: k,
             };
-            if k > 0 {
-                if let Some(cell) = match_by_j.get(&k) {
-                    if cell.cost < running.cost {
-                        running = *cell;
-                    }
-                }
-            } else if let Some(cell) = match_by_j.get(&0) {
-                if cell.cost < running.cost {
-                    running = *cell;
-                }
-            }
-            if skip_cell.cost < running.cost {
-                running = skip_cell;
+            if skipped.cost < running.cost {
+                running = skipped;
             }
             next.push(running);
         }
@@ -3217,21 +3273,10 @@ fn assign_onsets_to_attacks(
         prefix = next;
     }
 
-    // Reconstruct: start from the best final state, walk back.
+    // Reconstruct: the last state is the cheapest over every ceiling
+    // (states are prefix-minimum closed), walk back.
     let mut knots: Vec<(f64, f64, f64)> = Vec::new();
-    let final_cell = back
-        .last()
-        .expect("groups non-empty")
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| {
-            a.cost
-                .partial_cmp(&b.cost)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .map(|(k, cell)| (k, *cell))
-        .expect("non-empty");
-    let mut k = final_cell.0;
+    let mut k = a_count;
     for g in (0..groups.len()).rev() {
         let cell = back[g][k];
         if let Some(j) = cell.decision {
@@ -3258,16 +3303,6 @@ fn assign_onsets_to_attacks(
         k = cell.prev_k;
     }
     enforce_min_gaps(&mut knots);
-    if std::env::var("SCORELINE_ALIGN_DEBUG").is_ok() {
-        for (score, delta, pos) in &knots {
-            if (40.0..46.0).contains(score) {
-                eprintln!(
-                    "align debug: knot score {score:.2} delta {delta:+.3} pos {pos:.3} -> {:+.3}",
-                    pos + delta
-                );
-            }
-        }
-    }
     let mut knots: Vec<(f64, f64)> = knots
         .into_iter()
         .map(|(score, delta, _)| (score, delta))
@@ -4379,6 +4414,126 @@ mod tests {
             assert!(t >= previous, "knots must stay ordered: {knots:?}");
             previous = t;
         }
+    }
+
+    #[test]
+    fn one_attack_pins_at_most_one_group() {
+        // Two printed onsets in reach of the same recorded attack: the
+        // DP must give the attack to one and leave the other on its
+        // stage-1 position (skip), never pin both to the same strike.
+        // The old reconstruction walked back from ceiling j to the
+        // same state j, letting adjacent groups reuse attack j.
+        const HOP: f64 = 0.01;
+        let total = 200_usize;
+        let mut frames = vec![[0.0_f32; 12]; total];
+        for f in 30..120 {
+            frames[f][0] = 1.0; // C ringing through both candidate onsets
+        }
+        for f in 120..150 {
+            frames[f][2] = 1.0; // D
+        }
+        for f in 170..190 {
+            frames[f][0] = 1.0; // C
+        }
+        let note = |pitch: u8, score: f64, audio: f64| AlignedNoteEvent {
+            pitch,
+            audio_start: audio,
+            audio_end: audio + 0.3,
+            score_start: score,
+            score_end: score + 0.1,
+            velocity: 90,
+            track: 0,
+            confidence: 1.0,
+        };
+        let aligned = vec![
+            note(60, 0.50, 0.50),
+            note(60, 0.60, 0.60),
+            note(62, 1.20, 1.20),
+            note(60, 1.70, 1.70),
+        ];
+        // Explicit attacks: one strike at 0.50 inside both reaches;
+        // the later groups have their own clean strikes.
+        let knots = assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &[0.50, 1.20, 1.70]);
+        let target = |score: f64| -> Option<f64> {
+            knots
+                .iter()
+                .find(|(s, _)| (s - score).abs() < 1e-9)
+                .map(|(_, delta)| aligned.iter().find(|n| (n.score_start - score).abs() < 1e-9).unwrap().audio_start + delta)
+        };
+        let first = target(0.50).expect("the attack pins one group");
+        assert!((first - 0.50).abs() < 0.03, "first onset at 0.50: {first:.3}");
+        if let Some(second) = target(0.60) {
+            assert!(
+                (second - 0.50).abs() > 0.03,
+                "the second group must not reuse attack 0.50: {knots:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_note_ringing_under_a_foreign_strike_rescues_to_its_clean_later_strike() {
+        // Stage 1 parked G 0.6 s before its strike, on an attack where
+        // C is loud and G is only the previous note's ring. Every
+        // in-reach attack is contaminated/weak; a clean G strike just
+        // outside the ordinary reach but inside the printed note's
+        // stage-1 span is the onset. The old DP either left the note
+        // unpinned (lighting early on the station warp) or pinned it
+        // to the contaminated strike.
+        const HOP: f64 = 0.01;
+        let total = 300_usize;
+        let mut frames = vec![[0.0_f32; 12]; total];
+        // 0.20..1.10: C chord with G weakly ringing (C dominant).
+        for f in 20..110 {
+            frames[f][0] = 1.0;
+            frames[f][7] = 0.25;
+        }
+        // 1.10..1.60: pure G strike (the true onset of G at 1.10).
+        for f in 110..160 {
+            frames[f][7] = 1.0;
+        }
+        for f in 160..210 {
+            frames[f][0] = 1.0;
+        }
+        for f in 210..260 {
+            frames[f][2] = 1.0;
+        }
+        for f in 260..300 {
+            frames[f][4] = 1.0;
+        }
+        let note = |pitch: u8, score: f64, audio: f64, end: f64| AlignedNoteEvent {
+            pitch,
+            audio_start: audio,
+            audio_end: end,
+            score_start: score,
+            score_end: score + 0.25,
+            velocity: 90,
+            track: 0,
+            confidence: 1.0,
+        };
+        let aligned = vec![
+            note(67, 0.50, 0.40, 1.20), // stage 1 parked it 0.70 s early
+            note(60, 1.00, 1.60, 1.90),
+            note(62, 1.50, 2.10, 2.40),
+            note(64, 2.00, 2.60, 2.90),
+        ];
+        // 1.10 is beyond ordinary reach (0.557 s) but inside clean
+        // rescue reach (0.836 s); note span ends at 1.20.
+        let knots = assign_onsets_to_attacks(
+            &aligned,
+            &frames,
+            &[],
+            HOP,
+            &[0.40, 1.10, 1.60, 2.10, 2.60],
+        );
+        let (_, delta) = knots
+            .iter()
+            .find(|(s, _)| (s - 0.50).abs() < 1e-9)
+            .expect("G must pin to its clean strike");
+        let target = 0.40 + delta;
+        assert!(
+            (target - 1.10).abs() < 0.04,
+            "G should rescue from the C-dominated ring to the clean 1.10 strike: {target:.3}"
+        );
     }
 
     #[test]

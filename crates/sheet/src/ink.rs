@@ -1282,12 +1282,33 @@ fn merge_line_split_holes(
     // ring wall itself is ~0.25 space, so only a line that leaves the
     // head qualifies.
     let run_margin = (space * 0.5).ceil() as i32;
+    let max_area = space * space * HOLE_MAX_AREA_SPACES2;
+    let max_width = space * HOLE_MAX_WIDTH_SPACES;
+    let max_height = space * HOLE_MAX_HEIGHT_SPACES;
     let mut holes = holes;
     loop {
         let mut merge: Option<(usize, usize)> = None;
         'pair: for i in 0..holes.len() {
             for j in (i + 1)..holes.len() {
                 let (a, b) = (&holes[i], &holes[j]);
+                // Only ring-counter lobes take part. A staff space
+                // enclosed between two strokes is also a hole split
+                // from its neighbour by the staff line — and it shares
+                // most of its width with a half note's counter sitting
+                // beside it. Letting that space into the pairing
+                // swallows the ring's lobes before they can rejoin,
+                // and the notehead vanishes (the half note printed on
+                // the middle line beside its own stem). Ring counters
+                // and their merges stay inside the hole-size gates;
+                // staff spaces and wider white pockets do not.
+                let size_ok = |h: &Hole| {
+                    (h.area as f32) <= max_area
+                        && (h.x1 - h.x0 + 1) as f32 <= max_width
+                        && (h.y1 - h.y0 + 1) as f32 <= max_height
+                };
+                if !size_ok(a) || !size_ok(b) {
+                    continue;
+                }
                 // Vertical order; the gap is the ink rows strictly
                 // between the two interiors.
                 let (top, bot) = if a.y1 < b.y0 {
@@ -1299,6 +1320,15 @@ fn merge_line_split_holes(
                 };
                 let gap = bot.y0 - top.y1 - 1;
                 if gap < 1 || gap > max_gap_rows {
+                    continue;
+                }
+                let merged_area = a.area + b.area;
+                let merged_width = (a.x1.max(b.x1) - a.x0.min(b.x0) + 1) as f32;
+                let merged_height = (a.y1.max(b.y1) - a.y0.min(b.y0) + 1) as f32;
+                if (merged_area as f32) > max_area
+                    || merged_width > max_width
+                    || merged_height > max_height
+                {
                     continue;
                 }
                 // Lobes of one interior share most of their width.

@@ -864,43 +864,49 @@ pub fn build_strip_with(
                 };
                 erase(&mut band_rows, 0, keep_from.round() as u32);
                 erase(&mut band_rows, keep_to.round() as u32, band_height);
-                // Page-top furniture that prints INSIDE the margin —
-                // arranger credits sit closer to the staff than the
-                // title, but higher than notation reaches. Only the
-                // page's first system has furniture above it.
+                // Printed text lines that sit outside the grand staff
+                // (arranger credits, footers, performance directions)
+                // belong to the page's furniture, not the music. Scan
+                // the whole off-staff margin on both sides: a credit can
+                // print barely a staff space above the top line and a
+                // footer can sit just under the last bass note. The scan
+                // boundary must not split a text line — an earlier
+                // fixed 2.8-space cutoff erased the half of the line
+                // inside the scan and left a sliced strip of letters
+                // behind (the "Arr. JASON TONIOLI" / "8vb Left Hand"
+                // cuts).
+                let staff_top_row = ((staff_top - y0 as f32) * sy).max(0.0);
+                let staff_bottom_row = ((staff_bottom - y0 as f32) * sy).max(0.0);
+                let top_to = (staff_top_row - 1.0)
+                    .clamp(0.0, band_height as f32)
+                    .round() as u32;
+                let bottom_from = (staff_bottom_row + 2.0)
+                    .clamp(0.0, band_height as f32)
+                    .round() as u32;
                 if system_index == 0 {
-                    let staff_row = (staff_top - y0 as f32) * sy;
-                    let up_to = (staff_row - TEXT_SCAN_SPACES_BELOW_STAFF * space)
-                        .max(0.0)
-                        .round() as u32;
                     erase_text_lines(
                         &mut band_rows,
                         scaled_width,
                         band_height,
                         0,
-                        up_to,
-                        TEXT_RUNS_PER_ROW,
+                        top_to,
+                        TEXT_MIN_RUNS_PER_ROW,
                         TEXT_SPAN_FRACTION,
-                        (0.6 * space).ceil() as u32,
+                        space,
+                        true,
                     );
                 }
-                // Page-bottom furniture that prints INSIDE the margin —
-                // a copyright and website footer sits a few spaces
-                // under the last system's staff, closer than the page
-                // edge whose rows the zone erase already whites. Only
-                // the page's last system has furniture below it.
                 if system_index + 1 == systems.len() {
-                    let staff_row = (staff_bottom - y0 as f32) * sy;
-                    let from = (staff_row + TEXT_SCAN_SPACES_BELOW_STAFF * space).round() as u32;
                     erase_text_lines(
                         &mut band_rows,
                         scaled_width,
                         band_height,
-                        from,
+                        bottom_from,
                         band_height,
-                        TEXT_FOOTER_RUNS_PER_ROW,
-                        TEXT_FOOTER_SPAN_FRACTION,
-                        (0.6 * space).ceil() as u32,
+                        TEXT_MIN_RUNS_PER_ROW,
+                        TEXT_SPAN_FRACTION,
+                        space,
+                        false,
                     );
                 }
             }
@@ -2267,6 +2273,85 @@ pub fn build_strip_with(
             track,
         });
         self_proved += 1;
+    }
+
+    // Repeated playback occurrences share one printed notehead: the
+    // strip lays each written measure's ink out once, and later passes
+    // reuse those printed columns. The matcher and snaps run per
+    // occurrence, so a second pass can miss ink the first pass proved —
+    // its prediction is identical, but the one-to-one head assignment
+    // already spent that head, and a snap window reaching less far than
+    // the assignment can strand it (the beamed pair a repeat replays
+    // 39 s later). Once any occurrence of a printed note proved ink,
+    // every occurrence of that same printed note carries the same spot.
+    // Identity includes the played track and written position, so a
+    // genuine second voice printing at the same place still shares the
+    // head it would have shared on paper.
+    type PrintedNoteKey = (
+        u16,    // page
+        u32,    // page-local measure
+        u8,     // staff
+        u8,     // step
+        i8,     // alter
+        i8,     // octave
+        i16,    // bottom-line diatonic
+        u32,    // position_q bits
+        u32,    // measure_len_q bits
+        u8,     // sounding pitch
+        u16,    // track
+    );
+    let printed_note_key = |index: usize| -> Option<PrintedNoteKey> {
+        let meta = score.sheet.get(index)?;
+        let note = score.notes.get(index)?;
+        Some((
+            meta.page,
+            meta.measure,
+            meta.staff,
+            meta.step,
+            meta.alter,
+            meta.octave,
+            meta.bottom_line_diatonic,
+            meta.position_q.to_bits(),
+            meta.measure_len_q.to_bits(),
+            note.pitch,
+            note.track,
+        ))
+    };
+    let mut canonical_spots: std::collections::BTreeMap<PrintedNoteKey, NoteSpot> =
+        std::collections::BTreeMap::new();
+    for index in 0..score.sheet.len() {
+        let Some(key) = printed_note_key(index) else {
+            continue;
+        };
+        let Some(Some(spot)) = notes.get(index) else {
+            continue;
+        };
+        if spot.pixels.is_empty() {
+            continue;
+        }
+        canonical_spots.entry(key).or_insert_with(|| spot.clone());
+    }
+    if !canonical_spots.is_empty() {
+        for index in 0..score.sheet.len() {
+            let Some(key) = printed_note_key(index) else {
+                continue;
+            };
+            let Some(spot) = canonical_spots.get(&key) else {
+                continue;
+            };
+            let Some(slot) = notes.get_mut(index) else {
+                continue;
+            };
+            let same_ink = slot.as_ref().is_some_and(|current| {
+                current.origin == spot.origin
+                    && current.x == spot.x
+                    && current.y == spot.y
+                    && current.pixels == spot.pixels
+            });
+            if !same_ink {
+                *slot = Some(spot.clone());
+            }
+        }
     }
 
     // Consumed-head tagging. A snapped, chord-completed,
@@ -3773,40 +3858,40 @@ fn band_slice_cols(image: &PageImage, y0: u32, height: u32, x0: u32, width: u32)
     imageops::crop_imm(&band, x0, 0, width.max(1), height).to_image()
 }
 
-/// Rows per staff space a printed text line needs to count as
-/// furniture. Real text ("Arr. JASON TONIOLI") is letters: 20+ separate
-/// dark runs per row across a quarter of the band's width. Notation
-/// this far above a staff — beams, ledger clusters, fermatas — is a
-/// handful of runs per row.
-const TEXT_RUNS_PER_ROW: u32 = 14;
-/// Fraction of the band's width a furniture line spans. Fingerings and
-/// fermatas (the notation that does sit this high) stay under a few
-/// percent; text runs wide.
-const TEXT_SPAN_FRACTION: f32 = 0.10;
-/// Pages' bottom footers print deep into the crop margin — 4-5 spaces
-/// below the last staff, past where any notation reaches — so the
-/// footer scan can take a word or a tight URL as text: fewer runs and
-/// a smaller share of the band's width suffice.
-const TEXT_FOOTER_RUNS_PER_ROW: u32 = 7;
-/// Fraction of the band's width a page-bottom footer line must span. A
-/// right-aligned website URL covers a tenth of a page; a fragile
-/// notation group (a slur, a pedal mark) that somehow printed this
-/// deep stays under it.
-const TEXT_FOOTER_SPAN_FRACTION: f32 = 0.03;
-/// Text lines are scanned only above/below this many spaces from the
-/// staff: everything closer is notation territory (beams top out ~4
-/// spaces up, ledger clusters reach a few spaces down, and a chopped
-/// beam is far worse than a stray credit).
-const TEXT_SCAN_SPACES_BELOW_STAFF: f32 = 2.8;
+/// Minimum number of short dark runs (glyph strokes) per row for a
+/// printed text line. Real text ("Arr. JASON TONIOLI", "8vb Left
+/// Hand") breaks into one stroke per letter stem; beams and ledger
+/// lines are long horizontal runs, and fingering/fermatas are only a
+/// handful of marks.
+const TEXT_MIN_RUNS_PER_ROW: u32 = 7;
+/// Fraction of the band's width a printed text line spans. A tight
+/// credit or right-aligned website URL covers a tenth of a page at
+/// least; isolated notation marks cover under a few percent.
+const TEXT_SPAN_FRACTION: f32 = 0.03;
+/// Longest run counted as a glyph stroke, in staff spaces. Letter
+/// stems are thin; beams and ledger lines run wider than this.
+const TEXT_SHORT_RUN_SPACES: f32 = 1.2;
+/// A text line's row group is about one staff space tall. Groups
+/// thinner than this are single strokes/ledger lines; groups taller
+/// than this are stems/chords connected to the staff.
+const TEXT_MIN_HEIGHT_SPACES: f32 = 0.3;
+const TEXT_MAX_HEIGHT_SPACES: f32 = 2.2;
+/// Clear rows required between a text line and the staff, in staff
+/// spaces. Notation (stems, beams, ledger lines) connects through this
+/// zone; credits print with a visible gap.
+const TEXT_STAFF_CLEARANCE_SPACES: f32 = 0.35;
+/// How far past a detected text body's rows to grow through ascender
+/// and descender ink, in staff spaces.
+const TEXT_GROW_SPACES: f32 = 1.0;
 
 /// Erases text-like row groups from a row range of a band canvas:
-/// consecutive rows (gaps ≤ 2) with ≥ `min_runs` dark runs per row
-/// spanning ≥ `TEXT_SPAN_FRACTION` of the band's width, in rows
-/// `from..to`. This is what removes arranger credits and other
-/// page-top furniture that prints inside the crop margin — closer to
-/// the staff than the title, but higher than any notation reaches —
-/// and, in the rows below a page's last staff, the page-bottom
-/// copyright and website footers that print inside the margin.
+/// consecutive rows (gaps ≤ 2) with ≥ `min_runs` short dark runs per
+/// row spanning ≥ `span_fraction` of the band's width, in rows
+/// `from..to`. `anchored_at_end` marks a top margin (the staff sits at
+/// `to`); otherwise it is a bottom margin (the staff sits at `from`).
+/// Only connected small glyph components in the text's own x-clusters
+/// are cleared, so notation sharing the rows elsewhere in the band
+/// (stems, ledger notes) survives.
 fn erase_text_lines(
     rows: &mut [u8],
     width: u32,
@@ -3815,17 +3900,28 @@ fn erase_text_lines(
     to: u32,
     min_runs: u32,
     span_fraction: f32,
-    overshoot: u32,
+    space: f32,
+    anchored_at_end: bool,
 ) {
     let height = height as usize;
     let from = (from as usize).min(height);
     let to = (to as usize).min(height).max(from);
+    if from >= to {
+        return;
+    }
     let span = width as usize * 4;
     let width = width as usize;
+    let max_short_run = ((space * TEXT_SHORT_RUN_SPACES).round() as usize).max(4);
+    let min_group_rows = ((space * TEXT_MIN_HEIGHT_SPACES).ceil() as usize).max(3);
+    let max_group_rows =
+        ((space * TEXT_MAX_HEIGHT_SPACES).round() as usize).max(min_group_rows + 1);
+    let clearance = ((space * TEXT_STAFF_CLEARANCE_SPACES).ceil() as usize).max(2);
+    let grow_overshoot = ((space * TEXT_GROW_SPACES).ceil() as usize).max(1);
     let dark_runs = |rows: &[u8], row: usize| -> (u32, i32, i32) {
         let base = row * span;
-        let mut runs = 0_u32;
+        let mut short_runs = 0_u32;
         let mut in_run = false;
+        let mut run_len = 0_usize;
         let mut min_col = i32::MAX;
         let mut max_col = -1_i32;
         for col in 0..width {
@@ -3833,124 +3929,268 @@ fn erase_text_lines(
             let mean = (u32::from(rows[p]) + u32::from(rows[p + 1]) + u32::from(rows[p + 2])) / 3;
             if mean < 150 {
                 if !in_run {
-                    runs += 1;
                     in_run = true;
+                    run_len = 0;
                 }
+                run_len += 1;
                 min_col = min_col.min(col as i32);
                 max_col = max_col.max(col as i32);
-            } else {
+            } else if in_run {
+                if run_len <= max_short_run {
+                    short_runs += 1;
+                }
                 in_run = false;
             }
         }
-        (runs, min_col, max_col)
-    };
-    // Group consecutive text-like rows; erase groups that also span
-    // the width. A gap of 2 white rows splits groups (text lines are
-    // solid blocks; descender gaps never reach 3 rows).
-    let mut group: Option<(usize, usize, i32, i32)> = None; // start, end, min col, max col
-    let flush = |group: &mut Option<(usize, usize, i32, i32)>, rows: &mut [u8]| {
-        if let Some((start, end, min_col, max_col)) = group.take() {
-            let wide = max_col >= 0 && (max_col - min_col) as f32 >= span_fraction * width as f32;
-            if wide {
-                // The columns the text body actually inks, not its full
-                // bounding span: a right-aligned credit's min..max covers
-                // half the band, and notation further down inside that
-                // span would otherwise keep the probe alive through the
-                // whole system (erasing the music). Only strokes under
-                // the text's own columns can belong to an ascender or
-                // descender.
-                let mut text_cols: Vec<usize> = Vec::new();
-                let mut is_text_col = vec![false; width];
-                for row in start..=end.min(height - 1) {
-                    let base = row * span;
-                    for (col, marked) in is_text_col.iter_mut().enumerate() {
-                        if *marked {
-                            continue;
-                        }
-                        let p = base + col * 4;
-                        let mean = (u32::from(rows[p])
-                            + u32::from(rows[p + 1])
-                            + u32::from(rows[p + 2]))
-                            / 3;
-                        if mean < 150 {
-                            *marked = true;
-                            text_cols.push(col);
-                        }
-                    }
-                }
-                let row_has_ink = |rows: &[u8], row: usize| -> bool {
-                    let base = row * span;
-                    text_cols.iter().any(|&col| {
-                        let p = base + col * 4;
-                        let mean = (u32::from(rows[p])
-                            + u32::from(rows[p + 1])
-                            + u32::from(rows[p + 2]))
-                            / 3;
-                        mean < 150
-                    })
-                };
-                // Grow through connected ascender/descender ink, allowing
-                // one white row, and only a short overshoot past the scan
-                // boundary: descenders of a clipped text line can poke a
-                // few pixels into the margin, but the probe must never
-                // march into the notation zone.
-                let grow_from = from.saturating_sub(overshoot as usize);
-                let grow_to = (to + overshoot as usize).min(height);
-                let mut begin = start.saturating_sub(2).max(grow_from);
-                let mut limit = (end + 2).min(grow_to).min(height);
-                let mut gap = 0_usize;
-                while begin > grow_from && gap < 2 {
-                    if row_has_ink(rows, begin - 1) {
-                        begin -= 1;
-                        gap = 0;
-                    } else {
-                        begin -= 1;
-                        gap += 1;
-                    }
-                }
-                gap = 0;
-                while limit < grow_to && limit < height && gap < 2 {
-                    if row_has_ink(rows, limit) {
-                        limit += 1;
-                        gap = 0;
-                    } else {
-                        limit += 1;
-                        gap += 1;
-                    }
-                }
-                // Back off the trailing blank rows the probe consumed.
-                while limit > end + 1 && !row_has_ink(rows, limit - 1) {
-                    limit -= 1;
-                }
-                for row in begin..limit {
-                    let base = row * span;
-                    rows[base..base + span].fill(255);
-                }
-            }
+        if in_run && run_len <= max_short_run {
+            short_runs += 1;
         }
+        (short_runs, min_col, max_col)
     };
+    // Collect consecutive text-like row groups. A gap of 2 white rows
+    // splits groups (text lines are solid blocks; descender gaps never
+    // reach 3 rows).
+    let mut groups: Vec<(usize, usize, i32, i32)> = Vec::new();
+    let mut current: Option<(usize, usize, i32, i32)> = None;
     for row in from..to {
-        let (runs, min_col, max_col) = dark_runs(rows, row);
-        let texty = runs >= min_runs;
-        match (&mut group, texty) {
+        let (short_runs, min_col, max_col) = dark_runs(rows, row);
+        let texty = short_runs >= min_runs;
+        match (&mut current, texty) {
             (Some(state), true) => {
                 state.1 = row;
                 state.2 = state.2.min(min_col);
                 state.3 = state.3.max(max_col);
             }
-            (Some(_), false) => {
-                // A short white gap might continue the group; defer to
-                // the next texty row. Rows beyond +2 flush it.
-                let last = group.as_ref().expect("checked").1;
-                if row > last + 2 {
-                    flush(&mut group, rows);
+            (Some(state), false) => {
+                if row > state.1 + 2 {
+                    groups.push(current.take().expect("checked"));
                 }
             }
-            (None, true) => group = Some((row, row, min_col, max_col)),
+            (None, true) => current = Some((row, row, min_col, max_col)),
             (None, false) => {}
         }
     }
-    flush(&mut group, rows);
+    if let Some(state) = current {
+        groups.push(state);
+    }
+    for (start, end, min_col, max_col) in groups {
+        let group_rows = end - start + 1;
+        if min_col < 0 || ((max_col - min_col) as f32) < span_fraction * width as f32 {
+            continue;
+        }
+        if group_rows < min_group_rows || group_rows > max_group_rows {
+            continue;
+        }
+        // A text line separated from the staff; notation connects
+        // through the clearance zone to the staff/beam.
+        let clear_of_staff = if anchored_at_end {
+            end + 1 + clearance <= to
+        } else {
+            start >= from + clearance
+        };
+        if !clear_of_staff {
+            continue;
+        }
+        // Tight x-clusters of ink in the text body rows; a stray
+        // stem/ledger in the same rows far across the band must not
+        // widen the erase region.
+        let mut col_ink = vec![false; width];
+        for row in start..=end.min(height - 1) {
+            let base = row * span;
+            for col in 0..width {
+                let p = base + col * 4;
+                let mean =
+                    (u32::from(rows[p]) + u32::from(rows[p + 1]) + u32::from(rows[p + 2])) / 3;
+                if mean < 150 {
+                    col_ink[col] = true;
+                }
+            }
+        }
+        let gap_merge = ((space * 3.0).ceil() as usize).max(4);
+        let min_cluster_width = ((space * 1.5).ceil() as usize).max(4);
+        let mut clusters: Vec<(usize, usize)> = Vec::new();
+        let mut col = 0_usize;
+        while col < width {
+            while col < width && !col_ink[col] {
+                col += 1;
+            }
+            if col >= width {
+                break;
+            }
+            let c0 = col;
+            let mut c1 = col;
+            while col < width {
+                if col_ink[col] {
+                    c1 = col;
+                    col += 1;
+                } else {
+                    while col < width && !col_ink[col] {
+                        col += 1;
+                    }
+                    if col >= width || col - c1 > gap_merge {
+                        break;
+                    }
+                }
+            }
+            if c1 + 1 - c0 >= min_cluster_width {
+                clusters.push((c0, c1));
+            }
+        }
+        if clusters.is_empty() {
+            continue;
+        }
+        let win_top = start.saturating_sub(grow_overshoot).max(from);
+        let win_bot = (end + 1 + grow_overshoot).min(to).min(height);
+        if win_top >= win_bot {
+            continue;
+        }
+        let cluster_pad = ((space * 0.4).ceil() as usize).max(2);
+        let max_glyph_height = ((space * 2.2).round() as usize).max(4);
+        let max_glyph_width = ((space * 3.0).round() as usize).max(4);
+        struct ClusterScan {
+            sx0: usize,
+            sw: usize,
+            sh: usize,
+            comps: Vec<(bool, Vec<usize>)>,
+            label: Vec<i32>,
+        }
+        let mut scans: Vec<ClusterScan> = Vec::new();
+        let mut total_components = 0_usize;
+        let mut accepted_components = 0_usize;
+        for (c0, c1) in clusters {
+            let sx0 = c0.saturating_sub(cluster_pad);
+            let sx1 = (c1 + cluster_pad).min(width - 1);
+            let sw = sx1 - sx0 + 1;
+            let sh = win_bot - win_top;
+            let mut mask = vec![false; sw * sh];
+            for (i, row) in (win_top..win_bot).enumerate() {
+                let base = row * span;
+                for j in 0..sw {
+                    let col = sx0 + j;
+                    let p = base + col * 4;
+                    let mean = (u32::from(rows[p])
+                        + u32::from(rows[p + 1])
+                        + u32::from(rows[p + 2]))
+                        / 3;
+                    if mean < 200 {
+                        mask[i * sw + j] = true;
+                    }
+                }
+            }
+            // Label connected glyph components inside this cluster's
+            // window. Letters are small components that meet the body
+            // rows; stems/staff-connecting strokes are tall/wide
+            // components and stay untouched even when they run through
+            // the text's rows (a low note's stem beside "8vb Left
+            // Hand" shares nearly every row).
+            let mut label = vec![0_i32; sw * sh];
+            let mut comps: Vec<(bool, Vec<usize>)> = Vec::new();
+            let mut stack: Vec<usize> = Vec::new();
+            for idx in 0..sw * sh {
+                if !mask[idx] || label[idx] != 0 {
+                    continue;
+                }
+                let mut pixels: Vec<usize> = Vec::new();
+                stack.push(idx);
+                label[idx] = -2;
+                let mut minr = usize::MAX;
+                let mut maxr = 0_usize;
+                let mut minc = usize::MAX;
+                let mut maxc = 0_usize;
+                while let Some(cur) = stack.pop() {
+                    pixels.push(cur);
+                    let r = cur / sw;
+                    let c = cur % sw;
+                    minr = minr.min(r);
+                    maxr = maxr.max(r);
+                    minc = minc.min(c);
+                    maxc = maxc.max(c);
+                    for dr in -1_i32..=1 {
+                        for dc in -1_i32..=1 {
+                            if dr == 0 && dc == 0 {
+                                continue;
+                            }
+                            let nr = r as i32 + dr;
+                            let nc = c as i32 + dc;
+                            if nr < 0 || nc < 0 || nr >= sh as i32 || nc >= sw as i32 {
+                                continue;
+                            }
+                            let ni = nr as usize * sw + nc as usize;
+                            if mask[ni] && label[ni] == 0 {
+                                label[ni] = -2;
+                                stack.push(ni);
+                            }
+                        }
+                    }
+                }
+                let abs_top = win_top + minr;
+                let abs_bottom = win_top + maxr;
+                let height_px = maxr - minr + 1;
+                let width_px = maxc - minc + 1;
+                let meets_body = abs_top <= end && abs_bottom >= start;
+                let accepted = meets_body
+                    && height_px <= max_glyph_height
+                    && width_px <= max_glyph_width;
+                let id = comps.len() as i32 + 1;
+                for &p in &pixels {
+                    label[p] = id;
+                }
+                comps.push((accepted, pixels));
+            }
+            total_components += comps.len();
+            accepted_components += comps.iter().filter(|(accepted, _)| *accepted).count();
+            scans.push(ClusterScan {
+                sx0,
+                sw,
+                sh,
+                comps,
+                label,
+            });
+        }
+        // Real text is a run of small glyph components; notation that
+        // happens to cross the same rows is mostly tall stems/beams
+        // (rejected components), so require the group to look like text.
+        if accepted_components < 3 || accepted_components * 2 < total_components {
+            continue;
+        }
+        for scan in &scans {
+            let ClusterScan {
+                sx0,
+                sw,
+                sh,
+                comps,
+                label,
+            } = scan;
+            for (accepted, pixels) in comps {
+                if !accepted {
+                    continue;
+                }
+                for &p in pixels {
+                    let r = p / sw;
+                    let c = p % sw;
+                    for dr in -1_i32..=1 {
+                        for dc in -1_i32..=1 {
+                            let nr = r as i32 + dr;
+                            let nc = c as i32 + dc;
+                            if nr < 0 || nc < 0 || nr >= *sh as i32 || nc >= *sw as i32 {
+                                continue;
+                            }
+                            let ni = nr as usize * *sw + nc as usize;
+                            let li = label[ni];
+                            if li > 0 && !comps[(li - 1) as usize].0 {
+                                continue;
+                            }
+                            let row = win_top + ni / *sw;
+                            let col = *sx0 + ni % *sw;
+                            let base = row * span;
+                            let q = base + col * 4;
+                            rows[q..q + 4].fill(255);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn median(values: &[f32]) -> Option<f32> {
@@ -5922,7 +6162,7 @@ mod tests {
 
     #[test]
     fn text_erase_grows_through_descenders_but_not_into_notation() {
-        let (width, height) = (180_u32, 70_u32);
+        let (width, height) = (300_u32, 100_u32);
         let mut rows = vec![255_u8; (width * height * 4) as usize];
         let mut fill = |x0: usize, x1: usize, y0: usize, y1: usize| {
             for y in y0..y1 {
@@ -5934,24 +6174,96 @@ mod tests {
                 }
             }
         };
-        // Two text blocks whose bounding span also covers notation.
-        fill(10, 21, 15, 21);
-        fill(150, 166, 15, 21);
-        // Descender below the left block, connected through its columns.
-        fill(14, 17, 22, 25);
-        // Notation inside the text line's min..max span but not its
-        // own columns, starting just below the body.
-        fill(80, 83, 25, 50);
+        // Two word runs of letter strokes whose bounding span also
+        // covers notation.
+        for x in [10_usize, 20, 30, 40, 220, 230, 240, 250] {
+            fill(x, x + 3, 15, 25);
+        }
+        // Descender below the left word, connected to a letter stroke.
+        fill(20, 23, 25, 31);
+        // Notation inside the text line's min..max span but at another
+        // x, starting below the body.
+        fill(150, 153, 30, 80);
 
-        erase_text_lines(&mut rows, width, height, 0, 21, 2, 0.5, 10);
+        erase_text_lines(&mut rows, width, height, 0, 60, 2, 0.5, 20.0, true);
 
         let dark = |x: usize, y: usize| -> bool {
             let p = (y * width as usize + x) * 4;
             (u32::from(rows[p]) + u32::from(rows[p + 1]) + u32::from(rows[p + 2])) / 3 < 150
         };
-        assert!(!dark(15, 17), "text body is erased");
-        assert!(!dark(15, 23), "the descender under the text is erased too");
-        assert!(dark(81, 25), "notation under the text's span survives");
-        assert!(dark(81, 40), "notation further down survives");
+        assert!(!dark(20, 18), "text body is erased");
+        assert!(!dark(21, 27), "the descender under the text is erased too");
+        assert!(dark(151, 35), "notation under the text's span survives");
+        assert!(dark(151, 45), "notation further down survives");
+    }
+
+    #[test]
+    fn text_erase_clears_a_credit_just_above_the_staff() {
+        // A credit can print barely half a staff space above the top
+        // line ("Arr. JASON TONIOLI" sat 1.2 spaces up, straddling the
+        // old 2.8-space scan cutoff). The whole line must clear, not
+        // just the part inside a fixed scan band.
+        let (width, height) = (300_u32, 100_u32);
+        let mut rows = vec![255_u8; (width * height * 4) as usize];
+        let mut fill = |x0: usize, x1: usize, y0: usize, y1: usize| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = (y * width as usize + x) * 4;
+                    rows[p] = 20;
+                    rows[p + 1] = 20;
+                    rows[p + 2] = 20;
+                }
+            }
+        };
+        for x in [40_usize, 55, 70, 85, 100, 115, 130, 145] {
+            fill(x, x + 3, 75, 90);
+        }
+        erase_text_lines(&mut rows, width, height, 0, 100, 3, 0.2, 20.0, true);
+        let dark = |x: usize, y: usize| -> bool {
+            let p = (y * width as usize + x) * 4;
+            (u32::from(rows[p]) + u32::from(rows[p + 1]) + u32::from(rows[p + 2])) / 3 < 150
+        };
+        for y in 75..90 {
+            assert!(!dark(41, y), "credit row {y} is erased");
+            assert!(!dark(146, y), "credit row {y} at the right edge is erased");
+        }
+    }
+
+    #[test]
+    fn text_erase_keeps_a_stem_running_through_the_text_rows() {
+        // A low note's stem passes vertically through the text line's
+        // rows right beside the first letter ("8vb Left Hand"). The
+        // tall stem must survive while the letter glyphs clear.
+        let (width, height) = (300_u32, 100_u32);
+        let mut rows = vec![255_u8; (width * height * 4) as usize];
+        let mut fill = |x0: usize, x1: usize, y0: usize, y1: usize| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = (y * width as usize + x) * 4;
+                    rows[p] = 20;
+                    rows[p + 1] = 20;
+                    rows[p + 2] = 20;
+                }
+            }
+        };
+        // Text body: two word runs of letter strokes.
+        for x in [80_usize, 90, 100, 110, 160, 170, 180, 190, 200, 210, 220] {
+            fill(x, x + 3, 40, 55);
+        }
+        // Note stem two pixels wide, running from above the staff to
+        // below the text, touching the text's row range.
+        fill(70, 72, 5, 90);
+
+        erase_text_lines(&mut rows, width, height, 0, 100, 2, 0.2, 20.0, false);
+
+        let dark = |x: usize, y: usize| -> bool {
+            let p = (y * width as usize + x) * 4;
+            (u32::from(rows[p]) + u32::from(rows[p + 1]) + u32::from(rows[p + 2])) / 3 < 150
+        };
+        assert!(dark(71, 10), "the stem above the text survives");
+        assert!(dark(71, 45), "the stem through the text rows survives");
+        assert!(dark(71, 85), "the stem below the text survives");
+        assert!(!dark(90, 45), "the text body is erased");
+        assert!(!dark(200, 45), "the second word is erased");
     }
 }

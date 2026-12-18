@@ -620,10 +620,14 @@ fn parse_raw_page(xml: &str) -> Result<RawPage, MusicXmlError> {
                                         }
                                     }
                                     match child.attribute("type") {
-                                        // The bracket closes after this measure.
-                                        Some("stop") | Some("discontinue") => {
+                                        // Only a real stop closes the bracket.
+                                        // `discontinue` marks a system/page
+                                        // break inside it: the next measure
+                                        // still belongs to the same ending.
+                                        Some("stop") => {
                                             open_endings.clear();
                                         }
+                                        Some("discontinue") => {}
                                         _ => open_endings = numbers,
                                     }
                                 }
@@ -1492,6 +1496,55 @@ mod tests {
             "m1, m2; replay m1, skip the 1. volta, m3"
         );
         assert_eq!(starts(&parsed), vec![0.0, 0.5, 1.0, 1.5]);
+    }
+
+    #[test]
+    fn endings_continue_across_discontinue_breaks() {
+        // A volta bracket that breaks across a system (`discontinue`)
+        // still owns the following measures until its `stop`. OMR
+        // often drops the final stop of the last ending, so the
+        // movement's last measures stay with ending 2 as well.
+        let c4 = note_xml("C", 4, 4, "");
+        let d4 = note_xml("D", 4, 4, "");
+        let e4 = note_xml("E", 4, 4, "");
+        let f4 = note_xml("F", 4, 4, "");
+        let g4 = note_xml("G", 4, 4, "");
+        let a4 = note_xml("A", 4, 4, "");
+        let b4 = note_xml("B", 4, 4, "");
+        let xml = score(&[
+            ("1", &format!("<attributes><divisions>4</divisions></attributes>{c4}")),
+            (
+                "2",
+                &format!(
+                    "<barline location=\"left\"><ending number=\"1\" type=\"start\"/></barline>{d4}\
+                     <barline location=\"right\"><ending number=\"1\" type=\"discontinue\"/></barline>"
+                ),
+            ),
+            ("3", &e4),
+            (
+                "4",
+                &format!(
+                    "<barline location=\"left\"><ending number=\"1\" type=\"start\"/></barline>{f4}\
+                     <barline location=\"right\"><ending number=\"1\" type=\"stop\"/>\
+                     <repeat direction=\"backward\"/></barline>"
+                ),
+            ),
+            (
+                "5",
+                &format!(
+                    "<barline location=\"left\"><ending number=\"2\" type=\"start\"/></barline>{g4}\
+                     <barline location=\"right\"><ending number=\"2\" type=\"discontinue\"/></barline>"
+                ),
+            ),
+            ("6", &a4),
+            ("7", &b4),
+        ]);
+        let parsed = notes(&xml);
+        assert_eq!(
+            parsed.iter().map(|note| note.pitch).collect::<Vec<_>>(),
+            vec![60, 62, 64, 65, 60, 67, 69, 71],
+            "ending 1 replays only its own measures; ending 2 owns the tail"
+        );
     }
 
     #[test]
