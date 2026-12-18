@@ -200,6 +200,18 @@ pub fn align_with_movements(
     let trimmed_energies = &audio.energies[..audio_end_frame];
     let attack_frames = coarse_attack_frames(trimmed_energies, peak_energy);
     let attack_flags = attack_flags_for(frames.len(), &attack_frames);
+    // The coarse list above is energy-rise only, which is right for
+    // coarse blocks and pause detection but misses soft, legato notes
+    // whose attack moves the chroma without spiking loudness (a quiet
+    // inner melody note under a fading chord). The guided pass's
+    // onset-mismatch price must recognize those as real strikes too,
+    // so it reads the union of energy and chroma-flux attacks that the
+    // stage-2 assignment uses.
+    let detail_attacks: Vec<usize> = audio_attacks(frames, trimmed_energies, hop)
+        .into_iter()
+        .map(|time| ((time / hop).round().max(0.0) as usize).min(frames.len().saturating_sub(1)))
+        .collect();
+    let detail_attack_flags = attack_flags_for(frames.len(), &detail_attacks);
     let peak_block = peak_block_energy(trimmed_energies);
     let mut score_onsets = vec![false; score_frames];
     for note in notes {
@@ -213,6 +225,7 @@ pub fn align_with_movements(
         trimmed_energies,
         &attack_frames,
         &attack_flags,
+        &detail_attack_flags,
         &score,
         &score_onsets,
         hop,
@@ -226,6 +239,7 @@ pub fn align_with_movements(
             frames,
             trimmed_energies,
             &attack_flags,
+            &detail_attack_flags,
             &score,
             &score_onsets,
             peak_block,
@@ -367,6 +381,7 @@ pub fn align_with_movements(
             hop,
             options.score_smoothing_half_frames,
             &refine_segments,
+            false,
         );
     }
 
@@ -455,8 +470,24 @@ const PAUSE_MIN_SECONDS: f64 = 4.5;
 /// Default corridor half-width around the coarse warp in the guided
 /// full-resolution DTW, in frames (~1.5 s at the default hop).
 const GUIDED_BAND_FRAMES: usize = 128;
-/// Small cost for the guided pass's audio-advance/score-hold step.
-const GUIDED_HOLD_PENALTY: f32 = 0.01;
+/// Cost of the guided pass's audio-advance/score-hold step. A hold is
+/// how the path accounts for a performance slower than the printed
+/// clock (fermata, ritardando, pedalled sustain) once its ordinary
+/// 2:1 slope steps are up. It must cost enough that the optimizer does
+/// not park a sustained score note through an unrelated stretch of
+/// audio just to chase a stronger later chord — the old token 0.01 let
+/// a quarter note stretch tenfold for less than a frame of content
+/// mismatch. Real slowdowns still buy the few holds they need.
+const GUIDED_HOLD_PENALTY: f32 = 0.2;
+/// Cost added when the guided path crosses a printed score onset on an
+/// audio frame that carries no detected attack. Sized against the
+/// accumulated content cost of a long held note: stalling through a
+/// real attack to align a stronger later chord can look tens of frames
+/// cheaper in pure cosine terms, so this has to outweigh that
+/// temptation. Real soft attacks are still recognized through the
+/// detailed attack flags, so a path never pays it for leaving a printed
+/// onset on a genuine strike.
+const ONSET_MISMATCH_PENALTY: f32 = 30.0;
 
 /// Coarse path through block-level chroma: `(audio block, score block)`
 /// cells from `(0, 0)` to the end corner.
@@ -889,6 +920,8 @@ fn coarse_targets(path: &[(usize, usize)], na: usize, ns: usize, n: usize, m: us
 fn run_dtw_guided(
     audio: &[[f32; 12]],
     score: &[[f32; 12]],
+    score_onsets: &[bool],
+    attack_flags: &[bool],
     targets: &[f64],
     band_half_width: usize,
 ) -> Option<Warp> {
@@ -897,6 +930,23 @@ fn run_dtw_guided(
     if n == 0 || m == 0 || targets.len() != n {
         return None;
     }
+    // A printed onset must land on a recorded attack. Content costs
+    // alone cannot enforce that: in pedalled or overlapping piano
+    // texture a sustained chord's pitch classes remain present while
+    // later notes sound over it, so a long score note can hold through
+    // its real strike and match a stronger later chord — the warp
+    // stalls then crams several printed onsets into a fraction of a
+    // second. Pricing every score-onset crossing that lands on an
+    // attack-free audio frame keeps the path on the recording's own
+    // strikes (score onsets may never skip the attack list; extra
+    // audio attacks are fine — ornaments and repeats need not be
+    // printed).
+    let onset_mismatch_penalty = ONSET_MISMATCH_PENALTY;
+    let hold_penalty = GUIDED_HOLD_PENALTY;
+    let score_onset_at = |j: usize| -> bool {
+        score_onsets.get(j).copied().unwrap_or(false)
+    };
+    let attack_at = |i: usize| -> bool { attack_flags.get(i).copied().unwrap_or(false) };
     let band = band_half_width.max(1);
     let window = (2 * band + 1).min(m).max(1);
     let mut centers = Vec::with_capacity(n);
@@ -944,7 +994,7 @@ fn run_dtw_guided(
                 if j >= lo_m1 && j <= hi_m1 {
                     let v = row_m1[j - lo_m1];
                     if v.is_finite() {
-                        let cand = v + cost + GUIDED_HOLD_PENALTY;
+                        let cand = v + cost + hold_penalty;
                         if cand < best {
                             best = cand;
                             dir = HOLD;
@@ -954,7 +1004,10 @@ fn run_dtw_guided(
                 if j >= 1 && j - 1 >= lo_m1 && j - 1 <= hi_m1 {
                     let v = row_m1[j - 1 - lo_m1];
                     if v.is_finite() {
-                        let cand = v + cost;
+                        let mut cand = v + cost;
+                        if score_onset_at(j) && !attack_at(i) {
+                            cand += onset_mismatch_penalty;
+                        }
                         if cand < best {
                             best = cand;
                             dir = DIAG;
@@ -964,7 +1017,10 @@ fn run_dtw_guided(
                 if j >= 2 && j - 2 >= lo_m1 && j - 2 <= hi_m1 {
                     let v = row_m1[j - 2 - lo_m1];
                     if v.is_finite() {
-                        let cand = v + cost;
+                        let mut cand = v + cost;
+                        if (score_onset_at(j - 1) || score_onset_at(j)) && !attack_at(i) {
+                            cand += onset_mismatch_penalty;
+                        }
                         if cand < best {
                             best = cand;
                             dir = SCORE2;
@@ -975,7 +1031,10 @@ fn run_dtw_guided(
             if i >= 2 && j >= 1 && j - 1 >= lo_m2 && j - 1 <= hi_m2 {
                 let v = row_m2[j - 1 - lo_m2];
                 if v.is_finite() {
-                    let cand = v + cost;
+                    let mut cand = v + cost;
+                    if score_onset_at(j) && !(attack_at(i - 1) || attack_at(i)) {
+                        cand += onset_mismatch_penalty;
+                    }
                     if cand < best {
                         best = cand;
                         dir = AUDIO2;
@@ -1067,6 +1126,7 @@ fn align_frames_to_score(
     audio: &[[f32; 12]],
     energies: &[f32],
     attack_flags: &[bool],
+    detail_attack_flags: &[bool],
     score: &[[f32; 12]],
     score_onsets: &[bool],
     peak_block: f32,
@@ -1076,7 +1136,9 @@ fn align_frames_to_score(
     let targets = coarse_targets(&coarse.path, coarse.na, coarse.ns, audio.len(), score.len());
     for multiplier in [1_usize, 2, 4] {
         let band = base_band.max(1).saturating_mul(multiplier);
-        if let Some(warp) = run_dtw_guided(audio, score, &targets, band) {
+        if let Some(warp) =
+            run_dtw_guided(audio, score, score_onsets, detail_attack_flags, &targets, band)
+        {
             return Some(warp);
         }
     }
@@ -1093,6 +1155,7 @@ fn try_segmented_warp(
     energies: &[f32],
     attack_frames: &[usize],
     attack_flags: &[bool],
+    detail_attack_flags: &[bool],
     score: &[[f32; 12]],
     score_onsets: &[bool],
     hop: f64,
@@ -1366,6 +1429,7 @@ fn try_segmented_warp(
         let audio_slice = &audio[audio_start..audio_end];
         let energy_slice = &energies[audio_start..audio_end];
         let flags_slice = &attack_flags[audio_start..audio_end];
+        let detail_slice = &detail_attack_flags[audio_start..audio_end];
         let score_slice = &score[score_start..score_end];
         let (group_start, group_end) = groups[slice];
         let mut local_onsets = vec![false; local_len];
@@ -1380,6 +1444,7 @@ fn try_segmented_warp(
             audio_slice,
             energy_slice,
             flags_slice,
+            detail_slice,
             score_slice,
             &local_onsets,
             peak_block,
@@ -1453,6 +1518,7 @@ fn refine_note_timing(
     hop: f64,
     smoothing_half_frames: usize,
     score_segments: &[f64],
+    competition: bool,
 ) -> usize {
     /// The first round runs on the raw warp, where competition noise
     /// is highest; later rounds run on a partly-repaired field and can
@@ -1484,7 +1550,13 @@ fn refine_note_timing(
     let mut last_corrected_base: std::collections::HashMap<usize, f64> =
         std::collections::HashMap::new();
     const PROGRESS_EPS: f64 = 0.01;
-    for round in 0..ROUNDS {
+    // Stage 1 (content competition) is kept for its unit coverage and
+    // as a diagnostic path, but production alignment no longer runs it:
+    // the onset-aware guided DTW plus stage 2 below already place
+    // onsets on recorded attacks, and content competition would pull
+    // them off those attacks toward easier-fitting sustains.
+    let stage1_rounds = if competition { ROUNDS } else { 0 };
+    for round in 0..stage1_rounds {
         let margin_threshold = if round == 0 {
             FIRST_ROUND_MARGIN
         } else {
@@ -1797,6 +1869,22 @@ fn refine_note_timing(
                 // next measure reads as a held note that isn't there).
                 let shifted_end = (note.audio_end + shift).max(note.audio_start + 0.05);
                 note.audio_end = shifted_end.min(next_onset.max(note.audio_start + 0.05));
+            }
+            // Neighbours that end at this group's score start were
+            // sounding right up to it. Moving this group later without
+            // extending their tails leaves a dark hole between the last
+            // lit note and the handover while the recording still
+            // performs (the QA reports the attacks inside it as
+            // unaccompanied audio). Their ends follow the same new
+            // onset, capped so a tail never spills past the next group.
+            for note in aligned.iter_mut() {
+                if (note.score_end - score_start).abs() <= 1e-6
+                    && note.audio_start < position
+                    && note.audio_end < handover
+                    && note.audio_end >= position - 0.25
+                {
+                    note.audio_end = handover.min(next_onset.max(note.audio_start + 0.05));
+                }
             }
         }
         // A matched onset can still be the run's transit, not the
@@ -2672,7 +2760,47 @@ pub fn audio_attacks(audio_frames: &[[f32; 12]], energies: &[f32], hop: f64) -> 
                 .copied()
                 .fold(0.0_f32, f32::max);
             let future = f64::from(future);
-            future >= loud_floor || (smooth[frame] >= 0.25 && future >= soft_floor)
+            // A chroma-only peak must be a strike, not the changing
+            // balance of a decaying chord (one partial fading faster
+            // than another moves normalized chroma without any note
+            // being played). Two signatures pass: a real salience lift
+            // (even a soft note bumps energy slightly), or a new pitch
+            // class entering while the previous chord rings (a soft
+            // inner melody note played over a decaying sustain can keep
+            // total energy falling — the chord is dying — yet the new
+            // note appears in chroma). Differential decay alone does
+            // neither: no bin goes from absent to clearly present, and
+            // energy never rises.
+            let before_energy = f64::from(energies[frame.saturating_sub(2)]);
+            let after_energy = energies[frame..(frame + 5).min(energies.len())]
+                .iter()
+                .copied()
+                .fold(0.0_f32, f32::max);
+            let energy_lift =
+                before_energy <= 0.0 || f64::from(after_energy) >= before_energy * 1.02;
+            let before_slice = (
+                frame.saturating_sub(8),
+                frame.saturating_sub(2).min(audio_frames.len()),
+            );
+            let after_slice = (
+                frame,
+                (frame + 6).min(audio_frames.len()),
+            );
+            let novelty = before_slice.0 < before_slice.1
+                && after_slice.0 < after_slice.1
+                && (0..12).any(|k| {
+                    let before_max = audio_frames[before_slice.0..before_slice.1]
+                        .iter()
+                        .map(|fr| fr[k])
+                        .fold(0.0_f32, f32::max);
+                    let after_max = audio_frames[after_slice.0..after_slice.1]
+                        .iter()
+                        .map(|fr| fr[k])
+                        .fold(0.0_f32, f32::max);
+                    before_max < 0.12 && after_max >= 0.18
+                });
+            (energy_lift || novelty)
+                && (future >= loud_floor || (smooth[frame] >= 0.25 && future >= soft_floor))
         });
         // A strike's chroma flux oscillates over its transient for
         // several hops, so the chroma detector emits a burst of local
@@ -2814,7 +2942,7 @@ fn assign_onsets_to_attacks(
     const DEVIATION_COST: f64 = 1.5;
     /// A match must beat skipping by this much presence fit (same
     /// scale as the stage-1 fit floor).
-    const MATCH_FLOOR: f64 = 0.35;
+    const MATCH_FLOOR: f64 = 0.24;
 
     let total = audio_frames.len();
     if attacks.len() < 2 || aligned.len() < 4 {
@@ -3397,18 +3525,20 @@ impl NoteMap {
 }
 
 fn build_note_map(warp: &[(usize, usize)], score_frames: usize, hop: f64) -> NoteMap {
-    // Aggregate: a score frame can appear in several path cells (a vertical
-    // run); average the audio frames they map to.
-    let (mut sums, mut counts) = (vec![0.0_f64; score_frames], vec![0_u32; score_frames]);
+    // A score frame can appear in several path cells (a vertical run
+    // of HOLD steps: the performance dwells while the score clock
+    // stands still — a fermata, a held chord, a pause). The score
+    // crosses INTO that frame at the run's first audio frame, so the
+    // frame's time is its earliest visit, not the mean of the whole
+    // dwell. Averaging smeared every held onset into the middle of
+    // its sustain (a final chord struck at 657.7 s read as 658.2 s,
+    // a half second of decay late).
+    let mut mapped: Vec<Option<f64>> = vec![None; score_frames];
     for &(audio_frame, score_frame) in warp {
-        sums[score_frame] += audio_frame as f64;
-        counts[score_frame] += 1;
+        if score_frame < score_frames && mapped[score_frame].is_none() {
+            mapped[score_frame] = Some(audio_frame as f64);
+        }
     }
-    let mut mapped: Vec<Option<f64>> = sums
-        .iter()
-        .zip(&counts)
-        .map(|(sum, count)| (*count > 0).then(|| sum / f64::from(*count)))
-        .collect();
 
     // Frames before the first anchor and after the last follow their edge.
     let first = mapped.iter().position(|v| v.is_some()).unwrap_or(0);
@@ -4005,6 +4135,7 @@ mod tests {
             chroma.hop_time,
             1,
             &[],
+            true,
         );
         assert!(
             anchors >= 4,
@@ -4093,6 +4224,7 @@ mod tests {
             chroma.hop_time,
             1,
             &[],
+            true,
         );
         for (note, &was) in aligned.iter().zip(&before) {
             assert!(
@@ -4442,5 +4574,17 @@ mod tests {
         let (frames, _) = attack_frames(50, 10, 0.01);
         assert!(last_attack_frame(&frames, &[]).is_none());
         assert_eq!(alignment_end_frame(&frames, &[], 0.01, 1.0), 50);
+    }
+
+    #[test]
+    fn a_held_score_frame_maps_to_its_earliest_audio_visit() {
+        // A vertical run of HOLD cells keeps score frame 1 on audio
+        // frames 11..14 while the chord rings. Its onset is frame 11,
+        // not the 12.5 mean (which would light the chord ~70 ms late).
+        let warp = [(10_usize, 0_usize), (11, 1), (12, 1), (13, 1), (14, 1), (15, 2), (16, 3)];
+        let map = build_note_map(&warp, 4, 0.5);
+        assert_eq!(map.audio_frames[1], 11.0);
+        assert_eq!(map.audio_frames[2], 15.0);
+        assert_eq!(map.audio_time_at(1), 5.5);
     }
 }

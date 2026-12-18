@@ -519,21 +519,19 @@ pub(crate) fn is_dark(rgba: &[u8], width: usize, x: usize, y: usize) -> bool {
     (u16::from(r) + u16::from(g) + u16::from(b)) / 3 < u16::from(INK_THRESHOLD)
 }
 
-/// Snap a band's header cut to whitespace, the way the QA slice check
-/// reads it: a column is croppable when no pixel outside the staff-
-/// line rows (±1 for anti-aliasing) is dark at the same threshold the
-/// QA uses. When the desired cut already sits in a gap, it is kept —
-/// micro-slivers a pixel wide are invisible and QA-silent. When it
-/// carries ink, the cut backs up to the left edge of the ink *cluster*
-/// containing it — glyphs separated by less than half a space (a
-/// time signature's stacked digits, an accidental hugging its
-/// notehead) move as one, so the crop keeps the glyph whole instead
-/// of slicing it — and the cut lands just before the cluster. Single
-/// per-column checks are not enough here: a glyph's own concavity
-/// (the bass clef's spiral, repeat dots) leaves pristine columns
-/// mid-glyph that would otherwise invite the cut inside it. `None`
-/// when no cluster edge exists within the search reach — the caller
-/// keeps its best cut and the QA slice check reports it.
+/// Snap a band's header cut so the crop does not slice a glyph, as the
+/// QA slice check reads it: a column is a slice risk when it carries a
+/// dark vertical run of five or more rows (letters, noteheads, stems,
+/// accidentals — not the 3-4 px staff lines or a ledger dash). Both
+/// columns left of the cut must be risk-free. When the desired cut
+/// carries ink, or sits in a hole/gap inside one tight word, the cut
+/// backs up to that cluster's left edge; clusters bridge small
+/// horizontal gaps only between ink sharing the same vertical band, so
+/// a lyric line beside a clef does not chain into the header above it.
+/// If the resulting edge still leaves a neighbour's ink in the two QA
+/// columns, the cut steps left past that neighbour's cluster too. `None`
+/// when the walk swallows the whole search reach — the caller keeps its
+/// best cut and the QA slice check reports it.
 pub(crate) fn nearest_gap_column(
     image: &PageImage,
     system: &System,
@@ -545,7 +543,10 @@ pub(crate) fn nearest_gap_column(
     let top = (zone_top.round().max(0.0) as usize).min(image.height as usize - 1);
     let bottom = (zone_bottom.round() as usize).clamp(top + 1, image.height as usize);
     // Staff-line rows to ignore (±1 for anti-aliasing): the lines run
-    // the system's full width, so they cross every candidate column.
+    // the system's full width, so they cross every candidate column
+    // and would chain every glyph into one endless cluster. They are
+    // also too thin to trip the QA slice check (a cut is reported only
+    // when the columns left of it carry a dark run of 5+ rows).
     let mut is_line_row = vec![false; bottom - top];
     for staff in &system.staves {
         for line in &staff.lines {
@@ -558,56 +559,180 @@ pub(crate) fn nearest_gap_column(
             }
         }
     }
-    // The pipeline's own ink notion (is_dark's threshold): the snap
-    // moves cuts only when SOLID ink sits on them. A looser (anti-
-    // aliasing-catching) threshold here would read every glyph edge
-    // column as ink and slide every cut into the page margin — the
-    // strip's measure mapping doesn't survive that. The QA slice
-    // check stays stricter; it reports, it doesn't move cuts.
-    let dark = |x: usize| -> bool {
-        (top..bottom).any(|y| !is_line_row[y - top] && is_dark(&image.rgba, width, x, y))
+    let pixel_dark = |x: usize, y: usize| -> bool {
+        if is_line_row[y - top] {
+            return false;
+        }
+        let index = (y * width + x) * 4;
+        let mean = (u32::from(image.rgba[index])
+            + u32::from(image.rgba[index + 1])
+            + u32::from(image.rgba[index + 2]))
+            / 3;
+        mean < 250
     };
-    let start = (desired.round() as i64).clamp(0, width as i64 - 1);
-    if !dark(start as usize) {
-        return Some(start as f32);
-    }
-    // The cut carries ink: walk left through the cluster it belongs
-    // to — ink columns bridged by gaps under half a space — to its
-    // left edge.
-    let space = system.staves[0].space;
-    let cluster_gap = (0.5 * space) as i64;
-    let reach = ((bottom - top) as f32 * 0.35) as i64;
-    let mut cursor = start;
-    let mut gap = 0_i64;
-    let mut cluster_left = start;
-    while cursor > 0 && (start - cursor) <= reach {
-        cursor -= 1;
-        if dark(cursor as usize) {
-            gap = 0;
-            cluster_left = cursor;
-        } else {
-            gap += 1;
-            if gap > cluster_gap {
-                break;
+    // A column is a slice risk when it carries a dark vertical run of
+    // five or more rows — the exact test the QA slice report applies
+    // to the two columns left of a crop (notehead/stem/letter faces,
+    // not the 3-4 px staff lines or a 2 px ledger dash).
+    let risky = |x: usize| -> bool {
+        let mut run = 0_usize;
+        for y in top..bottom {
+            if pixel_dark(x, y) {
+                run += 1;
+                if run >= 5 {
+                    return true;
+                }
+            } else {
+                run = 0;
             }
         }
+        false
+    };
+    // Mark the non-staff ink rows of a column into a row set. Row
+    // overlap is what distinguishes a glyph's own strokes (all share
+    // its vertical band) from an unrelated neighbour sitting in the
+    // same horizontal gap — a clef above a lyric line must not chain
+    // the lyric into the header just because the two are a few pixels
+    // apart horizontally.
+    let solid_dark = |x: usize, y: usize| -> bool {
+        if is_line_row[y - top] {
+            return false;
+        }
+        let index = (y * width + x) * 4;
+        let mean = (u32::from(image.rgba[index])
+            + u32::from(image.rgba[index + 1])
+            + u32::from(image.rgba[index + 2]))
+            / 3;
+        mean < 150
+    };
+    let mark_rows = |x: usize, rows: &mut [bool]| {
+        for y in top..bottom {
+            if solid_dark(x, y) {
+                rows[y - top] = true;
+            }
+        }
+    };
+    let rows_overlap = |x: usize, rows: &[bool], vertical_tolerance: usize| -> bool {
+        for y in top..bottom {
+            if solid_dark(x, y) {
+                let lo = (y - top).saturating_sub(vertical_tolerance);
+                let hi = (y - top + vertical_tolerance).min(rows.len() - 1);
+                if rows[lo..=hi].iter().any(|&b| b) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let space = system.staves[0].space;
+    let cluster_gap = (0.25 * space).max(1.0) as i64;
+    let vertical_tolerance = (0.5 * space).round().max(2.0) as usize;
+    let start = (desired.round() as i64).clamp(0, width as i64 - 1) as usize;
+    // Walk left from `from` to the left edge of the tight glyph/word
+    // cluster that contains it, bridging small horizontal gaps only
+    // when the next ink shares the cluster's vertical band.
+    let cluster_left_of = |from: usize| -> usize {
+        let mut rows = vec![false; bottom - top];
+        mark_rows(from, &mut rows);
+        let mut left = from;
+        let mut cursor = from as i64 - 1;
+        let reach = ((bottom - top) as f32 * 0.45) as i64;
+        let mut gap = 0_i64;
+        while cursor >= 0 && (from as i64 - cursor) <= reach {
+            let x = cursor as usize;
+            if risky(x) {
+                if gap > 0 && !rows_overlap(x, &rows, vertical_tolerance) {
+                    break;
+                }
+                mark_rows(x, &mut rows);
+                left = x;
+                gap = 0;
+            } else {
+                gap += 1;
+                if gap > cluster_gap {
+                    break;
+                }
+            }
+            cursor -= 1;
+        }
+        left
+    };
+    // QA-clean: the two columns left of the cut must carry no tall
+    // dark run (otherwise the QA reports a glyph sliced at the edge,
+    // even when only an antialias fringe of the previous glyph reaches
+    // them).
+    let qa_clean = |cut: usize| -> bool {
+        (1..=2).all(|back| cut < back || !risky(cut - back))
+    };
+    let nearest_risky_left = |from: usize, limit: i64| -> Option<usize> {
+        let mut x = from as i64;
+        while x >= 0 && from as i64 - x <= limit {
+            if risky(x as usize) {
+                return Some(x as usize);
+            }
+            x -= 1;
+        }
+        None
+    };
+    let nearest_risky_right = |from: usize, limit: i64| -> Option<usize> {
+        let mut x = from as i64;
+        while x < width as i64 && x - from as i64 <= limit {
+            if risky(x as usize) {
+                return Some(x as usize);
+            }
+            x += 1;
+        }
+        None
+    };
+
+    let mut cut = if risky(start) {
+        cluster_left_of(start)
+    } else {
+        // A white column can still be a hole inside a glyph or the gap
+        // between letters of one word. If ink close on both sides
+        // shares a vertical band, the column belongs to that cluster:
+        // back up to its left edge rather than slicing the word.
+        let left_ink = nearest_risky_left(start.saturating_sub(1), cluster_gap);
+        let right_ink = nearest_risky_right(start + 1, cluster_gap);
+        match (left_ink, right_ink) {
+            (Some(left), Some(right)) => {
+                let mut rows = vec![false; bottom - top];
+                mark_rows(left, &mut rows);
+                if rows_overlap(right, &rows, vertical_tolerance) {
+                    cluster_left_of(start)
+                } else {
+                    start
+                }
+            }
+            _ => start,
+        }
+    };
+    // If the cut is too close to ink on its left, the QA reads the
+    // crop as a sliced glyph. Back up past that neighbour's cluster
+    // (keeping it whole) rather than leaving a fringe behind.
+    let reach = ((bottom - top) as f32 * 0.45) as i64;
+    loop {
+        if qa_clean(cut) {
+            break;
+        }
+        let Some(left) = nearest_risky_left(cut.saturating_sub(1), 2) else {
+            break;
+        };
+        let next = cluster_left_of(left);
+        if next >= cut {
+            break;
+        }
+        if (start as i64 - next as i64) > reach {
+            // Refuse walks that swallowed the whole reach: that is not
+            // a glyph cluster, it is a chain the profile can't split.
+            break;
+        }
+        cut = next;
     }
-    // Refuse walks that swallowed the whole reach: that is not a
-    // glyph cluster, it is a chain the profile can't split.
-    if (start - cluster_left) > reach {
+    if (start as i64 - cut as i64) > reach && cut != start {
         return None;
     }
-    // A cut sitting exactly on a cluster's left edge is deliberate —
-    // the band may start on the meter glyph so it prints whole. Keep
-    // it: nothing left of the cut belongs to the glyph.
-    if cluster_left == start {
-        return Some(start as f32);
-    }
-    // Land mid-gap between this cluster and whatever sits left of it —
-    // left of the cluster's first ink (cutting right would slice
-    // through the cluster itself), far enough from both edges to
-    // survive the resize's sampling.
-    Some(((cluster_left - 1 - gap / 2).max(0)).min(start) as f32)
+    Some(cut as f32)
 }
 
 fn median(values: &[f32]) -> Option<f32> {
@@ -821,5 +946,52 @@ mod tests {
             rgba: vec![255; 400 * 300 * 4],
         };
         assert!(detect_systems(&blank, 2).is_empty());
+    }
+
+    #[test]
+    fn gap_snap_does_not_chain_a_lyric_into_the_clef_above_it() {
+        let image = synthetic_page(1, 2);
+        let width = image.width as usize;
+        let mut rgba = image.rgba.clone();
+        let fill = |x: usize, y: usize, rgba: &mut [u8]| {
+            let index = (y * width + x) * 4;
+            rgba[index] = 20;
+            rgba[index + 1] = 20;
+            rgba[index + 2] = 20;
+        };
+        // Header clef high on the staff, then a lyric letter two pixels
+        // to its right but on a disjoint vertical band.
+        for y in 130..160 {
+            for x in 55..=62 {
+                fill(x, y, &mut rgba);
+            }
+        }
+        for y in 180..195 {
+            for x in 65..=75 {
+                fill(x, y, &mut rgba);
+            }
+        }
+        let page = PageImage { width: image.width, height: image.height, rgba };
+        let systems = detect_systems(&page, 2);
+        let system = &systems[0];
+        let cut = nearest_gap_column(&page, system, 100.0, 300.0, 70.0)
+            .expect("a clean glyph edge exists");
+        assert_eq!(cut, 65.0, "cut lands at the lyric's left edge, not the clef's");
+        // The two columns left of the crop carry no tall ink (QA-clean).
+        for x in 63..65 {
+            let mut run = 0;
+            for y in 100..300 {
+                let dark = {
+                    let index = (y * width + x) * 4;
+                    (u16::from(page.rgba[index])
+                        + u16::from(page.rgba[index + 1])
+                        + u16::from(page.rgba[index + 2]))
+                        / 3
+                        < 150
+                };
+                run = if dark { run + 1 } else { 0 };
+                assert!(run < 5, "column {x} left of cut has a tall ink run");
+            }
+        }
     }
 }

@@ -881,6 +881,7 @@ pub fn build_strip_with(
                         up_to,
                         TEXT_RUNS_PER_ROW,
                         TEXT_SPAN_FRACTION,
+                        (0.6 * space).ceil() as u32,
                     );
                 }
                 // Page-bottom furniture that prints INSIDE the margin —
@@ -899,6 +900,7 @@ pub fn build_strip_with(
                         band_height,
                         TEXT_FOOTER_RUNS_PER_ROW,
                         TEXT_FOOTER_SPAN_FRACTION,
+                        (0.6 * space).ceil() as u32,
                     );
                 }
             }
@@ -974,7 +976,33 @@ pub fn build_strip_with(
                 }
                 pad
             };
-            let overlap = previous_right_pad.min(scaled_width.saturating_sub(1));
+            // A band whose header was cut begins mid-system: its
+            // staff lines continue to the crop edge, but resampling can
+            // leave a few white columns before the first inked one.
+            // Shift it left over those columns so its staff lines
+            // actually touch the previous band's last inked column
+            // instead of leaving a hairline gap at the seam. Bands that
+            // keep a header (song starts) keep their lead-in pad as the
+            // visual breath between movements.
+            let left_pad = if header_cut_applied {
+                let mut pad = 0_u32;
+                for x in 0..scaled_width {
+                    let inked = (0..band_height).any(|y| {
+                        let pixel = resized.get_pixel(x, y);
+                        pixel[0] < 250 || pixel[1] < 250 || pixel[2] < 250
+                    });
+                    if inked {
+                        break;
+                    }
+                    pad += 1;
+                }
+                pad
+            } else {
+                0
+            };
+            let overlap = previous_right_pad
+                .saturating_add(left_pad)
+                .min(scaled_width.saturating_sub(1));
             let x_offset = total_width - overlap;
             placements.push(Placement {
                 page,
@@ -1017,7 +1045,24 @@ pub fn build_strip_with(
     // Pass 2: blit.
     let mut canvas = RgbaImage::from_pixel(total_width, band_height, Rgba([255, 255, 255, 255]));
     for (band, placement) in bands.iter().zip(&placements) {
-        imageops::overlay(&mut canvas, band, placement.x_offset.round() as i64, 0);
+        // Composite by darkness (min per channel), not replacement:
+        // overlaying a band's white lead-in paper must not wipe the
+        // previous band's last inked column at the seam. The two bands
+        // overlap by their blank pads; whichever carries ink there
+        // wins.
+        let offset = placement.x_offset.round().max(0.0) as u32;
+        let copy_width = band.width().min(canvas.width().saturating_sub(offset));
+        let copy_height = band.height().min(canvas.height());
+        for y in 0..copy_height {
+            for x in 0..copy_width {
+                let source = *band.get_pixel(x, y);
+                let target = canvas.get_pixel_mut(offset + x, y);
+                target[0] = target[0].min(source[0]);
+                target[1] = target[1].min(source[1]);
+                target[2] = target[2].min(source[2]);
+                target[3] = 255;
+            }
+        }
     }
 
     // Pass 3: measure boxes reconciled with the score's measures.
@@ -2412,6 +2457,12 @@ const WARP_MIN_STRETCH: f32 = 0.5;
 /// opening into a wide hole, with the box keeping whatever width its
 /// runs actually produced.
 const WARP_MAX_GAP_STRETCH: f32 = 4.0;
+/// Inter-measure box gaps at or under this many strip pixels are
+/// rounding slack between two bands' barline edges, not a real printed
+/// lead-in. Preserving them verbatim leaves a one-column white hairline
+/// through the staff lines at every band seam after the warp, so they
+/// collapse to zero like every other adjacent box pair.
+const WARP_SEAM_GAP_MAX: f32 = 4.0;
 
 /// Pixel average below which a column counts as printed ink in the
 /// warp's profile. The same threshold the head detector uses.
@@ -2583,7 +2634,10 @@ fn warp_uniform_measures(
         let target = wanted
             .max(0.0)
             .clamp(source * WARP_MIN_STRETCH, source * WARP_MAX_STRETCH);
-        cursor += (x0 - previous_x1).max(0.0);
+        let old_gap = (x0 - previous_x1).max(0.0);
+        if old_gap > WARP_SEAM_GAP_MAX {
+            cursor += old_gap;
+        }
         push_knot(&mut olds, &mut news, x0, cursor);
         if source <= 0.0 || target <= 0.0 {
             cursor += source;
@@ -3743,7 +3797,7 @@ const TEXT_FOOTER_SPAN_FRACTION: f32 = 0.03;
 /// staff: everything closer is notation territory (beams top out ~4
 /// spaces up, ledger clusters reach a few spaces down, and a chopped
 /// beam is far worse than a stray credit).
-const TEXT_SCAN_SPACES_BELOW_STAFF: f32 = 3.8;
+const TEXT_SCAN_SPACES_BELOW_STAFF: f32 = 2.8;
 
 /// Erases text-like row groups from a row range of a band canvas:
 /// consecutive rows (gaps ≤ 2) with ≥ `min_runs` dark runs per row
@@ -3761,6 +3815,7 @@ fn erase_text_lines(
     to: u32,
     min_runs: u32,
     span_fraction: f32,
+    overshoot: u32,
 ) {
     let height = height as usize;
     let from = (from as usize).min(height);
@@ -3797,13 +3852,76 @@ fn erase_text_lines(
         if let Some((start, end, min_col, max_col)) = group.take() {
             let wide = max_col >= 0 && (max_col - min_col) as f32 >= span_fraction * width as f32;
             if wide {
-                // ±2 rows catches the line's antialiased fringe, the
-                // ascenders above it, and its descenders below — all
-                // blank margin around a furniture line, separate from
-                // the staff's own notation by the scan's gap, so the
-                // overshoot can only touch the frame.
-                let begin = start.saturating_sub(2);
-                let limit = (end + 2).min(height);
+                // The columns the text body actually inks, not its full
+                // bounding span: a right-aligned credit's min..max covers
+                // half the band, and notation further down inside that
+                // span would otherwise keep the probe alive through the
+                // whole system (erasing the music). Only strokes under
+                // the text's own columns can belong to an ascender or
+                // descender.
+                let mut text_cols: Vec<usize> = Vec::new();
+                let mut is_text_col = vec![false; width];
+                for row in start..=end.min(height - 1) {
+                    let base = row * span;
+                    for (col, marked) in is_text_col.iter_mut().enumerate() {
+                        if *marked {
+                            continue;
+                        }
+                        let p = base + col * 4;
+                        let mean = (u32::from(rows[p])
+                            + u32::from(rows[p + 1])
+                            + u32::from(rows[p + 2]))
+                            / 3;
+                        if mean < 150 {
+                            *marked = true;
+                            text_cols.push(col);
+                        }
+                    }
+                }
+                let row_has_ink = |rows: &[u8], row: usize| -> bool {
+                    let base = row * span;
+                    text_cols.iter().any(|&col| {
+                        let p = base + col * 4;
+                        let mean = (u32::from(rows[p])
+                            + u32::from(rows[p + 1])
+                            + u32::from(rows[p + 2]))
+                            / 3;
+                        mean < 150
+                    })
+                };
+                // Grow through connected ascender/descender ink, allowing
+                // one white row, and only a short overshoot past the scan
+                // boundary: descenders of a clipped text line can poke a
+                // few pixels into the margin, but the probe must never
+                // march into the notation zone.
+                let grow_from = from.saturating_sub(overshoot as usize);
+                let grow_to = (to + overshoot as usize).min(height);
+                let mut begin = start.saturating_sub(2).max(grow_from);
+                let mut limit = (end + 2).min(grow_to).min(height);
+                let mut gap = 0_usize;
+                while begin > grow_from && gap < 2 {
+                    if row_has_ink(rows, begin - 1) {
+                        begin -= 1;
+                        gap = 0;
+                    } else {
+                        begin -= 1;
+                        gap += 1;
+                    }
+                }
+                gap = 0;
+                while limit < grow_to && limit < height && gap < 2 {
+                    if row_has_ink(rows, limit) {
+                        limit += 1;
+                        gap = 0;
+                    } else {
+                        limit += 1;
+                        gap += 1;
+                    }
+                }
+                // Back off the trailing blank rows the probe consumed.
+                while limit > end + 1 && !row_has_ink(rows, limit - 1) {
+                    limit -= 1;
+                }
                 for row in begin..limit {
                     let base = row * span;
                     rows[base..base + span].fill(255);
@@ -5800,5 +5918,40 @@ mod tests {
             (kept.x - good.x).abs() < 1e-4 && kept.pixels.len() == good.pixels.len(),
             "a gather at the member's row needs no probe"
         );
+    }
+
+    #[test]
+    fn text_erase_grows_through_descenders_but_not_into_notation() {
+        let (width, height) = (180_u32, 70_u32);
+        let mut rows = vec![255_u8; (width * height * 4) as usize];
+        let mut fill = |x0: usize, x1: usize, y0: usize, y1: usize| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = (y * width as usize + x) * 4;
+                    rows[p] = 20;
+                    rows[p + 1] = 20;
+                    rows[p + 2] = 20;
+                }
+            }
+        };
+        // Two text blocks whose bounding span also covers notation.
+        fill(10, 21, 15, 21);
+        fill(150, 166, 15, 21);
+        // Descender below the left block, connected through its columns.
+        fill(14, 17, 22, 25);
+        // Notation inside the text line's min..max span but not its
+        // own columns, starting just below the body.
+        fill(80, 83, 25, 50);
+
+        erase_text_lines(&mut rows, width, height, 0, 21, 2, 0.5, 10);
+
+        let dark = |x: usize, y: usize| -> bool {
+            let p = (y * width as usize + x) * 4;
+            (u32::from(rows[p]) + u32::from(rows[p + 1]) + u32::from(rows[p + 2])) / 3 < 150
+        };
+        assert!(!dark(15, 17), "text body is erased");
+        assert!(!dark(15, 23), "the descender under the text is erased too");
+        assert!(dark(81, 25), "notation under the text's span survives");
+        assert!(dark(81, 40), "notation further down survives");
     }
 }
