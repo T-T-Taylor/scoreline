@@ -18,7 +18,7 @@
 //! both video frames and audio packets are trimmed to the window and
 //! rebased so the window start becomes output time zero.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use scoreline_core::{AlignedTimeline, Color, Rect, RenderConfig, StyleType};
 use scoreline_render::{falling_quads, Renderer, StyleContext};
@@ -62,6 +62,12 @@ pub struct ComposeParams {
     /// frame; the overlay is laid out in output-frame coordinates, so
     /// sheet band regions are relative to the cropped/exports frame.
     pub crop: Option<Rect>,
+    /// Optional replacement video/image layer. When set, its frames (or
+    /// still image) replace the source recording's video picture — the
+    /// source still supplies timing and audio. Images and videos are
+    /// scaled to cover the source frame, then cropped/scaled to the
+    /// output exactly like the source picture would be.
+    pub background: Option<PathBuf>,
 }
 
 /// What one compositing run produced.
@@ -174,6 +180,20 @@ pub fn compose_video(
         None => (decoder_width, decoder_height),
     };
 
+    // Optional replacement background picture/video, loaded once and
+    // fitted to the source decoder frame (before crop/output scaling).
+    let mut background = match params.background.as_deref() {
+        None => None,
+        Some(path) if is_image_path(path) => Some(BackgroundSource::Image(
+            load_image_background(path, decoder_width, decoder_height)?,
+        )),
+        Some(path) => Some(BackgroundSource::Video(BackgroundVideo::new(
+            path.to_path_buf(),
+            (decoder_width, decoder_height),
+            (decoder_width, decoder_height),
+        )?)),
+    };
+
     // The GPU painter is only needed by the falling path, and created
     // before the output file so a missing adapter fails the call
     // without leaving a half-written export. The sheet path paints on
@@ -224,7 +244,46 @@ pub fn compose_video(
         let needs_resample = crop.is_some()
             || frame.width != width
             || frame.height != height;
-        let mut base = if needs_resample {
+        let mut base = if let Some(bg) = background.as_mut() {
+            match bg {
+                BackgroundSource::Image(pixels) => {
+                    if crop.is_none()
+                        && decoder_width == width
+                        && decoder_height == height
+                    {
+                        pixels.clone()
+                    } else {
+                        crop_and_scale(
+                            pixels,
+                            decoder_width,
+                            decoder_height,
+                            crop.unwrap_or(Rect::default()),
+                            width,
+                            height,
+                        )
+                    }
+                }
+                BackgroundSource::Video(video) => {
+                    video.advance(frame.time)?;
+                    let pixels = video.pixels();
+                    if crop.is_none()
+                        && decoder_width == width
+                        && decoder_height == height
+                    {
+                        pixels.to_vec()
+                    } else {
+                        crop_and_scale(
+                            pixels,
+                            decoder_width,
+                            decoder_height,
+                            crop.unwrap_or(Rect::default()),
+                            width,
+                            height,
+                        )
+                    }
+                }
+            }
+        } else if needs_resample {
             crop_and_scale(
                 &frame.pixels,
                 frame.width,
@@ -275,6 +334,196 @@ pub fn compose_video(
 
     encoder.finish()?;
     Ok(stats)
+}
+
+/// Whether a background asset path should be decoded as a still image
+/// (anything else is decoded as a video).
+fn is_image_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp")
+    )
+}
+
+/// Decodes a still image and fits it to `width × height` with cover
+/// semantics (fill the frame, crop the overflow, never distort).
+fn load_image_background(
+    path: &Path,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, CompositingError> {
+    let decoded = image::open(path).map_err(|error| {
+        CompositingError::Background(format!("cannot decode image {}: {error}", path.display()))
+    })?;
+    let rgba = decoded.to_rgba8();
+    let (src_w, src_h) = rgba.dimensions();
+    Ok(cover_fit(rgba.as_raw(), src_w, src_h, width, height))
+}
+
+/// Fits a source RGBA image into `dst_w × dst_h` preserving aspect by
+/// center-cropping the overflow (CSS `object-fit: cover`).
+fn cover_fit(
+    source: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return vec![0; (dst_w as usize) * (dst_h as usize) * 4];
+    }
+    let src_aspect = src_w as f32 / src_h as f32;
+    let dst_aspect = dst_w as f32 / dst_h as f32;
+    let crop = if src_aspect > dst_aspect {
+        let width = dst_aspect / src_aspect;
+        Rect::new((1.0 - width) * 0.5, 0.0, width, 1.0)
+    } else {
+        let height = src_aspect / dst_aspect;
+        Rect::new(0.0, (1.0 - height) * 0.5, 1.0, height)
+    };
+    crop_and_scale(source, src_w, src_h, crop, dst_w, dst_h)
+}
+
+/// A background video looping independently behind the visualization.
+struct BackgroundVideo {
+    path: PathBuf,
+    /// Decode box the video is scaled to fit (its own aspect preserved).
+    max_size: (u32, u32),
+    /// Frame size the decoded picture is cover-fitted into.
+    target: (u32, u32),
+    decoder: VideoDecoder,
+    /// Container duration hint, seconds (used to loop).
+    duration: f64,
+    pending: Option<scoreline_video_io::VideoFrame>,
+    current: Option<Vec<u8>>,
+    last_local: f64,
+    eof: bool,
+}
+
+impl BackgroundVideo {
+    fn new(
+        path: PathBuf,
+        max_size: (u32, u32),
+        target: (u32, u32),
+    ) -> Result<Self, CompositingError> {
+        let decoder = VideoDecoder::open_scaled(&path, max_size).map_err(|error| {
+            CompositingError::Background(format!(
+                "cannot open background video {}: {error}",
+                path.display()
+            ))
+        })?;
+        let duration = decoder.duration();
+        Ok(Self {
+            path,
+            max_size,
+            target,
+            decoder,
+            duration,
+            pending: None,
+            current: None,
+            last_local: 0.0,
+            eof: false,
+        })
+    }
+
+    fn reopen(&mut self) -> Result<(), CompositingError> {
+        self.decoder = VideoDecoder::open_scaled(&self.path, self.max_size).map_err(|error| {
+            CompositingError::Background(format!(
+                "cannot reopen background video {}: {error}",
+                self.path.display()
+            ))
+        })?;
+        self.pending = None;
+        self.eof = false;
+        Ok(())
+    }
+
+    /// Selects the background frame for `time`, looping when the video
+    /// is shorter than the recording.
+    fn advance(&mut self, time: f64) -> Result<(), CompositingError> {
+        let local = if self.duration.is_finite() && self.duration > 0.0 {
+            time.rem_euclid(self.duration)
+        } else {
+            time.max(0.0)
+        };
+        if local + 1e-6 < self.last_local {
+            self.reopen()?;
+        }
+        loop {
+            if self.pending.is_none() && !self.eof {
+                match self.decoder.next() {
+                    Some(Ok(frame)) => self.pending = Some(frame),
+                    Some(Err(error)) => {
+                        return Err(CompositingError::Background(format!(
+                            "decoding background video {}: {error}",
+                            self.path.display()
+                        )))
+                    }
+                    None => self.eof = true,
+                }
+            }
+            let take = self
+                .pending
+                .as_ref()
+                .is_some_and(|frame| frame.time <= local + 1e-6);
+            if !take {
+                break;
+            }
+            let frame = self.pending.take().expect("checked Some");
+            self.current = Some(cover_fit(
+                &frame.pixels,
+                frame.width,
+                frame.height,
+                self.target.0,
+                self.target.1,
+            ));
+        }
+        if self.current.is_none() {
+            // Stream starts after `local` (e.g. a nonzero first timestamp):
+            // use the first available frame rather than a blank layer.
+            if self.pending.is_none() && !self.eof {
+                match self.decoder.next() {
+                    Some(Ok(frame)) => self.pending = Some(frame),
+                    Some(Err(error)) => {
+                        return Err(CompositingError::Background(format!(
+                            "decoding background video {}: {error}",
+                            self.path.display()
+                        )))
+                    }
+                    None => self.eof = true,
+                }
+            }
+            if let Some(frame) = self.pending.take() {
+                self.current = Some(cover_fit(
+                    &frame.pixels,
+                    frame.width,
+                    frame.height,
+                    self.target.0,
+                    self.target.1,
+                ));
+            }
+        }
+        self.last_local = local;
+        if self.current.is_none() {
+            return Err(CompositingError::Background(format!(
+                "background video {} has no decodable frames",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn pixels(&self) -> &[u8] {
+        self.current.as_deref().unwrap_or(&[])
+    }
+}
+
+enum BackgroundSource {
+    Image(Vec<u8>),
+    Video(BackgroundVideo),
 }
 
 /// Crops a source RGBA frame to the normalized `crop` rectangle and

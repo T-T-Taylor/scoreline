@@ -95,8 +95,11 @@ POST  /api/projects/{p}/assets              multipart (file[, kind]) → asset
 GET   /api/projects/{p}/assets              → [asset]
 GET   /api/assets/{id}/file                 → bytes (inline; ?download=1 saves; supports Range)
 POST  /api/projects/{p}/renders             { score_asset_id, recording_asset_id,
-                                              style: "sheet"|"falling", theme?, band?,
-                                              start_sec?, end_sec?, opacity?,
+                                              style: "sheet"|"falling",
+                                              falling_style?: "classic"|"neon"|"minimal",
+                                              theme?, band?, start_sec?, end_sec?,
+                                              opacity?, background_asset_id?,
+                                              output_width?, output_height?, crop?,
                                               preview? } → render
 GET   /api/projects/{p}/renders             → [render]
 GET   /api/projects/{p}/renders/{r}         → render (status, progress_json, error, result_key)
@@ -121,6 +124,13 @@ post the same `FeedbackReport` JSON with a bearer API key; the web app
 posts from the browser session. `preview: true` asks for a 480p
 `ultrafast` draft — the worker still runs the same OMR and alignment, so
 progress events are indistinguishable.
+
+Asset `kind` is `score`, `recording`, or `background`; when omitted it is
+inferred from the extension (PDF → score, common image formats →
+background, everything else → recording). Background assets accept images
+(PNG/JPEG/WebP/GIF/BMP) or videos (MP4/MOV/MKV/WebM/M4V) and replace the
+recording's video picture in both preview and export while the recording
+still drives timing and audio.
 
 Every project/asset/render query is scoped by the authenticated tenant —
 foreign rows read as 404, never as a leak. Uploads stream to a temp file

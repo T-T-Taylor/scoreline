@@ -377,12 +377,15 @@ locally.
 * **Note identity:** every note keeps its source `track` index so render
   styles can color per track; the alignment core sees one merged timeline.
 * **Falling style convention:** the strike line is "now", at 85% of the
-  visualization region's height. A note's *bottom* edge (its leading edge —
-  notes fall downward) crosses the line exactly at `audio_start`; the
-  segment below the line (currently sounding) is drawn in
-  `Theme::active_color` and the body above it glows 35% toward active.
-  Played notes keep falling below the line until they scroll out of the
-  region. Pitch range 21–108 (piano) maps linearly across the region's x.
+  visualization region's height; below it sits a full A0–C8 piano keyboard
+  (52 white + 36 black keys, sharps straddling their white-key boundary).
+  A note's *bottom* edge (its leading edge — notes fall downward) reaches
+  the keyboard top exactly at `audio_start`, and its body extends upward by
+  its duration, glowing 35% toward `Theme::active_color` while sounding.
+  Notes stop at the keyboard; the matching keys light while sounding.
+  Three variants (`RenderConfig.falling_style`: `classic`, `neon`,
+  `minimal`) restyle the keybed, notes and guides, and `Theme.show_line`
+  toggles the strike line (and the sheet playhead) independently.
 * **Render pixel contract:** frames are premultiplied RGBA8, tight-packed,
   top row first, in `Rgba8Unorm` (no sRGB conversion) so colors authored as
   sRGB floats map 1:1 onto bytes. Straight-alpha inputs are premultiplied
@@ -443,10 +446,13 @@ locally.
   no `libavdevice`, no filters.
 * **Compositing is a one-call pipeline:** probe → decode → paint
   (sheet band drawn in place, or `falling_quads` at each frame's own
-  timestamp painted on the GPU and blended in place) → encode. Invalid
-  windows and a missing sheet layer are rejected before any I/O, and
-  the GPU painter is created before the output file, so failures never
-  leave a half-written export.
+  timestamp painted on the GPU and blended in place) → encode. An
+  optional background layer (still image, or a looping video synced to
+  the recording clock) can replace the recording's picture while the
+  recording still supplies timing and audio; it is cover-fitted to the
+  source frame before crop/output scaling. Invalid windows and a missing
+  sheet layer are rejected before any I/O, and the GPU painter is created
+  before the output file, so failures never leave a half-written export.
 * **The overlay blend is premultiplied-over with integer rounding:** per
   channel `out = src + (base × (255 − a) + 127) / 255` — exact copy at
   `a = 255`, skip at `a = 0`, and idempotent (re-blending a result over

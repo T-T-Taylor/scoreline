@@ -1209,8 +1209,12 @@ impl SheetLayer {
                     + paper.b * 255.0 * a_paper
                     + f32::from(frame[out + 2]) * keep;
 
-                // The playhead line, over everything.
-                if (col as f32) >= playhead_x && (col as f32) < playhead_x + PLAYHEAD_LINE_WIDTH {
+                // The playhead line, over everything — unless the
+                // caller turned it off.
+                if config.theme.show_line
+                    && (col as f32) >= playhead_x
+                    && (col as f32) < playhead_x + PLAYHEAD_LINE_WIDTH
+                {
                     let grid = &config.theme.grid_color;
                     or = lerp_channel(or, grid.r, PLAYHEAD_LINE_STRENGTH);
                     og = lerp_channel(og, grid.g, PLAYHEAD_LINE_STRENGTH);
@@ -2483,6 +2487,41 @@ mod tests {
                 .chunks(4)
                 .all(|px| px[..3] == [0, 0, 0]),
             "rows below the band stay video"
+        );
+    }
+
+    #[test]
+    fn draw_obeys_the_show_line_toggle() {
+        let score = tiny_score();
+        let timeline = AlignedTimeline::new(vec![aligned(100.0, 0)], 10.0, 44_100, vec![]);
+        let layer = SheetLayer::build(&score, &timeline, 1).expect("builds");
+        let (w, h) = (120_u32, 90_u32);
+        let band = Rect::new(0.0, 0.0, 1.0, 0.5);
+        let mut shown = vec![0_u8; (w * h * 4) as usize];
+        let mut hidden = vec![0_u8; (w * h * 4) as usize];
+        layer.draw(&mut shown, (w, h), band, 0.0, &RenderConfig::default());
+        let no_line = RenderConfig {
+            theme: scoreline_core::Theme {
+                show_line: false,
+                ..scoreline_core::Theme::default()
+            },
+            ..RenderConfig::default()
+        };
+        layer.draw(&mut hidden, (w, h), band, 0.0, &no_line);
+
+        // Playhead sits at 1/3 of the band's width (col 40) over paper;
+        // when hidden that column is plain paper.
+        let row = 44usize; // near the band bottom, on white paper
+        let idx = (row * w as usize + 40) * 4;
+        assert!(
+            shown[idx] < 235,
+            "playhead darkens its column: {:?}",
+            &shown[idx..idx + 3]
+        );
+        assert_eq!(
+            &hidden[idx..idx + 3],
+            &[255, 255, 255],
+            "no playhead with show_line=false"
         );
     }
 

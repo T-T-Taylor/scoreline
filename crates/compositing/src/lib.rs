@@ -53,4 +53,7 @@ pub enum CompositingError {
         "style `horizontal` needs a sheet layer — build one from the transcribed score and alignment (SheetLayer::build) and pass it in ComposeParams::sheet"
     )]
     SheetLayerMissing,
+
+    #[error("background layer: {0}")]
+    Background(String),
 }

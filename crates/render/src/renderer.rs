@@ -469,7 +469,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{StyleContext, falling_quads};
+    use crate::layout::{QuadKind, StyleContext, falling_quads};
     use scoreline_core::{AlignedNoteEvent, AlignedTimeline, Theme};
 
     /// Paints with `Renderer::new()`; reservation: tests skip when the
@@ -552,22 +552,32 @@ mod tests {
             now: 0.0,
         };
         let quads = falling_quads(&context);
-        assert_eq!(quads.len(), 2, "strike line + note body");
+        assert!(
+            quads.iter().any(|q| q.kind == QuadKind::NoteBody),
+            "note body drawn"
+        );
+        assert!(
+            quads.iter().any(|q| q.kind == QuadKind::KeyboardWhite),
+            "keyboard drawn"
+        );
 
         let frame = renderer
             .paint_rgba(config.theme.background, &quads, (320, 240))
             .expect("paint");
 
-        // The strike line is 3 px tall across the full width.
+        // The strike line sits at the keyboard top (3 px tall, full width).
         let line_y = context.strike_line_y() as u32;
         assert_eq!(
-            frame.pixel(10, line_y - 1),
+            frame.pixel(10, line_y),
             Some(bytes_of(config.theme.grid_color)),
             "strike line pixel"
         );
 
         // Somewhere inside the note body the pixel equals the track color.
-        let body = &quads[1];
+        let body = quads
+            .iter()
+            .find(|q| q.kind == QuadKind::NoteBody)
+            .expect("note body");
         let cx = (body.x + body.width / 2.0).floor() as u32;
         let cy = (body.y + body.height / 2.0).floor() as u32;
         let expected = bytes_of(config.theme.track_color(0));

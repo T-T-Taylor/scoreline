@@ -31,12 +31,15 @@ use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
-use scoreline_core::Theme;
+use scoreline_core::{FallingStyle, Theme};
 use scoreline_feedback::{FeedbackReport, SCHEMA_VERSION};
 
 use scoreline_service::auth::{self, AuthContext};
 use scoreline_service::error::ApiError;
-use scoreline_service::models::{infer_kind, Asset, FeedbackRow, Project, Render, RenderInput};
+use scoreline_service::models::{
+    infer_kind, is_image_extension, is_video_extension, Asset, FeedbackRow, Project, Render,
+    RenderInput, KIND_BACKGROUND, KIND_RECORDING, KIND_SCORE,
+};
 use scoreline_service::preview::{self, PreviewBundle};
 use scoreline_service::AppState;
 
@@ -427,8 +430,17 @@ async fn upload_asset(
             .filter(|ext| !ext.is_empty() && ext.chars().all(|ch| ch.is_ascii_alphanumeric()))
             .unwrap_or("");
         let kind = kind.unwrap_or_else(|| infer_kind(extension).to_string());
-        if kind != "score" && kind != "recording" {
+        if kind != KIND_SCORE && kind != KIND_RECORDING && kind != KIND_BACKGROUND {
             return Err(ApiError::BadRequest(format!("unknown asset kind: {kind}")));
+        }
+        if kind == KIND_BACKGROUND
+            && !is_image_extension(extension)
+            && !is_video_extension(extension)
+        {
+            return Err(ApiError::BadRequest(
+                "background must be an image (png, jpg, webp, gif, bmp) or video (mp4, mov, mkv, webm)"
+                    .into(),
+            ));
         }
 
         let storage_key = if extension.is_empty() {
@@ -533,6 +545,29 @@ async fn create_render(
             "recording_asset_id must reference a recording asset".into(),
         ));
     }
+    if let Some(background_id) = body.background_asset_id.as_deref() {
+        let background_kind = fetch_asset_kind(
+            &state,
+            ctx.tenant_id(),
+            &project.project_id,
+            background_id,
+        )
+        .await?;
+        if background_kind != KIND_BACKGROUND {
+            return Err(ApiError::BadRequest(
+                "background_asset_id must reference a background asset".into(),
+            ));
+        }
+    }
+    let falling_style = match body.falling_style.as_deref() {
+        None => FallingStyle::Classic,
+        Some(value) => FallingStyle::parse(value).ok_or_else(|| {
+            ApiError::BadRequest(format!(
+                "falling_style must be 'classic', 'neon', or 'minimal', got {value}"
+            ))
+        })?,
+    };
+    let falling_style = falling_style.as_str().to_owned();
 
     let style = body.style.unwrap_or_else(|| "sheet".into());
     let style = style.to_ascii_lowercase();
@@ -610,8 +645,8 @@ async fn create_render(
         "INSERT INTO renders
             (id, tenant_id, project_id, score_asset_id, recording_asset_id, style,
              theme_json, band_json, start_sec, end_sec, opacity, output_width,
-             output_height, crop_json, preview)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+             output_height, crop_json, background_asset_id, falling_style, preview)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
          RETURNING *",
     )
     .bind(uuid::Uuid::new_v4().to_string())
@@ -628,6 +663,8 @@ async fn create_render(
     .bind(body.output_width.map(|value| value as i32))
     .bind(body.output_height.map(|value| value as i32))
     .bind(crop_json)
+    .bind(&body.background_asset_id)
+    .bind(&falling_style)
     .bind(body.preview)
     .fetch_one(&state.db)
     .await?;
@@ -1515,6 +1552,11 @@ fn media_content_type(key: &str) -> &'static str {
         Some("json") => "application/json",
         Some("md") => "text/markdown; charset=utf-8",
         Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("bmp") => "image/bmp",
+        Some("m4v") => "video/mp4",
         _ => "application/octet-stream",
     }
 }

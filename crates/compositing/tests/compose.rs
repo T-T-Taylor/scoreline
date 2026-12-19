@@ -133,7 +133,8 @@ fn synthetic_clip_composes_notes_over_video_without_audio() {
     let theme = Theme::default();
     let mint_color = theme.track_color(0);
     let mint = bytes_of(mint_color);
-    let white = bytes_of(theme.active_color);
+    let lit_black = bytes_of(mint_color.lerp(Color::WHITE, 0.08));
+    let ivory = [242, 242, 235, 255];
     let grid = bytes_of(theme.grid_color);
 
     let clip = temp_path("clip");
@@ -220,16 +221,18 @@ fn synthetic_clip_composes_notes_over_video_without_audio() {
     });
 
     // t = 0.5 → frame 5: the chord is sounding — glowing mint body above
-    // the line (spans y 78.3–91.8), white tip below it (91.8–97.2), the
-    // grid strike line (rows ~90–92) elsewhere, corner untouched. Check
-    // rows sit a couple of pixels inside each quad so H.264's deblocking
-    // smear at quad edges can't flip the result.
+    // the line (spans y 78.3–91.8), the grid strike line (rows ~90–92)
+    // elsewhere, and the keyboard below it: the sounding chord's C#4
+    // black key lights up while the untouched A0 white key stays ivory.
+    // Check pixels sit a couple of pixels inside each quad so H.264's
+    // deblocking smear at quad edges can't flip the result.
     let sounding = &frames[5];
     assert!((sounding.time - 0.5).abs() < 1e-6);
     assert_pixel_close(sounding, 5, 5, [20, 50, 90, 255], 12, "corner stays video");
     assert_pixel_close(sounding, 30, 91, grid, 12, "strike line");
     assert_pixel_close(sounding, 88, 85, glow, 12, "sounding chord body");
-    assert_pixel_close(sounding, 88, 94, white, 12, "sounding tip");
+    assert_pixel_close(sounding, 88, 94, lit_black, 12, "sounding C#4 key");
+    assert_pixel_close(sounding, 2, 104, ivory, 12, "untouched A0 white key");
 
     // t = 0.1 → frame 1: the chord is still future — plain (unglowing)
     // mint body spanning y 67.5–86.4; row 76 is mid-quad.
@@ -240,6 +243,122 @@ fn synthetic_clip_composes_notes_over_video_without_audio() {
     drop(decoder);
     let _ = std::fs::remove_file(&clip);
     let _ = std::fs::remove_file(&composed);
+}
+
+fn temp_asset(name: &str, extension: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "scoreline-compose-{}-{name}.{extension}",
+        std::process::id()
+    ))
+}
+
+#[test]
+fn background_image_replaces_the_recording_picture() {
+    let clip = temp_path("bg-image-clip");
+    let composed = temp_path("bg-image-composed");
+    let background = temp_asset("bg-image", "png");
+    build_synthetic_clip(&clip);
+    // 64×64 magenta still — cover-fitted to the 192×108 source frame.
+    let image = image::RgbaImage::from_pixel(64, 64, image::Rgba([200, 40, 180, 255]));
+    image.save(&background).expect("write background png");
+
+    let timeline = AlignedTimeline::new(vec![], 1.0, 44_100, vec![]);
+    let params = ComposeParams {
+        background: Some(background.clone()),
+        ..ComposeParams::default()
+    };
+    let stats = match compose_or_skip(&clip, &composed, &timeline, params) {
+        Ok(stats) => stats,
+        Err(CompositingError::Render(RenderError::NoAdapter(_))) => {
+            let _ = std::fs::remove_file(&clip);
+            let _ = std::fs::remove_file(&background);
+            return;
+        }
+        Err(error) => panic!("compose failed: {error}"),
+    };
+    assert!(stats.frames_written >= 7);
+
+    let mut decoder = VideoDecoder::open(&composed).expect("re-open composed");
+    let frame = decoder.next().expect("frame").expect("decoded frame");
+    // The corner shows the replacement image, not the source clip's blue.
+    assert_pixel_close(&frame, 5, 5, [200, 40, 180, 255], 14, "background image");
+    // The visualization still paints over it: the classic strike line
+    // and the ivory keybed below it.
+    let theme = Theme::default();
+    assert_pixel_close(
+        &frame,
+        30,
+        91,
+        bytes_of(theme.grid_color),
+        14,
+        "strike line over background",
+    );
+    assert_pixel_close(&frame, 86, 104, [242, 242, 235, 255], 16, "keyboard over background");
+    drop(decoder);
+    let _ = std::fs::remove_file(&clip);
+    let _ = std::fs::remove_file(&composed);
+    let _ = std::fs::remove_file(&background);
+}
+
+#[test]
+fn background_video_replaces_and_loops_behind_notes() {
+    let clip = temp_path("bg-video-clip");
+    let composed = temp_path("bg-video-composed");
+    let background = temp_path("bg-video-source");
+    build_synthetic_clip(&clip);
+    // Short 3-frame green background clip (0.3 s at 10 fps); the 0.7 s
+    // source forces the background to loop.
+    let options = VideoEncoderOptions {
+        preset: Some("veryfast".to_string()),
+        crf: Some(20),
+        fps: Some(10.0),
+        ..VideoEncoderOptions::default()
+    };
+    let mut encoder = VideoEncoder::create(&background, (192, 108), options).expect("create bg clip");
+    for index in 0..3u64 {
+        let mut rgba = vec![0u8; 192 * 108 * 4];
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            *pixel = [20, 200, 80, 255];
+        }
+        encoder.write_frame(&rgba, index as f64 / 10.0).expect("bg frame");
+    }
+    encoder.finish().expect("bg finish");
+
+    let timeline = AlignedTimeline::new(vec![], 1.0, 44_100, vec![]);
+    let params = ComposeParams {
+        background: Some(background.clone()),
+        ..ComposeParams::default()
+    };
+    let stats = match compose_or_skip(&clip, &composed, &timeline, params) {
+        Ok(stats) => stats,
+        Err(CompositingError::Render(RenderError::NoAdapter(_))) => {
+            let _ = std::fs::remove_file(&clip);
+            let _ = std::fs::remove_file(&background);
+            return;
+        }
+        Err(error) => panic!("compose failed: {error}"),
+    };
+    assert!(stats.frames_written >= 7);
+
+    let mut decoder = VideoDecoder::open(&composed).expect("re-open composed");
+    let mut checked = 0;
+    for frame in decoder.by_ref() {
+        let frame = frame.expect("composed frame");
+        assert_pixel_close(
+            &frame,
+            5,
+            5,
+            [20, 200, 80, 255],
+            16,
+            "background video frame",
+        );
+        checked += 1;
+    }
+    assert!(checked >= 6, "decoded only {checked} background frames");
+    drop(decoder);
+    let _ = std::fs::remove_file(&clip);
+    let _ = std::fs::remove_file(&composed);
+    let _ = std::fs::remove_file(&background);
 }
 
 #[test]
@@ -286,7 +405,15 @@ fn winter_composes_with_audio_passthrough() {
         return;
     };
     let theme = Theme::default();
-    let mint = bytes_of(theme.track_color(0));
+    let mint_color = theme.track_color(0);
+    let mint = bytes_of(mint_color);
+    let glow = bytes_of(Color {
+        r: 0.65 * mint_color.r + 0.35 * theme.active_color.r,
+        g: 0.65 * mint_color.g + 0.35 * theme.active_color.g,
+        b: 0.65 * mint_color.b + 0.35 * theme.active_color.b,
+        a: 1.0,
+    });
+    let ivory = [242, 242, 235, 255];
 
     let composed = temp_path("winter");
     let timeline = AlignedTimeline::new(
@@ -350,11 +477,11 @@ fn winter_composes_with_audio_passthrough() {
         audio.seconds
     );
 
-    // Output timestamps are rebased to the clip, so a source frame at
-    // 1.6–2.0 s lands at 1.1–1.5 s. The checked note is fully played for
-    // source now ≥ 1.5 s and keeps falling below the strike line
-    // (y = 918) at 270 px/s; in that output window its body still covers
-    // pixel (860, 1065) — solid mint in a chroma-safe 2×2 block.
+    // Output timestamps are rebased to the clip: output t maps to source
+    // now = t + 0.5. Strike line / keyboard top sits at y = 918; white
+    // key C4 (index 23 of 52, width 1920/52 ≈ 36.9 px) spans x ≈ 849–886
+    // and C5 (index 30) spans x ≈ 1108–1145; y = 1050 is below the black
+    // keys, so it samples the white key surface itself.
     let mut decoder = VideoDecoder::open(&composed).expect("re-open composed");
     let mut checked = 0;
     for frame in decoder.by_ref() {
@@ -365,8 +492,20 @@ fn winter_composes_with_audio_passthrough() {
             "windowed frame time {:.3}s escapes the rebased clip",
             frame.time
         );
-        if (1.1..=1.5).contains(&frame.time) {
-            assert_pixel_close(&frame, 860, 1065, mint, 12, "played note body");
+        if (0.55..=0.9).contains(&frame.time) {
+            // Source now 1.05–1.4 s: C4 (pitch 60, track 0) sounds —
+            // its classic white key is mint and its glowing body hangs
+            // above the strike line.
+            assert_pixel_close(&frame, 868, 1050, mint, 12, "sounding C4 key");
+            assert_pixel_close(&frame, 868, 900, glow, 12, "sounding C4 body");
+            checked += 1;
+        }
+        if (1.1..=1.3).contains(&frame.time) {
+            // Source now 1.6–1.8 s: C4 released (ivory again) while C5
+            // (pitch 72) sounds, lighting its mint key and note body.
+            assert_pixel_close(&frame, 868, 1050, ivory, 12, "released C4 key");
+            assert_pixel_close(&frame, 1126, 1050, mint, 12, "sounding C5 key");
+            assert_pixel_close(&frame, 1126, 910, glow, 12, "sounding C5 body");
             checked += 1;
         }
     }
@@ -526,6 +665,77 @@ fn sheet_mode_composes_the_band_headlessly_without_a_gpu() {
     drop(decoder);
     let _ = std::fs::remove_file(&composed);
     let _ = std::fs::remove_file(&clip);
+}
+
+#[test]
+fn sheet_mode_uses_background_and_show_line_toggle() {
+    let clip = temp_path("clip-sheet-bg");
+    let composed = temp_path("composed-sheet-bg");
+    let background = temp_asset("bg-sheet", "png");
+    build_synthetic_clip(&clip);
+    // 32×32 green still, cover-fitted to the 192×108 frame.
+    let image = image::RgbaImage::from_pixel(32, 32, image::Rgba([40, 180, 60, 255]));
+    image.save(&background).expect("write background png");
+
+    let score = tiny_score();
+    let aligned_note = |pitch: u8, score_start: f64, audio_start: f64| AlignedNoteEvent {
+        pitch,
+        audio_start,
+        audio_end: audio_start + 1.0,
+        score_start,
+        score_end: score_start + 1.0,
+        velocity: 100,
+        track: 0,
+        confidence: 1.0,
+    };
+    let timeline = AlignedTimeline::new(
+        vec![aligned_note(60, 0.0, 0.3), aligned_note(64, 4.0, 4.0)],
+        10.0,
+        44_100,
+        vec![],
+    );
+    let layer = SheetLayer::build(&score, &timeline, score.staves_per_system).expect("layer");
+    let config = RenderConfig {
+        style: StyleType::Horizontal,
+        position: DEFAULT_BAND,
+        theme: Theme {
+            show_line: false,
+            ..Theme::default()
+        },
+        ..RenderConfig::default()
+    };
+
+    let params = ComposeParams {
+        config,
+        sheet: Some(layer),
+        background: Some(background.clone()),
+        ..ComposeParams::default()
+    };
+    let stats = compose_video(&clip, &composed, &timeline, params)
+        .expect("sheet mode with a background image draws on the CPU");
+    assert!(stats.frames_written >= 7);
+
+    let mut decoder = VideoDecoder::open(&composed).expect("re-open composed");
+    let mut checked = 0;
+    for frame in decoder.by_ref() {
+        let frame = frame.expect("composed frame");
+        if frame.time > 0.05 {
+            break;
+        }
+        // Band paper stays white; below the band the replacement image
+        // shows instead of the source clip's blue.
+        assert_pixel_close(&frame, 10, 8, [255, 255, 255, 255], 30, "band paper");
+        assert_pixel_close(&frame, 10, 96, [40, 180, 60, 255], 24, "background below band");
+        // At the playhead column (one third across) the band bottom is
+        // plain paper when show_line is off.
+        assert_pixel_close(&frame, 64, 44, [255, 255, 255, 255], 24, "no playhead line");
+        checked += 1;
+    }
+    assert!(checked > 0, "no early frame to check");
+    drop(decoder);
+    let _ = std::fs::remove_file(&composed);
+    let _ = std::fs::remove_file(&clip);
+    let _ = std::fs::remove_file(&background);
 }
 
 /// Silence an unused-import warning if Rect ever falls out of the

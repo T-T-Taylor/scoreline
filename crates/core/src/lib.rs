@@ -7,7 +7,9 @@
 pub mod config;
 pub mod types;
 
-pub use config::{Color, Rect, RenderConfig, SplitLayout, StyleType, Theme, VariantSet};
+pub use config::{
+    Color, FallingStyle, Rect, RenderConfig, SplitLayout, StyleType, Theme, VariantSet,
+};
 pub use types::{
     AlignedNoteEvent, AlignedTimeline, MeasureSpan, NoteEvent, SheetNoteMeta, pitch_name,
 };

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use sqlx::PgPool;
 
-use scoreline_core::{Rect, StyleType, Theme};
+use scoreline_core::{FallingStyle, Rect, StyleType, Theme};
 use scoreline_export::{run_job, CancelToken, ExportError, ExportJob, Progress};
 use scoreline_pdf_input::{default_omr_backend, TranscribeOptions};
 
@@ -55,6 +55,13 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
     let recording_asset = fetch_asset(&app.db, &render.recording_asset_id).await?;
     let score_path = app.storage.read_path(&score_asset)?;
     let recording_path = app.storage.read_path(&recording_asset)?;
+    let background_path = match render.background_asset_id.as_deref() {
+        Some(id) => {
+            let background_asset = fetch_asset(&app.db, id).await?;
+            Some(app.storage.read_path(&background_asset)?)
+        }
+        None => None,
+    };
 
     let style = if render.style == "falling" {
         StyleType::Falling
@@ -115,6 +122,9 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
         preview: render.preview.then_some((854, 480)),
         output_size,
         crop,
+        falling_style: FallingStyle::parse(&render.falling_style)
+            .unwrap_or(FallingStyle::Classic),
+        background: background_path,
     };
 
     // Stream progress events into a drainer task that persists them and

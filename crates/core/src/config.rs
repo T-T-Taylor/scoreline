@@ -166,6 +166,49 @@ impl Default for Rect {
     }
 }
 
+/// Visual variant for the falling-notes style: how the keyboard and note
+/// bars are drawn. Serialized lowercase (`classic`, `neon`, `minimal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FallingStyle {
+    /// Classic piano: ivory white keys, dark sharps, solid note bars.
+    #[default]
+    Classic,
+    /// Dark neon keys with glowing notes, lane guides and a haloed
+    /// strike line.
+    Neon,
+    /// Minimal flat keys and slimmer, quieter note bars.
+    Minimal,
+}
+
+impl FallingStyle {
+    /// Every variant, in the order the UI lists them.
+    pub const ALL: [FallingStyle; 3] = [
+        FallingStyle::Classic,
+        FallingStyle::Neon,
+        FallingStyle::Minimal,
+    ];
+
+    /// Parses a request value (`classic`, `neon`, `minimal`).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "classic" => Some(FallingStyle::Classic),
+            "neon" => Some(FallingStyle::Neon),
+            "minimal" => Some(FallingStyle::Minimal),
+            _ => None,
+        }
+    }
+
+    /// Wire/CLI name (`classic`, `neon`, `minimal`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FallingStyle::Classic => "classic",
+            FallingStyle::Neon => "neon",
+            FallingStyle::Minimal => "minimal",
+        }
+    }
+}
+
 /// The note visualization style. Serialized lowercase so CLI flags match
 /// JSON exactly (`--style falling`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -207,8 +250,13 @@ pub struct Theme {
     pub note_colors: Vec<Color>,
     /// Color for the currently-sounding part of a note.
     pub active_color: Color,
-    /// Piano-roll / grid line color.
+    /// Piano-roll / grid line color — the sheet playhead and the
+    /// falling-notes strike line.
     pub grid_color: Color,
+    /// Whether the playhead / strike line is drawn at all. Off leaves
+    /// the sheet scrolling and highlighting (or the notes falling) with
+    /// no vertical marker.
+    pub show_line: bool,
     /// Paper color behind the printed staff (sheet mode).
     pub paper_color: Color,
     /// How opaque the paper itself is, 0.0–1.0 — below 1.0 the video
@@ -257,6 +305,7 @@ impl Default for Theme {
             note_colors: vec![hex("#41D1A7")], // mint green, all tracks
             active_color: Color::WHITE,
             grid_color: hex("#26262F"),
+            show_line: true,
             paper_color: Color::WHITE,
             paper_opacity: 1.0,
             ink_color: Color::BLACK,
@@ -279,6 +328,8 @@ pub struct RenderConfig {
     pub opacity: f32,
     /// Visual motion multiplier — scroll/waterfall speed, 1.0 = natural.
     pub speed_multiplier: f32,
+    /// Falling-notes visual variant (keyboard + note styling).
+    pub falling_style: FallingStyle,
 }
 
 impl Default for RenderConfig {
@@ -289,6 +340,7 @@ impl Default for RenderConfig {
             position: Rect::default(),
             opacity: 1.0,
             speed_multiplier: 1.0,
+            falling_style: FallingStyle::Classic,
         }
     }
 }
@@ -372,6 +424,21 @@ mod tests {
         let theme: Theme = serde_json::from_str("{\"background\": \"#101010\"}").unwrap();
         assert_eq!(theme.background, parse_hex_color("#101010").unwrap());
         assert_eq!(theme.note_colors, Theme::default().note_colors);
+        // Themes saved before the line toggle existed keep the line on.
+        assert!(theme.show_line);
+    }
+
+    #[test]
+    fn falling_style_parses_and_round_trips() {
+        for style in FallingStyle::ALL {
+            assert_eq!(FallingStyle::parse(style.as_str()), Some(style));
+            let json = serde_json::to_string(&style).unwrap();
+            assert_eq!(json, format!("\"{}\"", style.as_str()));
+            assert_eq!(serde_json::from_str::<FallingStyle>(&json).unwrap(), style);
+        }
+        assert_eq!(FallingStyle::parse("NEON"), Some(FallingStyle::Neon));
+        assert_eq!(FallingStyle::parse("sparkle"), None);
+        assert_eq!(FallingStyle::default(), FallingStyle::Classic);
     }
 
     #[test]

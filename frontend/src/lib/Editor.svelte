@@ -27,6 +27,7 @@
     projectId: string;
     scores: Asset[];
     recordings: Asset[];
+    backgrounds: Asset[];
     scoreAssetId: string;
     recordingAssetId: string;
     onSelectScore: (id: string) => void;
@@ -38,6 +39,7 @@
     projectId,
     scores,
     recordings,
+    backgrounds,
     scoreAssetId,
     recordingAssetId,
     onSelectScore,
@@ -46,6 +48,7 @@
   }: Props = $props();
 
   type Style = "sheet" | "falling";
+  type FallingStyle = "classic" | "neon" | "minimal";
   type BandHandle = "nw" | "ne" | "sw" | "se" | "n" | "e" | "s" | "w";
   type CropHandle = "nw" | "ne" | "sw" | "se";
   type OutputPreset = "original" | "16:9" | "9:16" | "1:1" | "4:5" | "custom";
@@ -66,6 +69,7 @@
     note_colors: string[];
     active_color: string;
     grid_color: string;
+    show_line: boolean;
     paper_color: string;
     paper_opacity: number;
     ink_color: string;
@@ -88,9 +92,17 @@
   const MIN_PITCH = 21;
   const MAX_PITCH = 108;
   const PITCH_COUNT = MAX_PITCH - MIN_PITCH + 1;
+  const WHITE_KEY_COUNT = 52;
   const STRIKE_LINE_FRACTION = 0.85;
   const LOOKAHEAD_SECONDS = 3.4;
   const ACTIVE_GLOW = 0.35;
+  const BLACK_KEY_WIDTH_FRACTION = 0.6;
+  const BLACK_KEY_HEIGHT_FRACTION = 0.62;
+  const FALLING_STYLES: { value: FallingStyle; label: string; title: string }[] = [
+    { value: "classic", label: "Classic", title: "Ivory white keys, dark sharps, solid note bars" },
+    { value: "neon", label: "Neon", title: "Dark glowing keybed, haloed notes and lane guides" },
+    { value: "minimal", label: "Minimal", title: "Flat keys with slimmer, quieter note bars" },
+  ];
   const BAND_HANDLES: BandHandle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
   const CROP_HANDLES: CropHandle[] = ["nw", "ne", "sw", "se"];
   const OUTPUT_PRESETS: { value: OutputPreset; label: string }[] = [
@@ -108,6 +120,7 @@
       note_colors: ["#41D1A7"],
       active_color: "#FFFFFF",
       grid_color: "#26262F",
+      show_line: true,
       paper_color: "#FFFFFF",
       paper_opacity: 1,
       ink_color: "#000000",
@@ -134,6 +147,10 @@
   let feedbackContact = $state("");
   let feedbackWasPlaying = $state(false);
   let style = $state<Style>("sheet");
+  let fallingStyle = $state<FallingStyle>("classic");
+  let backgroundAssetId = $state("");
+  let backgroundImgEl = $state<HTMLImageElement | null>(null);
+  let backgroundVideoEl = $state<HTMLVideoElement | null>(null);
   let theme = $state<ThemeState>(defaultTheme());
   let lineOverride = $state(false);
   let lineColor = $state("#55555F");
@@ -159,6 +176,25 @@
   let videoAspect = $state(16 / 9);
 
   const canPreview = $derived(Boolean(scoreAssetId && recordingAssetId));
+  const backgroundAsset = $derived(
+    backgrounds.find((asset) => asset.id === backgroundAssetId) ?? null,
+  );
+  const backgroundIsImage = $derived(
+    Boolean(backgroundAsset && isBackgroundImage(backgroundAsset)),
+  );
+
+  function isBackgroundImage(asset: Asset): boolean {
+    return /\.(png|jpe?g|webp|gif|bmp)$/i.test(asset.original_name);
+  }
+
+  // Background selection belongs to the open project; switching
+  // projects starts from the default recording picture again.
+  let lastProjectId = "";
+  $effect(() => {
+    if (projectId === lastProjectId) return;
+    lastProjectId = projectId;
+    backgroundAssetId = "";
+  });
   const duration = $derived.by(() => {
     if (Number.isFinite(mediaDuration) && mediaDuration > 0) return mediaDuration;
     return bundle?.audio_duration ?? 0;
@@ -716,7 +752,27 @@
     const ctx = out.getContext("2d");
     if (!ctx) return undefined;
     try {
-      if (video && video.videoWidth && video.videoHeight) {
+      const bgImage = backgroundIsImage ? backgroundImgEl : null;
+      const bgVideo = !backgroundIsImage ? backgroundVideoEl : null;
+      const bgSource = backgroundAssetId ? (bgImage ?? bgVideo) : null;
+      const bgW = bgImage
+        ? bgImage.naturalWidth
+        : bgVideo
+          ? bgVideo.videoWidth
+          : 0;
+      const bgH = bgImage
+        ? bgImage.naturalHeight
+        : bgVideo
+          ? bgVideo.videoHeight
+          : 0;
+      if (bgSource && bgW > 0 && bgH > 0) {
+        // Background layers are cover-fitted into the stage, matching
+        // the export compositor's object-fit: cover.
+        const scale = Math.max(stage.width / bgW, stage.height / bgH);
+        const dw = bgW * scale;
+        const dh = bgH * scale;
+        ctx.drawImage(bgSource, (stage.width - dw) / 2, (stage.height - dh) / 2, dw, dh);
+      } else if (video && video.videoWidth && video.videoHeight) {
         ctx.drawImage(video, 0, 0, stage.width, stage.height);
       } else {
         ctx.fillStyle = "#000";
@@ -880,6 +936,13 @@
         /* ignore */
       }
     }
+    if (backgroundVideoEl) {
+      try {
+        backgroundVideoEl.pause();
+      } catch {
+        /* ignore */
+      }
+    }
     playing = false;
     if (playRaf !== null) {
       cancelAnimationFrame(playRaf);
@@ -895,6 +958,38 @@
       } catch {
         /* metadata may not be ready yet */
       }
+    }
+    if (backgroundVideoEl) {
+      try {
+        backgroundVideoEl.currentTime = 0;
+      } catch {
+        /* metadata may not be ready yet */
+      }
+    }
+  }
+
+  /** Keeps the replacement background video looping in step with the
+   * recording's clock and transport state. */
+  function syncBackgroundVideo(forceSeek = false) {
+    const bg = backgroundVideoEl;
+    if (!bg || backgroundIsImage) return;
+    const video = videoEl;
+    const time = video && Number.isFinite(video.currentTime) ? video.currentTime : currentTime;
+    const bgDuration = Number.isFinite(bg.duration) && bg.duration > 0 ? bg.duration : 0;
+    const target = bgDuration > 0 ? ((time % bgDuration) + bgDuration) % bgDuration : time;
+    const drift = Math.abs(bg.currentTime - target);
+    if (forceSeek || drift > 0.25) {
+      try {
+        bg.currentTime = target;
+      } catch {
+        /* metadata may not be ready yet */
+      }
+    }
+    const sourcePlaying = Boolean(video && !video.paused && !video.ended);
+    if (sourcePlaying) {
+      if (bg.paused) bg.play().catch(() => {});
+    } else if (!bg.paused) {
+      bg.pause();
     }
   }
 
@@ -916,23 +1011,27 @@
 
   function handlePlay() {
     playing = true;
+    syncBackgroundVideo();
     startPlayLoop();
   }
 
   function handlePause() {
     playing = false;
     syncTime();
+    syncBackgroundVideo();
     scheduleDraw();
   }
 
   function handleEnded() {
     playing = false;
     syncTime();
+    syncBackgroundVideo(true);
     scheduleDraw();
   }
 
   function handleSeeked() {
     syncTime();
+    syncBackgroundVideo(true);
     scheduleDraw();
   }
 
@@ -968,6 +1067,7 @@
         /* ignore */
       }
     }
+    syncBackgroundVideo(true);
     scheduleDraw();
   }
 
@@ -986,6 +1086,7 @@
         return;
       }
       syncTime();
+      syncBackgroundVideo();
       drawFrame();
       playRaf = requestAnimationFrame(tick);
     };
@@ -1051,6 +1152,8 @@
       customHeight,
       theme.active_color,
       theme.grid_color,
+      theme.show_line,
+      fallingStyle,
       theme.paper_color,
       theme.paper_opacity,
       theme.ink_color,
@@ -1435,12 +1538,53 @@
     ctx.restore();
 
     // The 2 px playhead is blended at 0.35 toward grid_color over the
-    // whole band, unaffected by band opacity or edge fade.
-    ctx.save();
-    ctx.globalAlpha = 0.35;
-    ctx.fillStyle = theme.grid_color;
-    ctx.fillRect(Math.ceil(playheadX), by, Math.max(1, 2 * canvasDpr), bh);
-    ctx.restore();
+    // whole band, unaffected by band opacity or edge fade — unless the
+    // user turned the line off.
+    if (theme.show_line) {
+      ctx.save();
+      ctx.globalAlpha = 0.35;
+      ctx.fillStyle = theme.grid_color;
+      ctx.fillRect(Math.ceil(playheadX), by, Math.max(1, 2 * canvasDpr), bh);
+      ctx.restore();
+    }
+  }
+
+  function isWhiteKey(pitch: number): boolean {
+    return [0, 2, 4, 5, 7, 9, 11].includes(((pitch % 12) + 12) % 12);
+  }
+
+  function whiteKeysBelow(pitch: number): number {
+    let count = 0;
+    const limit = Math.min(pitch, MAX_PITCH + 1);
+    for (let p = MIN_PITCH; p < limit; p++) {
+      if (isWhiteKey(p)) count++;
+    }
+    return count;
+  }
+
+  function keyBox(
+    pitch: number,
+    whiteW: number,
+    kbHeight: number,
+  ): { x: number; width: number; height: number } {
+    if (isWhiteKey(pitch)) {
+      return {
+        x: whiteKeysBelow(pitch) * whiteW,
+        width: whiteW,
+        height: kbHeight,
+      };
+    }
+    const boundary = whiteKeysBelow(pitch);
+    const width = whiteW * BLACK_KEY_WIDTH_FRACTION;
+    return {
+      x: boundary * whiteW - width * 0.5,
+      width,
+      height: kbHeight * BLACK_KEY_HEIGHT_FRACTION,
+    };
+  }
+
+  function rgb(r: number, g: number, b: number, a = 1): Rgba {
+    return { r: r / 255, g: g / 255, b: b / 255, a };
   }
 
   function drawFalling(
@@ -1453,51 +1597,188 @@
     const overlayOpacity = clamp(opacity, 0, 1);
     const active = parseHexColor(theme.active_color);
     const grid = parseHexColor(theme.grid_color);
+    const s = canvasDpr;
     const pxPerSecond = (height * STRIKE_LINE_FRACTION) / LOOKAHEAD_SECONDS;
     const lineY = height * STRIKE_LINE_FRACTION;
-    const pitchWidth = width / PITCH_COUNT;
+    const keyTop = lineY;
+    const kbHeight = Math.max(0, height - keyTop);
+    const whiteW = width / WHITE_KEY_COUNT;
+    const style = fallingStyle;
     ctx.save();
     ctx.beginPath();
     ctx.rect(0, 0, width, height);
     ctx.clip();
-    ctx.fillStyle = cssRgba(grid);
-    ctx.fillRect(0, lineY - 1.5 * canvasDpr, width, 3 * canvasDpr);
-    const xAt = (pitch: number) => {
-      const clamped = Math.min(MAX_PITCH, Math.max(MIN_PITCH, pitch));
-      return (clamped - MIN_PITCH) * pitchWidth;
-    };
+
+    // Palettes mirroring `crates/render/src/layout.rs`.
+    let keyboardBack: Rgba;
+    let keyGap: Rgba;
+    let whiteKey: Rgba;
+    let blackKey: Rgba;
+    let insetWhite: number;
+    let insetBlack: number;
+    if (style === "neon") {
+      keyboardBack = rgb(4, 4, 8);
+      keyGap = rgb(48, 48, 71);
+      whiteKey = rgb(14, 14, 24);
+      blackKey = rgb(3, 3, 5);
+      insetWhite = 0.86;
+      insetBlack = 0.9;
+    } else if (style === "minimal") {
+      keyboardBack = rgb(20, 20, 26);
+      keyGap = rgb(33, 33, 41);
+      whiteKey = rgb(244, 244, 241);
+      blackKey = rgb(33, 33, 41);
+      insetWhite = 0.62;
+      insetBlack = 0.68;
+    } else {
+      keyboardBack = rgb(14, 14, 19);
+      keyGap = rgb(19, 19, 26);
+      whiteKey = rgb(242, 242, 235);
+      blackKey = rgb(17, 17, 23);
+      insetWhite = 0.9;
+      insetBlack = 0.9;
+    }
+    const white: Rgba = { r: 1, g: 1, b: 1, a: 1 };
+
+    // Which keys are sounding right now; later notes overwrite.
+    const lit: (number | null)[] = new Array(PITCH_COUNT).fill(null);
     for (const note of current.notes) {
+      if (note.audio_start <= now && now < note.audio_end) {
+        const pitch = clamp(Math.round(note.pitch), MIN_PITCH, MAX_PITCH);
+        lit[pitch - MIN_PITCH] = note.track;
+      }
+    }
+    const trackRgba = (track: number) => parseHexColor(trackColorHex(track));
+
+    if (kbHeight > 0) {
+      ctx.fillStyle = cssRgba(style === "neon" ? keyGap : keyboardBack);
+      ctx.fillRect(0, keyTop, width, kbHeight);
+
+      const gap =
+        style === "classic"
+          ? clamp(whiteW * 0.045, 0, 1.5 * s)
+          : style === "neon"
+            ? clamp(whiteW * 0.06, 0.6 * s, 1.8 * s)
+            : clamp(whiteW * 0.03, 0, 1.0 * s);
+
+      for (let pitch = MIN_PITCH; pitch <= MAX_PITCH; pitch++) {
+        if (!isWhiteKey(pitch)) continue;
+        const index = whiteKeysBelow(pitch);
+        const x = index * whiteW;
+        const track = lit[pitch - MIN_PITCH];
+        const litClassic = style === "classic" && track !== null;
+        ctx.fillStyle = cssRgba(litClassic ? trackRgba(track as number) : whiteKey);
+        if (style === "neon") {
+          ctx.fillRect(
+            x + gap,
+            keyTop + s,
+            Math.max(0, whiteW - gap * 2),
+            Math.max(0, kbHeight - s),
+          );
+        } else if (style === "minimal") {
+          ctx.fillRect(
+            x + gap * 0.5,
+            keyTop,
+            Math.max(0, whiteW - gap),
+            Math.max(0, kbHeight - s),
+          );
+        } else {
+          ctx.fillRect(x + gap * 0.5, keyTop, Math.max(0, whiteW - gap), kbHeight);
+        }
+      }
+      for (let pitch = MIN_PITCH; pitch <= MAX_PITCH; pitch++) {
+        if (isWhiteKey(pitch)) continue;
+        const key = keyBox(pitch, whiteW, kbHeight);
+        const track = lit[pitch - MIN_PITCH];
+        let fill = blackKey;
+        if (track !== null) {
+          const base = trackRgba(track);
+          fill = style === "minimal" ? base : lerpRgba(base, white, 0.08);
+        }
+        ctx.fillStyle = cssRgba(fill);
+        ctx.fillRect(key.x, keyTop, key.width, key.height);
+      }
+      if (style !== "classic") {
+        for (let pitch = MIN_PITCH; pitch <= MAX_PITCH; pitch++) {
+          const track = lit[pitch - MIN_PITCH];
+          if (track === null) continue;
+          const key = keyBox(pitch, whiteW, kbHeight);
+          const color = trackRgba(track);
+          if (style === "neon") {
+            const pad = Math.max(whiteW * 0.2, s);
+            ctx.fillStyle = cssRgba(color, 0.3);
+            ctx.fillRect(
+              key.x - pad,
+              keyTop - pad * 0.4,
+              key.width + pad * 2,
+              key.height + pad * 0.4,
+            );
+            ctx.fillStyle = isWhiteKey(pitch)
+              ? cssRgba(color, 0.82)
+              : cssRgba(lerpRgba(color, white, 0.18), color.a);
+            ctx.fillRect(key.x, keyTop, key.width, key.height);
+          } else {
+            ctx.fillStyle = cssRgba(color, color.a);
+            ctx.fillRect(key.x, keyTop, key.width, key.height * 0.82);
+          }
+        }
+      }
+    }
+
+    // Neon octave lanes from the top of the region down to the keybed.
+    if (style === "neon" && keyTop > 0) {
+      const laneW = clamp(whiteW * 0.045, s, 2.5 * s);
+      for (const pitch of [24, 36, 48, 60, 72, 84, 96]) {
+        const x = whiteKeysBelow(pitch) * whiteW - laneW * 0.5;
+        if (x > 0 && x + laneW < width) {
+          ctx.fillStyle = cssRgba(grid, 0.16);
+          ctx.fillRect(x, 0, laneW, keyTop);
+        }
+      }
+    }
+
+    if (theme.show_line) {
+      if (style === "neon") {
+        ctx.fillStyle = cssRgba(grid, 0.3);
+        ctx.fillRect(0, keyTop - 4.5 * s, width, 9 * s);
+        ctx.fillStyle = cssRgba(grid, grid.a);
+        ctx.fillRect(0, keyTop - 1.5 * s, width, 3 * s);
+      } else if (style === "minimal") {
+        ctx.fillStyle = cssRgba(grid, grid.a);
+        ctx.fillRect(0, keyTop - s, width, 2 * s);
+      } else {
+        ctx.fillStyle = cssRgba(grid, grid.a);
+        ctx.fillRect(0, keyTop - 1.5 * s, width, 3 * s);
+      }
+    }
+
+    for (const note of current.notes) {
+      const pitch = clamp(Math.round(note.pitch), MIN_PITCH, MAX_PITCH);
+      const key = keyBox(pitch, whiteW, kbHeight);
+      const noteW = key.width * (isWhiteKey(pitch) ? insetWhite : insetBlack);
+      const x = key.x + (key.width - noteW) * 0.5;
       const yBottom = lineY + (now - note.audio_start) * pxPerSecond;
       const yTop = lineY + (now - note.audio_end) * pxPerSecond;
-      if (yTop >= height || yBottom <= 0) continue;
+      if (yTop >= keyTop || yBottom <= 0) continue;
+      const top = Math.max(yTop, 0);
+      const bottom = Math.min(yBottom, keyTop);
+      if (!(bottom > top)) continue;
       const base = parseHexColor(trackColorHex(note.track));
       const alpha = base.a * overlayOpacity;
-      const x = xAt(note.pitch);
-      if (note.audio_end <= now) {
-        const top = Math.max(yTop, 0);
-        const bottom = Math.min(yBottom, height);
-        if (bottom > top) {
-          ctx.fillStyle = cssRgba(base, alpha);
-          ctx.fillRect(x, top, pitchWidth, bottom - top);
-        }
-        continue;
-      }
       const sounding = note.audio_start <= now;
       const painted = sounding ? lerpRgba(base, active, ACTIVE_GLOW) : base;
-      const bodyTop = Math.max(yTop, 0);
-      const bodyBottom = Math.min(yBottom, lineY);
-      if (bodyBottom > bodyTop) {
-        ctx.fillStyle = cssRgba(painted, alpha);
-        ctx.fillRect(x, bodyTop, pitchWidth, bodyBottom - bodyTop);
+      if (style === "neon") {
+        const pad = Math.max(whiteW * 0.2, s);
+        ctx.fillStyle = cssRgba(base, alpha * (sounding ? 0.42 : 0.26));
+        ctx.fillRect(
+          x - pad,
+          top - pad * 0.5,
+          noteW + pad * 2,
+          bottom - top + pad * 0.5,
+        );
       }
-      if (sounding) {
-        const tipTop = Math.max(lineY, 0);
-        const tipBottom = Math.min(yBottom, height);
-        if (tipBottom > tipTop) {
-          ctx.fillStyle = cssRgba(active, alpha);
-          ctx.fillRect(x, tipTop, pitchWidth, tipBottom - tipTop);
-        }
-      }
+      ctx.fillStyle = cssRgba(painted, alpha);
+      ctx.fillRect(x, top, noteW, bottom - top);
     }
     ctx.restore();
   }
@@ -1573,6 +1854,7 @@
 
   function resetLook() {
     theme = defaultTheme();
+    fallingStyle = "classic";
     lineOverride = false;
     lineColor = "#55555F";
     opacity = 1;
@@ -1818,6 +2100,7 @@
       note_colors: [...theme.note_colors],
       active_color: theme.active_color,
       grid_color: theme.grid_color,
+      show_line: theme.show_line,
       paper_color: theme.paper_color,
       paper_opacity: clamp(theme.paper_opacity, 0, 1),
       ink_color: theme.ink_color,
@@ -1855,8 +2138,10 @@
       score_asset_id: scoreAssetId,
       recording_asset_id: recordingAssetId,
       style,
+      falling_style: fallingStyle,
       theme: buildThemePayload(),
       opacity: clamp(opacity, 0, 1),
+      ...(backgroundAssetId ? { background_asset_id: backgroundAssetId } : {}),
       ...(start !== undefined && end !== undefined ? { start_sec: start, end_sec: end } : {}),
       ...(style === "sheet" ? { band: effectiveBand() } : {}),
       ...(outputSize
@@ -1929,6 +2214,7 @@
     <div class="stage">
       <div
         class="stage-frame"
+        class:background-active={Boolean(backgroundAsset)}
         bind:this={frameEl}
         style={`--aspect: ${videoAspect}; aspect-ratio: ${videoAspect};`}
       >
@@ -1936,6 +2222,7 @@
           <!-- svelte-ignore a11y_media_has_caption -->
           <video
             bind:this={videoEl}
+            class="stage-source"
             src={assetFileUrl(recordingAssetId)}
             playsinline
             preload="metadata"
@@ -1947,6 +2234,31 @@
             onended={handleEnded}
             onerror={handleVideoError}
           ></video>
+        {/if}
+        {#if backgroundAsset}
+          {#key backgroundAsset.id}
+            {#if backgroundIsImage}
+              <img
+                bind:this={backgroundImgEl}
+                class="stage-bg"
+                src={assetFileUrl(backgroundAsset.id)}
+                alt="Background layer replacing the recording video"
+              />
+            {:else}
+              <!-- svelte-ignore a11y_media_has_caption -->
+              <video
+                bind:this={backgroundVideoEl}
+                class="stage-bg"
+                src={assetFileUrl(backgroundAsset.id)}
+                muted
+                loop
+                playsinline
+                preload="auto"
+                onloadedmetadata={() => syncBackgroundVideo(true)}
+                onloadeddata={() => syncBackgroundVideo(true)}
+              ></video>
+            {/if}
+          {/key}
         {/if}
         <canvas bind:this={canvasEl} class="stage-canvas"></canvas>
         {#if style === "sheet" && bundle}
@@ -2182,6 +2494,21 @@
           Falling notes
         </button>
       </div>
+      {#if style === "falling"}
+        <div class="field-label sub-label"><span>Keyboard &amp; note look</span></div>
+        <div class="segmented three" role="group" aria-label="Falling notes visual style">
+          {#each FALLING_STYLES as variant (variant.value)}
+            <button
+              class:active={fallingStyle === variant.value}
+              aria-pressed={fallingStyle === variant.value}
+              title={variant.title}
+              onclick={() => (fallingStyle = variant.value)}
+            >
+              {variant.label}
+            </button>
+          {/each}
+        </div>
+      {/if}
     </div>
 
     <div class="panel-section">
@@ -2310,16 +2637,51 @@
         <span>{style === "falling" ? "Active note" : "Fallback active"}</span>
         <code class="color-code">{theme.active_color}</code>
       </label>
-      <label class="color-field">
-        <input
-          type="color"
-          value={theme.grid_color}
-          oninput={(event: Event) =>
-            (theme.grid_color = (event.currentTarget as HTMLInputElement).value)}
-        />
-        <span>{style === "falling" ? "Strike line" : "Playhead"}</span>
-        <code class="color-code">{theme.grid_color}</code>
+      <div class="line-setting">
+        <label class="color-field">
+          <input
+            type="color"
+            value={theme.grid_color}
+            oninput={(event: Event) =>
+              (theme.grid_color = (event.currentTarget as HTMLInputElement).value)}
+          />
+          <span>{style === "falling" ? "Strike line" : "Playhead"}</span>
+          <code class="color-code">{theme.grid_color}</code>
+        </label>
+        <label class="check-field line-toggle">
+          <input
+            type="checkbox"
+            checked={theme.show_line}
+            onchange={(event: Event) =>
+              (theme.show_line = (event.currentTarget as HTMLInputElement).checked)}
+          />
+          <span>Show {style === "falling" ? "strike line" : "playhead"}</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="panel-section">
+      <div class="field-label">
+        <span>Background layer</span>
+        {#if backgroundAsset}<span>replaces recording picture</span>{/if}
+      </div>
+      <label class="inline-field compact">
+        <span>Background</span>
+        <select
+          value={backgroundAssetId}
+          onchange={(event: Event) =>
+            (backgroundAssetId = (event.currentTarget as HTMLSelectElement).value)}
+        >
+          <option value="">Recording video (default)</option>
+          {#each backgrounds as bg (bg.id)}
+            <option value={bg.id}>{bg.original_name}</option>
+          {/each}
+        </select>
       </label>
+      <p class="hint">
+        Optional image or video shown instead of the recording's picture. Your recording
+        still supplies timing and audio. Upload one under Assets above.
+      </p>
     </div>
 
     {#if style === "sheet"}

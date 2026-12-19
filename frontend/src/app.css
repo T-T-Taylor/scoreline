@@ -271,6 +271,11 @@ a.primary {
   color: var(--accent-mint);
 }
 
+.badge.background {
+  background: rgba(183, 148, 244, 0.18);
+  color: #c7a9f6;
+}
+
 .badge.queued,
 .badge.running,
 .badge.cancelling {
@@ -588,13 +593,24 @@ textarea {
   touch-action: none;
 }
 
-.stage-frame video {
+.stage-frame video,
+.stage-frame .stage-bg {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   object-fit: contain;
   background: #000;
+}
+
+.stage-frame .stage-bg {
+  object-fit: cover;
+}
+
+/* A replacement background layer hides the recording's picture while
+   the recording still plays its audio and drives the clock. */
+.stage-frame.background-active > video.stage-source {
+  opacity: 0;
 }
 
 .stage-canvas {
@@ -805,11 +821,34 @@ textarea {
   font-size: 0.85rem;
 }
 
+.segmented.three {
+  grid-template-columns: repeat(3, 1fr);
+}
+
 .segmented button.active {
   background: var(--panel);
   color: var(--text);
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+.sub-label {
+  margin-top: 0.25rem;
+}
+
+.line-setting {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+}
+
+.line-setting .color-field {
+  flex: 1 1 12rem;
+}
+
+.line-toggle {
+  white-space: nowrap;
 }
 
 .color-field {

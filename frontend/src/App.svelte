@@ -53,6 +53,7 @@
   let renders = $state<Render[]>([]);
   let scoreFile = $state<File | null>(null);
   let recordingFile = $state<File | null>(null);
+  let backgroundFile = $state<File | null>(null);
   let scoreAssetId = $state("");
   let recordingAssetId = $state("");
   let busy = $state(false);
@@ -60,6 +61,7 @@
   let liveEvents = $state<{ at: string; text: string }[]>([]);
   let scoreInput = $state<HTMLInputElement | null>(null);
   let recordingInput = $state<HTMLInputElement | null>(null);
+  let backgroundInput = $state<HTMLInputElement | null>(null);
 
   // Feedback: the frozen-frame issue form and the project's filed
   // reports. The shape matches the desktop preview's local bundle, so
@@ -87,6 +89,7 @@
 
   const scores = $derived(assets.filter((a) => a.kind === "score"));
   const recordings = $derived(assets.filter((a) => a.kind === "recording"));
+  const backgrounds = $derived(assets.filter((a) => a.kind === "background"));
 
   onMount(() => {
     void boot();
@@ -192,8 +195,9 @@
     }
   }
 
-  async function doUpload(kind: "score" | "recording") {
-    const file = kind === "score" ? scoreFile : recordingFile;
+  async function doUpload(kind: "score" | "recording" | "background") {
+    const file =
+      kind === "score" ? scoreFile : kind === "background" ? backgroundFile : recordingFile;
     if (!file || !project) return;
     message = "";
     busy = true;
@@ -204,6 +208,9 @@
         scoreAssetId = scoreAssetId || asset.id;
         scoreFile = null;
         if (scoreInput) scoreInput.value = "";
+      } else if (kind === "background") {
+        backgroundFile = null;
+        if (backgroundInput) backgroundInput.value = "";
       } else {
         recordingAssetId = recordingAssetId || asset.id;
         recordingFile = null;
@@ -599,6 +606,24 @@
               Upload recording
             </button>
           </div>
+          <div class="upload-box">
+            <h3>Background <span class="muted">image/video, optional</span></h3>
+            <input
+              type="file"
+              accept="image/*,video/*,.png,.jpg,.jpeg,.webp,.gif,.bmp,.mp4,.mov,.mkv,.webm,.m4v"
+              bind:this={backgroundInput}
+              onchange={(e: Event) => {
+                backgroundFile = (e.target as HTMLInputElement).files?.[0] ?? null;
+              }}
+            />
+            <button
+              class="primary small"
+              onclick={() => void doUpload("background")}
+              disabled={!backgroundFile || busy}
+            >
+              Upload background
+            </button>
+          </div>
         </div>
         {#if assets.length > 0}
           <table class="assets">
@@ -629,6 +654,7 @@
           projectId={project.id}
           {scores}
           {recordings}
+          {backgrounds}
           {scoreAssetId}
           {recordingAssetId}
           onSelectScore={(id) => {

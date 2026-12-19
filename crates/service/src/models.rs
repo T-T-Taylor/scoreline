@@ -22,13 +22,36 @@ pub fn status_is_terminal(status: &str) -> bool {
 /// Asset kinds.
 pub const KIND_SCORE: &str = "score";
 pub const KIND_RECORDING: &str = "recording";
+pub const KIND_BACKGROUND: &str = "background";
 
-/// Infers an asset's kind from its file extension. Everything that
-/// isn't a `.pdf` is treated as the recording (audio or video).
+/// Whether `extension` is a still-image format accepted as a background
+/// layer.
+pub fn is_image_extension(extension: &str) -> bool {
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+    )
+}
+
+/// Whether `extension` is a video format accepted as a background
+/// layer (the same container set recordings support).
+pub fn is_video_extension(extension: &str) -> bool {
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "mp4" | "mov" | "mkv" | "webm" | "m4v"
+    )
+}
+
+/// Infers an asset's kind from its file extension. PDFs are scores,
+/// images are backgrounds, and everything else is the recording (audio
+/// or video; a background video needs its explicit `kind=background`).
 pub fn infer_kind(extension: &str) -> &'static str {
-    match extension.to_ascii_lowercase().as_str() {
-        "pdf" => KIND_SCORE,
-        _ => KIND_RECORDING,
+    if extension.eq_ignore_ascii_case("pdf") {
+        KIND_SCORE
+    } else if is_image_extension(extension) {
+        KIND_BACKGROUND
+    } else {
+        KIND_RECORDING
     }
 }
 
@@ -73,6 +96,10 @@ pub struct Render {
     pub output_height: Option<i32>,
     /// Normalized source-video crop rectangle as raw JSON (`Rect`).
     pub crop_json: Option<String>,
+    /// Optional background asset replacing the recording's picture.
+    pub background_asset_id: Option<String>,
+    /// Falling-notes visual variant (`classic` | `neon` | `minimal`).
+    pub falling_style: String,
     /// Quick low-res draft (`ultrafast` + downscaled source) for the
     /// settings loop — cheap to iterate on, not for delivery.
     pub preview: bool,
@@ -108,6 +135,11 @@ pub struct RenderInput {
     /// Normalized region of the source video to export (x/y/width/height
     /// in 0..=1). `None` keeps the whole source frame.
     pub crop: Option<serde_json::Value>,
+    /// Optional background asset (image or video) replacing the
+    /// recording's video picture in the export and preview.
+    pub background_asset_id: Option<String>,
+    /// Falling-notes visual variant: `classic`, `neon`, or `minimal`.
+    pub falling_style: Option<String>,
     /// Quick low-res draft for the settings loop; default full quality.
     #[serde(default)]
     pub preview: bool,
@@ -181,6 +213,9 @@ mod tests {
         assert_eq!(infer_kind("PDF"), KIND_SCORE);
         assert_eq!(infer_kind("mp4"), KIND_RECORDING);
         assert_eq!(infer_kind("wav"), KIND_RECORDING);
-        assert_eq!(infer_kind("jpeg"), KIND_RECORDING);
+        assert_eq!(infer_kind("mp4"), KIND_RECORDING);
+        assert_eq!(infer_kind("jpeg"), KIND_BACKGROUND);
+        assert_eq!(infer_kind("PNG"), KIND_BACKGROUND);
+        assert_eq!(infer_kind("webp"), KIND_BACKGROUND);
     }
 }

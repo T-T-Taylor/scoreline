@@ -100,6 +100,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         preview: None,
         output_size: None,
         crop: None,
+        falling_style: Default::default(),
+        background: None,
     };
     let stats = run_job(
         &job,

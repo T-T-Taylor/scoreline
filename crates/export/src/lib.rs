@@ -18,7 +18,7 @@ use serde::Serialize;
 use scoreline_alignment::AlignmentError;
 use scoreline_audio_features::AudioError;
 use scoreline_compositing::{compose_video, ComposeParams, ComposeStats, CompositingError};
-use scoreline_core::{Rect, RenderConfig, StyleType, Theme};
+use scoreline_core::{FallingStyle, Rect, RenderConfig, StyleType, Theme};
 use scoreline_pdf_input::{default_omr_backend, transcribe_score, PdfInputError, TranscribeOptions};
 use scoreline_sheet::{
     notes_with_printed_durations_with, SheetError, SheetLayer, StripOptions, DEFAULT_BAND,
@@ -62,6 +62,11 @@ pub struct ExportJob {
     pub output_size: Option<(u32, u32)>,
     /// Region of the source video to export, normalized 0.0–1.0.
     pub crop: Option<Rect>,
+    /// Falling-notes visual variant (keyboard + note styling).
+    pub falling_style: FallingStyle,
+    /// Optional replacement background layer (image or video) drawn
+    /// instead of the recording's video picture.
+    pub background: Option<PathBuf>,
 }
 
 impl Default for ExportJob {
@@ -83,6 +88,8 @@ impl Default for ExportJob {
             preview: None,
             output_size: None,
             crop: None,
+            falling_style: FallingStyle::Classic,
+            background: None,
         }
     }
 }
@@ -242,6 +249,7 @@ pub fn run_job(
                 position: Rect::default(),
                 theme: job.theme.clone().unwrap_or_default(),
                 opacity: job.opacity.unwrap_or(1.0),
+                falling_style: job.falling_style,
                 ..RenderConfig::default()
             },
             None,
@@ -264,6 +272,7 @@ pub fn run_job(
         decode_size: job.preview,
         output_size: job.output_size,
         crop: job.crop,
+        background: job.background.clone(),
     };
     let stats = compose_video(&job.recording, &job.output, &aligned.timeline, params)?;
     on_progress(Progress::Composed {

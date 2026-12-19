@@ -29,7 +29,7 @@ export interface Asset {
   id: string;
   tenant_id: string;
   project_id: string;
-  kind: "score" | "recording";
+  kind: "score" | "recording" | "background";
   storage_key: string;
   original_name: string;
   size_bytes: number;
@@ -59,6 +59,8 @@ export interface Render {
   output_width: number | null;
   output_height: number | null;
   crop_json: string | null;
+  background_asset_id: string | null;
+  falling_style: string;
   preview: boolean;
   status: RenderStatus;
   progress_json: string | null;
@@ -72,6 +74,7 @@ export interface RenderInput {
   score_asset_id: string;
   recording_asset_id: string;
   style?: "sheet" | "falling";
+  falling_style?: "classic" | "neon" | "minimal";
   theme?: unknown;
   start_sec?: number;
   end_sec?: number;
@@ -82,6 +85,8 @@ export interface RenderInput {
   output_height?: number;
   /** Normalized crop rectangle of the source video (0..1). */
   crop?: { x: number; y: number; width: number; height: number };
+  /** Optional background asset replacing the recording's video picture. */
+  background_asset_id?: string;
   /** Quick low-res draft for look-checking; the server defaults a
    * windowless preview to the first 15 s. */
   preview?: boolean;
@@ -267,7 +272,7 @@ export function listAssets(projectId: string): Promise<Asset[]> {
 export function uploadAsset(
   projectId: string,
   file: File,
-  kind: "score" | "recording",
+  kind: "score" | "recording" | "background",
 ): Promise<Asset> {
   const form = new FormData();
   form.append("kind", kind);

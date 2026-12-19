@@ -5,7 +5,8 @@
 //!     --time 4.0 --size 1280x720 --out /tmp/opencode/frame.ppm
 //! ```
 
-use scoreline_core::{AlignedNoteEvent, AlignedTimeline, RenderConfig};
+use scoreline_core::{AlignedNoteEvent, AlignedTimeline, FallingStyle, RenderConfig};
+use scoreline_render::layout::QuadKind;
 use scoreline_render::{StyleContext, falling_quads};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -15,6 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut time = None;
     let mut size = (1280, 720);
     let mut out = std::path::PathBuf::from("frame.ppm");
+    let mut falling_style = FallingStyle::Classic;
     let args = args.collect::<Vec<_>>();
     let mut index = 0;
     while index < args.len() {
@@ -30,6 +32,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--out" => {
                 out = args[index + 1].clone().into();
+                index += 2;
+            }
+            "--style" => {
+                falling_style = FallingStyle::parse(&args[index + 1])
+                    .ok_or("--style wants classic, neon, or minimal")?;
                 index += 2;
             }
             other => return Err(format!("unknown flag: {other}").into()),
@@ -62,7 +69,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let timeline = AlignedTimeline::new(notes, duration, 44_100, vec![]);
 
     let time = time.unwrap_or_else(|| (duration * 0.25).min(4.0));
-    let config = RenderConfig::default();
+    let config = RenderConfig {
+        falling_style,
+        ..RenderConfig::default()
+    };
     let context = StyleContext {
         timeline: &timeline,
         config: &config,
@@ -70,17 +80,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         now: time,
     };
     let quads = falling_quads(&context);
-    let sounding = quads
+    let lit = quads
         .iter()
-        .filter(|q| q.kind == scoreline_render::layout::QuadKind::SoundingTip)
+        .filter(|q| q.kind == QuadKind::KeyLit || q.kind == QuadKind::KeyboardWhite || q.kind == QuadKind::KeyboardBlack)
+        .filter(|q| q.color.r > 0.6)
         .count();
     let bodies = quads
         .iter()
-        .filter(|q| q.kind == scoreline_render::layout::QuadKind::NoteBody)
+        .filter(|q| q.kind == QuadKind::NoteBody)
         .count();
     println!(
-        "t={time:.2}s → {} visible: {bodies} falling, {sounding} sounding",
-        quads.len() - 1
+        "t={time:.2}s ({falling_style:?}) → {} quads: {bodies} notes, {lit} bright keys",
+        quads.len()
     );
 
     let renderer = scoreline_render::Renderer::new()?;
