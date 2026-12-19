@@ -1501,7 +1501,6 @@ pub fn build_strip_with(
     let mut heads_matched = 0_usize;
     let mut ink_snapped = 0_usize;
     let mut inkless = 0_usize;
-    let mut unmatched_heads = 0_usize;
 
     // Predictions grouped by band: place_note returns the band the
     // note's measure run lives in, and matching runs per band — a
@@ -1550,7 +1549,6 @@ pub fn build_strip_with(
 
     for (band, note_indices) in band_notes.iter_mut().enumerate() {
         if note_indices.is_empty() {
-            unmatched_heads += heads_per_band[band].len();
             continue;
         }
         let space = placements[band].space;
@@ -1950,7 +1948,6 @@ pub fn build_strip_with(
                 track,
             });
         }
-        unmatched_heads += head_count - pairs.len();
     }
 
     // Pass 6: chord completion. A chord sounds as one and must light
@@ -2033,22 +2030,13 @@ pub fn build_strip_with(
                 anchors,
             );
         }
-        // How many ink-backed members share each spot: a member
-        // riding a mate's exact spot took ink that is not its own.
-        let mut spot_counts: std::collections::BTreeMap<(i64, i64), usize> =
-            std::collections::BTreeMap::new();
-        for &index in &members {
-            if let Some(spot) = notes[index].as_ref().filter(|spot| {
-                matches!(
-                    spot.origin,
-                    NoteSpotOrigin::HeadInk | NoteSpotOrigin::SnappedInk
-                )
-            }) {
-                *spot_counts
-                    .entry(((spot.x * 2.0).round() as i64, (spot.y * 2.0).round() as i64))
-                    .or_default() += 1;
-            }
-        }
+        // A member riding a mate's spot took ink that is not its own.
+        // Compare centres with a small tolerance scaled by the staff
+        // space instead of a rounded key: two members snapped onto the
+        // same head can differ by a fraction of a pixel in y and land
+        // in neighbouring key cells (the fused-second chord at 1042 s
+        // slipped through exactly there, leaving its upper head dark).
+        let (_, _, chord_space) = predictions[members[0]].unwrap_or((0.0, 0.0, 10.0));
         // The chord's printed column: the anchor x with the most
         // anchors within a space of it. Chords print stacked at one
         // x, so the dominant column is robust even when some anchors
@@ -2078,7 +2066,7 @@ pub fn build_strip_with(
             .filter(|&a| (a.1 - column_x).abs() <= column_space)
             .collect();
         for &index in &members {
-            let Some((_, py, space)) = predictions[index] else {
+            let Some((px, py, space)) = predictions[index] else {
                 if std::env::var("SCORELINE_CHORD_DEBUG").is_ok() {
                     eprintln!(
                         "chord debug: member {index} pitch {} no prediction, spot {:?}",
@@ -2094,22 +2082,29 @@ pub fn build_strip_with(
             ) else {
                 continue;
             };
-            let riding = matches!(spot.origin, NoteSpotOrigin::SnappedInk)
-                && spot_counts
-                    .get(&((spot.x * 2.0).round() as i64, (spot.y * 2.0).round() as i64))
-                    .copied()
-                    .unwrap_or(0)
-                    > 1;
+            let riding = matches!(spot.origin, NoteSpotOrigin::SnappedInk) && {
+                let spot_x = spot.x;
+                let spot_y = spot.y;
+                note_duplicates_member(&notes, &members, index, spot_x, spot_y, chord_space)
+            };
             // Off-column members: their spot proved ink (usually a
             // solid head) far from the chord's column — a stranger's,
             // not their own. The column ink near their pitch row is
             // where their head prints with its mates.
+            // Only a spot that also sits far from its OWN predicted
+            // column is a stranger's head. The engraving can put one
+            // stave's half notes several spaces left of the other
+            // stave's beat (263 s: bass half notes at the barline,
+            // treble G on its beat two); a head matched right at its
+            // own prediction row/column is genuine and must not be
+            // dragged back to the other stave's column.
             let off_column = column_count >= 2
                 && matches!(
                     spot.origin,
                     NoteSpotOrigin::HeadInk | NoteSpotOrigin::SnappedInk
                 )
-                && (spot.x - column_x).abs() > space * CHORD_OFF_COLUMN_SPACES;
+                && (spot.x - column_x).abs() > space * CHORD_OFF_COLUMN_SPACES
+                && (spot.x - px).abs() > space * MATCH_GATE_X_SPACES;
             if !matches!(spot.origin, NoteSpotOrigin::Prediction) && !riding && !off_column {
                 continue;
             }
@@ -2404,13 +2399,21 @@ pub fn build_strip_with(
                     });
                     if owned {
                         head.matched = true;
-                        unmatched_heads -= 1;
                     }
                 }
             }
         }
     }
 
+    // Count unclaimed heads from the final ownership flags rather than
+    // subtracting during adoption: a head can be adopted by more than one
+    // ink-minting spot (chord completion copies pixels), and decrementing
+    // per adoption drove the counter below zero.
+    let unmatched_heads = heads_per_band
+        .iter()
+        .flatten()
+        .filter(|head| !head.matched)
+        .count();
     let mut heads: Vec<Head> = heads_per_band.into_iter().flatten().collect();
 
     // Pass 8: uniform measures. Every measure re-layouts to a width
@@ -2421,6 +2424,13 @@ pub fn build_strip_with(
     // map that moves the geometry, so ink, barlines, note spots,
     // scroll anchors, and detection pixels all stay in agreement.
     let width = if options.uniform_measures && !measures.is_empty() {
+        let strip_space = median(
+            &placements
+                .iter()
+                .map(|placement| placement.space)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_or(20.0);
         warp_uniform_measures(
             &mut canvas,
             &mut measures,
@@ -2428,6 +2438,7 @@ pub fn build_strip_with(
             &mut notes,
             &mut heads,
             &mut objects,
+            strip_space,
         )
     } else {
         canvas.width()
@@ -2548,6 +2559,16 @@ const WARP_MAX_GAP_STRETCH: f32 = 4.0;
 /// through the staff lines at every band seam after the warp, so they
 /// collapse to zero like every other adjacent box pair.
 const WARP_SEAM_GAP_MAX: f32 = 4.0;
+/// Minimum whitespace gap inside a measure, in staff spaces: dense
+/// measures compress their whitespace to fit the uniform cell, and a
+/// floor in pixels let engraving print noteheads a fraction of a space
+/// from the barline (the 548 s "measure lines cut off notes" report).
+/// Keeping at least 0.45 spaces of white between any two ink runs — a
+/// barline and a notehead included — makes collision impossible and
+/// lets the measure widen instead. A small absolute floor keeps the
+/// rule meaningful on low-resolution fixtures.
+const WARP_MIN_GAP_SPACES: f32 = 0.45;
+const WARP_MIN_GAP_FLOOR_PX: f32 = 4.0;
 
 /// Pixel average below which a column counts as printed ink in the
 /// warp's profile. The same threshold the head detector uses.
@@ -2569,6 +2590,7 @@ fn warp_uniform_measures(
     notes: &mut [Option<NoteSpot>],
     heads: &mut [Head],
     objects: &mut [InkObject],
+    space: f32,
 ) -> u32 {
     if measures.len() < 2 {
         return canvas.width();
@@ -2816,9 +2838,23 @@ fn warp_uniform_measures(
         };
         let mut old_at = x0;
         let mut new_at = cursor;
+        // Never collapse whitespace between ink runs to touching or
+        // cramped: dense measures whose rigid ink outruns the target
+        // cell set gap_scale to 0, which used to print barlines into
+        // the first notehead and notes against each other (the 548 s
+        // "measure lines cut off notes" report). Every whitespace run
+        // keeps at least 0.45 staff spaces (scaled to the source run so
+        // a one-pixel crack cannot balloon), so the measure widens
+        // instead of colliding.
+        let min_gap = (space * WARP_MIN_GAP_SPACES).max(WARP_MIN_GAP_FLOOR_PX);
         for (run, ink) in &runs {
             let run = *run * norm;
-            let new = if *ink { run } else { run * gap_scale };
+            let new = if *ink {
+                run
+            } else {
+                let floor = min_gap.min(run * WARP_MAX_GAP_STRETCH);
+                (run * gap_scale).max(floor)
+            };
             old_at += run;
             new_at += new;
             push_knot(&mut olds, &mut news, old_at, new_at);
@@ -3462,6 +3498,31 @@ fn snap_spot_to_ink(
 /// gather that passes the same shape gate there is the member's own
 /// head. Probes whose ink still sits on the mate are refused — the
 /// mate is already lit, and re-lighting it changes nothing.
+/// True when another ink-backed member of this chord sits on the same
+/// printed head as `index` (centres within a fraction of a staff space).
+fn note_duplicates_member(
+    notes: &[Option<NoteSpot>],
+    members: &[usize],
+    index: usize,
+    x: f32,
+    y: f32,
+    space: f32,
+) -> bool {
+    members.iter().any(|&other| {
+        if other == index {
+            return false;
+        }
+        let Some(other_spot) = notes[other].as_ref() else {
+            return false;
+        };
+        matches!(
+            other_spot.origin,
+            NoteSpotOrigin::HeadInk | NoteSpotOrigin::SnappedInk
+        ) && (other_spot.x - x).abs() <= space * 0.2
+            && (other_spot.y - y).abs() <= space * 0.2
+    })
+}
+
 fn probe_second_head(
     forced: SnappedSpot,
     mate_x: f32,
@@ -3473,7 +3534,8 @@ fn probe_second_head(
     // A gather already sitting at the member's predicted row is its
     // own head; the recentred centre makes that test honest.
     let at_members_row = !forced.pixels.is_empty()
-        && (forced.y - py).abs() <= space * 0.55;
+        && (forced.y - py).abs() <= space * 0.55
+        && (forced.y - py).abs() < (forced.y - mate_y).abs();
     if at_members_row {
         return forced;
     }
@@ -3831,9 +3893,22 @@ fn split_two_humps(pixels: &[(i32, i32)], space: f32) -> Option<(Vec<(i32, i32)>
     if top.is_empty() || bottom.is_empty() {
         return None;
     }
+    // Each half of a fused pair must be a full head, not a sliver:
+    // the stacked "2/4" time-signature counter splits into a head-sized
+    // top and a 0.5-space bottom sliver that still squeaks past the
+    // loose shape floor. Real fused chord heads are each ~1 space tall.
     let shapes_ok = [&top[..], &bottom[..]]
         .into_iter()
-        .all(|pixels| head_ink_shape_stats(pixels, space).passed);
+        .all(|pixels| {
+            let height = pixels
+                .iter()
+                .map(|&(_, y)| y)
+                .max()
+                .unwrap_or(0)
+                - pixels.iter().map(|&(_, y)| y).min().unwrap_or(0)
+                + 1;
+            height as f32 >= space * 0.7 && head_ink_shape_stats(pixels, space).passed
+        });
     if shapes_ok {
         Some((top, bottom))
     } else {
@@ -5497,8 +5572,16 @@ mod tests {
         let spot = kept.notes[0].as_ref().expect("note placed");
         let ctrl_spot = ctrl.notes[0].as_ref().expect("ctrl note placed");
         assert_eq!(spot.origin, NoteSpotOrigin::HeadInk);
-        assert_eq!(spot.x, ctrl_spot.x, "band 0's header shifts nothing");
-        assert_eq!(kept.width, ctrl.width);
+        // The minimum whitespace-gap floor adds up to one floor per
+        // gap the header's extra ink runs split; the header still must
+        // not shift the note by a whole space or balloon the strip.
+        assert!(
+            (spot.x - ctrl_spot.x).abs() <= 8.0,
+            "band 0's header barely shifts anything: {} vs {}",
+            spot.x,
+            ctrl_spot.x
+        );
+        assert!((kept.width as i32 - ctrl.width as i32).abs() <= 8);
 
         // The key accidental still prints (page 50, row 28 — clear
         // of the staff lines).
@@ -5707,6 +5790,93 @@ mod tests {
         assert!(
             dark_at(&warped, warped.measures[1].x0, 30.0),
             "the barline ink moved with the map"
+        );
+    }
+
+    #[test]
+    fn a_dense_measure_never_squeezes_whitespace_below_the_gap_rule() {
+        // Unity fixture: three measures with durations 4/2/4 and
+        // printed widths 300/100/100. Measure 0 is packed with ink bars
+        // separated by only 8 px whitespace and would normally compress
+        // those gaps toward the 200 px cell. Every whitespace gap must
+        // stay at least 0.45 staff spaces (9 px at space 20) — the rule
+        // that stops barlines/notes colliding (548 s defect).
+        let mut canvas = RgbaImage::from_pixel(620, 60, Rgba([255, 255, 255, 255]));
+        for i in 0..15 {
+            let x0 = 24 + i * 16;
+            for y in 10..20 {
+                for x in x0..(x0 + 8).min(320) {
+                    canvas.put_pixel(x as u32, y as u32, Rgba([20, 20, 20, 255]));
+                }
+            }
+        }
+        let measure = |id: u32, x0: f32, x1: f32, s0: f64, s1: f64| MeasureBox {
+            measure: id,
+            x0,
+            x1,
+            score_start: s0,
+            score_end: s1,
+            band: 0,
+        };
+        let mut measures = vec![
+            measure(0, 20.0, 320.0, 0.0, 4.0),
+            measure(1, 320.0, 420.0, 4.0, 6.0),
+            measure(2, 420.0, 520.0, 6.0, 10.0),
+        ];
+        let mut runs: Vec<MeasureRun> = Vec::new();
+        let mut notes: Vec<Option<NoteSpot>> = Vec::new();
+        let mut heads: Vec<Head> = Vec::new();
+        let mut objects: Vec<InkObject> = Vec::new();
+        let space = 20.0_f32;
+        let width = warp_uniform_measures(
+            &mut canvas,
+            &mut measures,
+            &mut runs,
+            &mut notes,
+            &mut heads,
+            &mut objects,
+            space,
+        );
+        assert!(width > 0);
+        let first = measures[0];
+        // Box start is the shared barline: expected 2*MARGIN? Warp kept
+        // first.x0 fixed and pinned to cursor; the measure widened past
+        // its 200 px wanted cell because gaps could not shrink below 9 px.
+        assert!(
+            first.x1 - first.x0 > 240.0,
+            "dense measure widens instead of squeezing: {}",
+            first.x1 - first.x0
+        );
+        assert_eq!(measures[1].x0, measures[0].x1, "boxes stay contiguous");
+        // Measure the whitespace runs between ink columns in the
+        // rendered first measure on an ink row.
+        let dark = |x: u32| -> bool {
+            let p = canvas.get_pixel(x, 15);
+            (u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])) / 3 < 220
+        };
+        let x_start = first.x0.ceil() as u32;
+        let x_end = first.x1.floor() as u32;
+        let mut gaps = Vec::new();
+        let mut x = x_start;
+        while x < x_end {
+            if dark(x) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < x_end && !dark(x) {
+                x += 1;
+            }
+            // Internal gaps only: edge padding is the box boundary.
+            if start > x_start && x < x_end {
+                gaps.push(x - start);
+            }
+        }
+        assert!(!gaps.is_empty(), "fixture has internal whitespace runs");
+        let min_gap = space * WARP_MIN_GAP_SPACES;
+        assert!(
+            gaps.iter().all(|&gap| gap as f32 >= min_gap - 1.5),
+            "every internal gap keeps ≥{min_gap}px: {gaps:?}"
         );
     }
 
@@ -6265,5 +6435,51 @@ mod tests {
         assert!(dark(71, 85), "the stem below the text survives");
         assert!(!dark(90, 45), "the text body is erased");
         assert!(!dark(200, 45), "the second word is erased");
+    }
+
+    #[test]
+    fn split_two_humps_keeps_full_heads_and_refuses_a_glyph_sliver() {
+        // A fused chord pair (two solid heads stacked 0.9 spaces apart)
+        // has a clear valley and each half is a full head, so it splits.
+        let space = 10.0_f32;
+        let mut pair: Vec<(i32, i32)> = Vec::new();
+        for (cy, rx, ry) in [(20.0_f32, 6.5_f32, 4.5_f32), (29.0, 6.5, 4.5)] {
+            for y in 0..40 {
+                for x in 0..20 {
+                    let dx = (x as f32 - cy * 0.0 - 10.0) / rx;
+                    let dy = (y as f32 - cy) / ry;
+                    if dx * dx + dy * dy <= 1.0 {
+                        pair.push((x, y));
+                    }
+                }
+            }
+        }
+        pair.sort_unstable();
+        pair.dedup();
+        let (top, bottom) = split_two_humps(&pair, space)
+            .expect("two full fused heads should split");
+        assert!(!top.is_empty() && !bottom.is_empty());
+        assert!(top.iter().all(|&(_, y)| y < bottom.iter().map(|&(_, y)| y).min().unwrap()));
+
+        // A time-signature "2/4" counter stack: the upper lobe is a full
+        // head but the lower lobe is a 0.6-space sliver — must be refused
+        // as one tall element, not split into a ghost pair.
+        let mut digit: Vec<(i32, i32)> = Vec::new();
+        for y in 0..40 {
+            for x in 0..20 {
+                let dx = (x as f32 - 10.0) / 6.0;
+                let dy1 = (y as f32 - 16.0) / 5.0;
+                let dy2 = (y as f32 - 27.0) / 2.9;
+                if dx * dx + dy1 * dy1 <= 1.0 || dx * dx + dy2 * dy2 <= 1.0 {
+                    digit.push((x, y));
+                }
+            }
+        }
+        digit.sort_unstable();
+        digit.dedup();
+        assert!(
+            split_two_humps(&digit, space).is_none(),
+            "a 0.6-space lower sliver must not pass as a second head"
+        );
     }
 }

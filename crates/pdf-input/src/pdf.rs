@@ -58,9 +58,19 @@ const NOTATION_FONTS: [&str; 12] = [
 
 /// Whether a PDF font is a music-notation font.
 pub fn is_notation_font(font: &str) -> bool {
+    let lower = font.to_ascii_lowercase();
+    // Finale ships its text faces with the same vendor prefix as its
+    // music faces ("FinaleLyrics", "FinaleText", "FinaleNumbers").
+    // "FinaleLyrics" matched the generic "Finale" entry and its round
+    // letter bowls ("o", "e", "m") passed the notehead glyph gate as
+    // hollow heads — lyrics light up as ghost notes. A text face is
+    // never a notation font however it is branded.
+    const TEXT_FACES: [&str; 6] = ["lyric", "text", "number", "script", "chord", "fret"];
+    if TEXT_FACES.iter().any(|tag| lower.contains(tag)) {
+        return false;
+    }
     NOTATION_FONTS.iter().any(|name| {
-        font.to_ascii_lowercase()
-            .contains(&name.to_ascii_lowercase())
+        lower.contains(&name.to_ascii_lowercase())
     })
 }
 
@@ -338,7 +348,16 @@ pub fn render_pages(
 
 #[cfg(test)]
 mod tests {
-    use super::find_title;
+    use super::{find_title, is_notation_font};
+
+    #[test]
+    fn notation_fonts_exclude_finale_text_faces() {
+        assert!(is_notation_font("AAAAAB+Maestro"));
+        assert!(is_notation_font("AAAAAB+FinaleMaestro"));
+        assert!(!is_notation_font("AAAAAC+FinaleLyrics"));
+        assert!(!is_notation_font("AAAAAD+FinaleText"));
+        assert!(!is_notation_font("TimesNewRoman"));
+    }
 
     #[test]
     fn a_large_title_line_is_found_and_smaller_lines_are_ignored() {

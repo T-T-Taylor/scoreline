@@ -58,6 +58,10 @@ pub struct ExportJob {
     /// preserved) and encode `ultrafast`/higher-CRF. `None` renders full
     /// quality — the settings loop's quick look-check is the only setter.
     pub preview: Option<(u32, u32)>,
+    /// Requested delivery frame size, px. `None` keeps the source size.
+    pub output_size: Option<(u32, u32)>,
+    /// Region of the source video to export, normalized 0.0–1.0.
+    pub crop: Option<Rect>,
 }
 
 impl Default for ExportJob {
@@ -77,6 +81,8 @@ impl Default for ExportJob {
             opacity: None,
             uniform_measures: true,
             preview: None,
+            output_size: None,
+            crop: None,
         }
     }
 }
@@ -256,6 +262,8 @@ pub fn run_job(
             None => scoreline_video_io::VideoEncoderOptions::default(),
         },
         decode_size: job.preview,
+        output_size: job.output_size,
+        crop: job.crop,
     };
     let stats = compose_video(&job.recording, &job.output, &aligned.timeline, params)?;
     on_progress(Progress::Composed {

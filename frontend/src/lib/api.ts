@@ -56,6 +56,9 @@ export interface Render {
   start_sec: number | null;
   end_sec: number | null;
   opacity: number | null;
+  output_width: number | null;
+  output_height: number | null;
+  crop_json: string | null;
   preview: boolean;
   status: RenderStatus;
   progress_json: string | null;
@@ -74,6 +77,11 @@ export interface RenderInput {
   end_sec?: number;
   band?: { x: number; y: number; width: number; height: number };
   opacity?: number;
+  /** Delivery frame dimensions in pixels; both go together. */
+  output_width?: number;
+  output_height?: number;
+  /** Normalized crop rectangle of the source video (0..1). */
+  crop?: { x: number; y: number; width: number; height: number };
   /** Quick low-res draft for look-checking; the server defaults a
    * windowless preview to the first 15 s. */
   preview?: boolean;

@@ -14,28 +14,22 @@
     describeProgress,
     describeRender,
     devLogin,
-    feedbackMarkdownUrl,
-    feedbackScreenshotUrl,
     formatBytes,
     getRender,
     ghlLoginUrl,
     isTerminal,
     listAssets,
-    listFeedback,
     listProjects,
     listRenders,
     logout,
     me,
     openRenderStream,
     outputUrl,
-    updateFeedbackStatus,
     uploadAsset,
     type Asset,
     type FeedbackKind,
     type FeedbackReport,
-    type FeedbackRow,
     type FeedbackScreenshot,
-    type FeedbackStatus,
     type Me,
     type Project,
     type Render,
@@ -82,7 +76,6 @@
     resumeAfter: boolean;
     screenshot: FeedbackScreenshot | null;
   }
-  let feedbackRows = $state<FeedbackRow[]>([]);
   let feedbackForm = $state<FeedbackFormState | null>(null);
   let feedbackBusy = $state(false);
   let feedbackNote = $state("");
@@ -111,7 +104,6 @@
     project = null;
     assets = [];
     renders = [];
-    feedbackRows = [];
     liveEvents = [];
     message = "";
     closeStream();
@@ -177,21 +169,18 @@
     view = "project";
     assets = [];
     renders = [];
-    feedbackRows = [];
     liveEvents = [];
     scoreAssetId = "";
     recordingAssetId = "";
     message = "";
     closeStream();
     try {
-      const [assetRows, renderRows, feedbackList] = await Promise.all([
+      const [assetRows, renderRows] = await Promise.all([
         listAssets(target.id),
         listRenders(target.id),
-        listFeedback(target.id),
       ]);
       assets = assetRows;
       renders = renderRows;
-      feedbackRows = feedbackList;
       const score = scores[0];
       const recording = recordings[0];
       if (score) scoreAssetId = score.id;
@@ -463,8 +452,7 @@
       ...(form.screenshot ? { screenshot: form.screenshot } : {}),
     };
     try {
-      const row = await createFeedback(report);
-      feedbackRows = [row, ...feedbackRows];
+      await createFeedback(report);
       feedbackNote = "Report filed — saved with its screenshot and diagnostics.";
       const resume = form.resumeAfter;
       feedbackForm = null;
@@ -473,15 +461,6 @@
       feedbackNote = error instanceof Error ? error.message : String(error);
     } finally {
       feedbackBusy = false;
-    }
-  }
-
-  async function setFeedbackStatus(row: FeedbackRow, status: FeedbackStatus) {
-    try {
-      const updated = await updateFeedbackStatus(row.id, status);
-      feedbackRows = feedbackRows.map((item) => (item.id === updated.id ? updated : item));
-    } catch (error) {
-      message = error instanceof Error ? error.message : String(error);
     }
   }
 
@@ -712,48 +691,6 @@
         {/if}
       </section>
 
-      <section class="card">
-        <h2>Feedback</h2>
-        <p class="hint">
-          Issues freeze the preview and capture its frame, playback time, render
-          settings and diagnostics. Feature requests use the same report shape,
-          so both land in the review queue together.
-        </p>
-        {#if feedbackRows.length === 0}
-          <p class="hint">Nothing filed for this project yet.</p>
-        {:else}
-          <ul class="feedback-list">
-            {#each feedbackRows as f (f.id)}
-              <li class="feedback-item">
-                <div class="feedback-head">
-                  <span class="badge {f.kind}">{f.kind === "issue" ? "issue" : "feature"}</span>
-                  <strong>{f.title}</strong>
-                  <span class="muted">{new Date(f.created_at).toLocaleString()}</span>
-                  <select
-                    value={f.status}
-                    onchange={(e: Event) =>
-                      void setFeedbackStatus(f, (e.target as HTMLSelectElement).value as FeedbackStatus)}
-                  >
-                    <option value="open">open</option>
-                    <option value="reviewed">reviewed</option>
-                    <option value="planned">planned</option>
-                    <option value="declined">declined</option>
-                    <option value="fixed">fixed</option>
-                  </select>
-                </div>
-                <p class="feedback-body">{f.description}</p>
-                <div class="feedback-links">
-                  <a href={feedbackMarkdownUrl(f.id)} target="_blank">report.md</a>
-                  {#if f.screenshot_key}
-                    <a href={feedbackScreenshotUrl(f.id)} target="_blank">screenshot</a>
-                  {/if}
-                  {#if f.render_id}<span class="muted">render {f.render_id.slice(0, 8)}</span>{/if}
-                </div>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      </section>
     </main>
   </div>
 

@@ -68,6 +68,11 @@ pub struct Render {
     pub start_sec: Option<f64>,
     pub end_sec: Option<f64>,
     pub opacity: Option<f64>,
+    /// Requested delivery frame dimensions, px (`NULL` keeps the source).
+    pub output_width: Option<i32>,
+    pub output_height: Option<i32>,
+    /// Normalized source-video crop rectangle as raw JSON (`Rect`).
+    pub crop_json: Option<String>,
     /// Quick low-res draft (`ultrafast` + downscaled source) for the
     /// settings loop — cheap to iterate on, not for delivery.
     pub preview: bool,
@@ -97,6 +102,12 @@ pub struct RenderInput {
     pub end_sec: Option<f64>,
     pub band: Option<serde_json::Value>,
     pub opacity: Option<f64>,
+    /// Requested delivery size in pixels; both fields go together.
+    pub output_width: Option<u32>,
+    pub output_height: Option<u32>,
+    /// Normalized region of the source video to export (x/y/width/height
+    /// in 0..=1). `None` keeps the whole source frame.
+    pub crop: Option<serde_json::Value>,
     /// Quick low-res draft for the settings loop; default full quality.
     #[serde(default)]
     pub preview: bool,

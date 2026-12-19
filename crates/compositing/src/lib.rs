@@ -43,6 +43,12 @@ pub enum CompositingError {
     #[error("invalid composition window {start}…{end} s: need 0 ≤ start ≤ end")]
     InvalidWindow { start: f64, end: f64 },
 
+    #[error("invalid output size {width}×{height}: dimensions must be 2–8192 px")]
+    InvalidOutputSize { width: u32, height: u32 },
+
+    #[error("invalid crop region x={x} y={y} w={width} h={height}: must be finite and inside 0–1")]
+    InvalidCrop { x: f32, y: f32, width: f32, height: f32 },
+
     #[error(
         "style `horizontal` needs a sheet layer — build one from the transcribed score and alignment (SheetLayer::build) and pass it in ComposeParams::sheet"
     )]

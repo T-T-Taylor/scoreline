@@ -520,6 +520,61 @@ pub(crate) fn components(
 /// must bracket the head centre within ±3 spaces — empty
 /// `staff_rows` skips the gate (tests, and callers without staff
 /// geometry).
+/// Whether a hollow candidate's local ink window really looks like a
+/// notehead ring rather than the counter of a time-signature digit or
+/// a letter: notehead-sized, mostly ring wall (low fill), with an open
+/// centre. Real half/whole heads measure ~1.3 spaces wide, ~1.2 tall,
+/// fill <= 0.41 and centre fill <= 0.43 on this book; a time-signature
+/// "4" fragment reads fill 0.57/centre 0.52 or is tiny (0.7 spaces).
+fn hollow_head_window_ok(pixels: &[(i32, i32)], space: f32) -> bool {
+    if pixels.is_empty() {
+        return false;
+    }
+    let (mut min_x, mut min_y, mut max_x, mut max_y) =
+        (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for &(x, y) in pixels {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let width = (max_x - min_x + 1) as f32;
+    let height = (max_y - min_y + 1) as f32;
+    if width < space * 0.95 || height < space * 0.70 {
+        return false;
+    }
+    let fill = pixels.len() as f32 / (width * height);
+    // A real ring carries substantial wall ink (measured 0.30–0.45 on
+    // this book). A thin curved slur/tie arc can enclose a hole whose
+    // bounding box fits the head scale but whose wall fill is only
+    // 0.18–0.23 — a starved crescent, not a notehead. Keep the floor
+    // below every real ring (lowest measured 0.299, false arcs 0.234).
+    if !(0.26..=0.86).contains(&fill) {
+        return false;
+    }
+    // A time signature's stacked digits ("2/4") can seal into one tall
+    // counter spanning both numerals: notehead-wide but ~1.2× taller
+    // than wide and far bulkier than a real ring (fill 0.52 vs a
+    // half note's 0.31–0.40; even a stem-fattened ring is taller than
+    // wide only at fill ≤ 0.4). Real rings are either wider than tall
+    // or thin-walled; a tall, chunky ring is a glyph stack, not a head.
+    if height > width * 1.1 && fill > 0.5 {
+        return false;
+    }
+    let box_w = max_x - min_x + 1;
+    let box_h = max_y - min_y + 1;
+    let cx0 = min_x + box_w / 4;
+    let cx1 = max_x - box_w / 4;
+    let cy0 = min_y + box_h / 4;
+    let cy1 = max_y - box_h / 4;
+    let centre_area = ((cx1 - cx0 + 1).max(1) * (cy1 - cy0 + 1).max(1)) as f32;
+    let centre_ink = pixels
+        .iter()
+        .filter(|&&(x, y)| x >= cx0 && x <= cx1 && y >= cy0 && y <= cy1)
+        .count() as f32;
+    centre_ink / centre_area <= 0.65
+}
+
 /// Detects heads in a band's masks: filled heads from erosion-core
 /// clusters, hollow heads from enclosed holes. Also returns every
 /// filled-head core a gate rejected, with the gate's name — the fusion
@@ -783,7 +838,12 @@ pub(crate) fn detect_heads_with_rejects(
         if window_too_tall(&ring) {
             continue;
         }
+        // Claim the object even when the ring gate rejects it: its
+        // filled cores are the same glyph, not noteheads.
         hollow_claimed[object_index as usize] = true;
+        if !hollow_head_window_ok(&ring, space) {
+            continue;
+        }
         heads.push(Head {
             object_index: object_index as usize,
             pixels: ring,
@@ -809,6 +869,21 @@ pub(crate) fn detect_heads_with_rejects(
 fn within_staff_band(cy: f32, space: f32, staff_rows: &[f32]) -> bool {
     if staff_rows.is_empty() {
         return true;
+    }
+    // Judge each staff on its own five lines. A grand staff's flattened
+    // row list spans from the treble's top line to the bass's bottom
+    // line, which would admit the inter-staff gap — where lyrics live.
+    // Their glyph counters (the bowls of "o"/"e"/"m") are notehead-sized
+    // holes and used to become ghost highlights on words.
+    if staff_rows.len() >= 5 && staff_rows.len() % 5 == 0 {
+        for chunk in staff_rows.chunks_exact(5) {
+            let top = chunk.iter().cloned().fold(f32::MAX, f32::min);
+            let bottom = chunk.iter().cloned().fold(f32::MIN, f32::max);
+            if cy >= top - space * 3.0 && cy <= bottom + space * 3.0 {
+                return true;
+            }
+        }
+        return false;
     }
     let top = staff_rows.iter().cloned().fold(f32::MAX, f32::min);
     let bottom = staff_rows.iter().cloned().fold(f32::MIN, f32::max);
@@ -1866,6 +1941,119 @@ mod tests {
             ungated.len(),
             1,
             "without staff rows the gate skips and the stroke is detected"
+        );
+    }
+
+    #[test]
+    fn hollow_window_gate_rejects_glyph_counters_but_keeps_notehead_rings() {
+        // The gate reads the local head window: a real half-note ring is
+        // head-sized with thin walls and an open centre; a time-signature
+        // counter is a chunky tall ring (fill 0.64), and a filled glyph
+        // fragment is solid (fill 1.0). Both are notehead-scale at the
+        // hole stage — only the window fill/shape separates them.
+        let space = 10.0_f32;
+        let mut ring = Vec::new();
+        for y in 0..12 {
+            for x in 0..13 {
+                let dx = x as f32 - 6.0;
+                let dy = y as f32 - 5.5;
+                if (dx / 6.2).powi(2) + (dy / 5.6).powi(2) <= 1.0
+                    && (dx / 3.8).powi(2) + (dy / 3.2).powi(2) > 1.0
+                {
+                    ring.push((x, y));
+                }
+            }
+        }
+        assert!(
+            hollow_head_window_ok(&ring, space),
+            "a real ring window passes"
+        );
+
+        // A time-signature digit's fused counter: taller than wide,
+        // wall fill 0.64 — must not light as a half note.
+        let mut digit_counter = Vec::new();
+        for y in 0..13 {
+            for x in 0..11 {
+                let dx = x as f32 - 5.0;
+                let dy = y as f32 - 6.0;
+                if (dx / 5.5).powi(2) + (dy / 6.5).powi(2) <= 1.0
+                    && (dx / 2.6).powi(2) + (dy / 3.1).powi(2) > 1.0
+                {
+                    digit_counter.push((x, y));
+                }
+            }
+        }
+        assert!(
+            !hollow_head_window_ok(&digit_counter, space),
+            "a tall chunky glyph counter is rejected"
+        );
+
+        let solid: Vec<(i32, i32)> = (0..11)
+            .flat_map(|y| (0..11).map(move |x| (x, y)))
+            .collect();
+        assert!(
+            !hollow_head_window_ok(&solid, space),
+            "a filled head-sized glyph fragment is not a ring"
+        );
+
+        // A thin slur/tie crescent: head-scale box, but only a sparse
+        // 2-pixel arc inside (wall fill 0.20). It is not a ring.
+        let mut crescent = Vec::new();
+        for x in 0..16 {
+            let y = ((x - 8) * (x - 8)) / 6;
+            crescent.push((x, 6 + y));
+            crescent.push((x, 7 + y));
+        }
+        assert!(
+            !hollow_head_window_ok(&crescent, space),
+            "a thin slur arc is rejected as a ring"
+        );
+
+        // Tiny counters fail the head-size floor even before shape.
+        let tiny = [(0, 0), (1, 0), (0, 1), (1, 1), (2, 2), (3, 2)];
+        assert!(!hollow_head_window_ok(&tiny, space));
+    }
+
+    #[test]
+    fn stacked_hollow_chord_heads_close_together_are_both_kept() {
+        // The medley's consecutive-second chord half notes print as two
+        // hollow rings within 0.85 spaces of each other in one fused
+        // object (a shared stem/overlapping walls). The pair-fragment
+        // rejection that dropped time-signature counters also dropped
+        // these real stacked heads, leaving their notes inkless. The
+        // window gate rejects glyph counters without discarding the pair.
+        let mut canvas = RgbaImage::from_pixel(240, 60, PAPER);
+        fill_ellipse(&mut canvas, 120.0, 25.0, 4.5, 2.8);
+        clear_ellipse(&mut canvas, 120.0, 25.0, 2.0, 1.0);
+        fill_ellipse(&mut canvas, 120.0, 31.0, 4.5, 2.8);
+        clear_ellipse(&mut canvas, 120.0, 31.0, 2.0, 1.0);
+        // Shared stem joins the two rings into one fused object.
+        fill_rect(&mut canvas, 124, 24, 125, 32);
+        let (_objects, heads) = extract_objects(
+            &canvas,
+            Region {
+                x: 0,
+                y: 0,
+                w: 240,
+                h: 60,
+            },
+            8.0,
+            &[],
+            32.0,
+        );
+        let hollows: Vec<_> = heads
+            .iter()
+            .filter(|h| h.kind == HeadKind::Hollow)
+            .collect();
+        assert_eq!(
+            hollows.len(),
+            2,
+            "both stacked hollow chord heads survive: {heads:?}"
+        );
+        assert!(
+            hollows.iter().any(|h| (h.cy - 25.0).abs() < 2.0)
+                && hollows.iter().any(|h| (h.cy - 31.0).abs() < 2.0),
+            "one head on each stacked pitch row: {hollows:?}"
         );
     }
 }

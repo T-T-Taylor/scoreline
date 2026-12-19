@@ -98,6 +98,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         opacity: cli.opacity,
         uniform_measures: cli.uniform_measures,
         preview: None,
+        output_size: None,
+        crop: None,
     };
     let stats = run_job(
         &job,

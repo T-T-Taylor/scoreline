@@ -20,7 +20,7 @@
 
 use std::path::Path;
 
-use scoreline_core::{AlignedTimeline, Color, RenderConfig, StyleType};
+use scoreline_core::{AlignedTimeline, Color, Rect, RenderConfig, StyleType};
 use scoreline_render::{falling_quads, Renderer, StyleContext};
 use scoreline_sheet::SheetLayer;
 use scoreline_video_io::{probe, VideoDecoder, VideoEncoder, VideoEncoderOptions};
@@ -52,6 +52,16 @@ pub struct ComposeParams {
     /// so draft renders do their compositing on small frames. `None`
     /// decodes at the source's resolution.
     pub decode_size: Option<(u32, u32)>,
+    /// Requested delivery frame size, px. `None` keeps the source
+    /// video's dimensions (or the decoder's draft dimensions when
+    /// `decode_size` is set). With a draft box, the requested output
+    /// is scaled down to fit it (aspect kept, even dimensions).
+    pub output_size: Option<(u32, u32)>,
+    /// Region of the source video to export, normalized 0.0–1.0
+    /// (x, y, width, height). The crop is scaled to fill the output
+    /// frame; the overlay is laid out in output-frame coordinates, so
+    /// sheet band regions are relative to the cropped/exports frame.
+    pub crop: Option<Rect>,
 }
 
 /// What one compositing run produced.
@@ -97,6 +107,43 @@ pub fn compose_video(
         }
         Some((start, end)) => return Err(CompositingError::InvalidWindow { start, end }),
     };
+    let validated_output = match params.output_size {
+        None => None,
+        Some((width, height)) if (2..=8192).contains(&width) && (2..=8192).contains(&height) => {
+            Some((width, height))
+        }
+        Some((width, height)) => {
+            return Err(CompositingError::InvalidOutputSize { width, height })
+        }
+    };
+    let crop = match params.crop {
+        None => None,
+        Some(rect) => {
+            let valid = rect.x.is_finite()
+                && rect.y.is_finite()
+                && rect.width.is_finite()
+                && rect.height.is_finite()
+                && rect.x >= -1e-5
+                && rect.y >= -1e-5
+                && rect.width > 0.0
+                && rect.height > 0.0
+                && rect.x + rect.width <= 1.0 + 1e-4
+                && rect.y + rect.height <= 1.0 + 1e-4;
+            if !valid {
+                return Err(CompositingError::InvalidCrop {
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: rect.height,
+                });
+            }
+            let x = rect.x.clamp(0.0, 1.0);
+            let y = rect.y.clamp(0.0, 1.0);
+            let width = rect.width.min(1.0 - x).max(1e-4);
+            let height = rect.height.min(1.0 - y).max(1e-4);
+            Some(Rect { x, y, width, height })
+        }
+    };
     let config = params.config;
     let sheet = match config.style {
         StyleType::Horizontal => Some(params.sheet.ok_or(CompositingError::SheetLayerMissing)?),
@@ -110,7 +157,22 @@ pub fn compose_video(
         Some(max_size) => VideoDecoder::open_scaled(source, max_size)?,
         None => VideoDecoder::open(source)?,
     };
-    let (width, height) = decoder.dimensions();
+    let (decoder_width, decoder_height) = decoder.dimensions();
+    // Delivery frame: explicit output size, downscaled into the draft
+    // decode box when previewing; otherwise source/decoder dimensions.
+    let (width, height) = match validated_output {
+        Some((requested_w, requested_h)) => match params.decode_size {
+            Some((max_w, max_h)) => {
+                let scale = (f64::from(max_w) / f64::from(requested_w))
+                    .min(f64::from(max_h) / f64::from(requested_h));
+                let w = ((f64::from(requested_w) * scale).ceil() as u32).max(2) & !1;
+                let h = ((f64::from(requested_h) * scale).ceil() as u32).max(2) & !1;
+                (w, h)
+            }
+            None => (requested_w & !1, requested_h & !1),
+        },
+        None => (decoder_width, decoder_height),
+    };
 
     // The GPU painter is only needed by the falling path, and created
     // before the output file so a missing adapter fails the call
@@ -159,7 +221,21 @@ pub fn compose_video(
             }
         }
 
-        let mut base = frame.pixels;
+        let needs_resample = crop.is_some()
+            || frame.width != width
+            || frame.height != height;
+        let mut base = if needs_resample {
+            crop_and_scale(
+                &frame.pixels,
+                frame.width,
+                frame.height,
+                crop.unwrap_or(Rect::default()),
+                width,
+                height,
+            )
+        } else {
+            frame.pixels
+        };
         if let Some(sheet) = &sheet {
             // Sheet-scroll: the band draws over the frame on the CPU —
             // paper over the video, ink highlighted as notes sound.
@@ -199,6 +275,76 @@ pub fn compose_video(
 
     encoder.finish()?;
     Ok(stats)
+}
+
+/// Crops a source RGBA frame to the normalized `crop` rectangle and
+/// scales it to the exact `out_w × out_h` output frame with bilinear
+/// sampling. The crop is clamped defensively; callers validate it.
+fn crop_and_scale(
+    source: &[u8],
+    src_w: u32,
+    src_h: u32,
+    crop: Rect,
+    out_w: u32,
+    out_h: u32,
+) -> Vec<u8> {
+    if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
+        return vec![0; (out_w as usize) * (out_h as usize) * 4];
+    }
+    if source.len() < src_w as usize * src_h as usize * 4 {
+        return vec![0; (out_w as usize) * (out_h as usize) * 4];
+    }
+    let cx0 = crop.x.clamp(0.0, 1.0) * src_w as f32;
+    let cy0 = crop.y.clamp(0.0, 1.0) * src_h as f32;
+    let cw = (crop.width.clamp(0.0, 1.0) * src_w as f32).max(1.0);
+    let ch = (crop.height.clamp(0.0, 1.0) * src_h as f32).max(1.0);
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let ow = out_w as usize;
+    let oh = out_h as usize;
+    // Precompute the horizontal tap table for the output columns.
+    let mut x0_table = Vec::with_capacity(ow);
+    let mut x1_table = Vec::with_capacity(ow);
+    let mut fx_table = Vec::with_capacity(ow);
+    for ox in 0..ow {
+        let u = (ox as f32 + 0.5) / ow as f32;
+        let sx = (cx0 + u * cw - 0.5).clamp(0.0, (sw - 1) as f32);
+        let x0 = sx.floor() as usize;
+        let x1 = (x0 + 1).min(sw - 1);
+        x0_table.push(x0);
+        x1_table.push(x1);
+        fx_table.push(sx - x0 as f32);
+    }
+    let mut out = vec![0u8; ow * oh * 4];
+    for oy in 0..oh {
+        let v = (oy as f32 + 0.5) / oh as f32;
+        let sy = (cy0 + v * ch - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = sy - y0 as f32;
+        let row0 = y0 * sw * 4;
+        let row1 = y1 * sw * 4;
+        let out_row = oy * ow * 4;
+        for ox in 0..ow {
+            let x0 = x0_table[ox];
+            let x1 = x1_table[ox];
+            let fx = fx_table[ox];
+            let i00 = row0 + x0 * 4;
+            let i01 = row0 + x1 * 4;
+            let i10 = row1 + x0 * 4;
+            let i11 = row1 + x1 * 4;
+            let dst = out_row + ox * 4;
+            for c in 0..4 {
+                let top = f32::from(source[i00 + c]) * (1.0 - fx)
+                    + f32::from(source[i01 + c]) * fx;
+                let bottom = f32::from(source[i10 + c]) * (1.0 - fx)
+                    + f32::from(source[i11 + c]) * fx;
+                let value = top * (1.0 - fy) + bottom * fy;
+                out[dst + c] = value.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -256,5 +402,73 @@ mod tests {
             matches!(result, Err(CompositingError::SheetLayerMissing)),
             "got {result:?}"
         );
+    }
+
+    #[test]
+    fn invalid_output_size_and_crop_are_rejected_before_any_io() {
+        let timeline = AlignedTimeline::new(vec![], 10.0, 44_100, vec![]);
+        for output_size in [Some((0, 1080)), Some((1920, 1)), Some((9000, 1080))] {
+            let params = ComposeParams {
+                output_size,
+                ..ComposeParams::default()
+            };
+            let result = compose_video(
+                "definitely-missing.mp4",
+                "also-missing.mp4",
+                &timeline,
+                params,
+            );
+            assert!(
+                matches!(result, Err(CompositingError::InvalidOutputSize { .. })),
+                "{output_size:?} must be rejected"
+            );
+        }
+        for crop in [
+            Rect::new(-0.1, 0.0, 0.5, 0.5),
+            Rect::new(0.8, 0.0, 0.5, 0.5),
+            Rect::new(0.0, 0.0, 0.0, 0.5),
+            Rect::new(f32::NAN, 0.0, 0.5, 0.5),
+        ] {
+            let params = ComposeParams {
+                crop: Some(crop),
+                ..ComposeParams::default()
+            };
+            let result = compose_video(
+                "definitely-missing.mp4",
+                "also-missing.mp4",
+                &timeline,
+                params,
+            );
+            assert!(
+                matches!(result, Err(CompositingError::InvalidCrop { .. })),
+                "{crop:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn crop_and_scale_maps_source_quadrants_to_output() {
+        // 4×4 source: left half red, right half blue. Crop the right
+        // half and scale it to 2×2: every output pixel must be blue.
+        let mut source = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let i = (y * 4 + x) * 4;
+                if x < 2 {
+                    source[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    source[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
+                }
+            }
+        }
+        let out = crop_and_scale(&source, 4, 4, Rect::new(0.5, 0.0, 0.5, 1.0), 2, 2);
+        assert_eq!(out.len(), 2 * 2 * 4);
+        for pixel in out.chunks_exact(4) {
+            assert_eq!(pixel, &[0, 0, 255, 255]);
+        }
+        // Full-frame scale to 2×2 keeps both halves.
+        let full = crop_and_scale(&source, 4, 4, Rect::default(), 2, 2);
+        assert_eq!(&full[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&full[4..8], &[0, 0, 255, 255]);
     }
 }

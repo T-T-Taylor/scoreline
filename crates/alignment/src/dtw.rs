@@ -1642,11 +1642,37 @@ fn refine_note_timing(
     let attacks = audio_attacks(audio_frames, energies, hop);
     let attack_knots = assign_onsets_to_attacks(aligned, audio_frames, energies, hop, &attacks);
     if attack_knots.len() >= 2 {
+        // Absolute targets of the proven knots: (score time, audio time).
+        let mut abs_knots: Vec<(f64, f64)> = attack_knots
+            .iter()
+            .filter_map(|&(score, delta)| {
+                aligned
+                    .iter()
+                    .find(|note| (note.score_start - score).abs() <= 1e-9)
+                    .map(|note| (score, note.audio_start + delta))
+            })
+            .collect();
+        abs_knots.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        abs_knots.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-9);
         let correction_at = correction_curve(attack_knots.clone());
+        // Near two proven attacks, the notated rhythm is the best
+        // guard for an unproven onset between them: raw-warp offsets
+        // are local (the DTW can compress a beat into the previous
+        // chord's sustain), while linearly interpolating the proven
+        // attack times keeps the skipped note in its true rhythmic
+        // slot. Over long unproven stretches keep the raw warp, whose
+        // global tempo/ritardando tracing is better than a straight
+        // line.
+        const ABS_INTERPOLATION_MAX_GAP_S: f64 = 4.0;
+        let mapped = |score: f64, original: f64| -> f64 {
+            absolute_attack_interpolation(score, &abs_knots, ABS_INTERPOLATION_MAX_GAP_S)
+                .unwrap_or_else(|| original + correction_at(score))
+        };
         for note in aligned.iter_mut() {
-            note.audio_start += correction_at(note.score_start);
-            note.audio_end =
-                (note.audio_end + correction_at(note.score_end)).max(note.audio_start + 0.05);
+            let start = mapped(note.score_start, note.audio_start);
+            let end = mapped(note.score_end, note.audio_end).max(start + 0.05);
+            note.audio_start = start;
+            note.audio_end = end;
         }
         let mut last_start = 0.0_f64;
         for &index in &order {
@@ -1656,7 +1682,14 @@ fn refine_note_timing(
             last_start = note.audio_start;
         }
         if !score_to_audio.is_empty() {
-            apply_correction_curve(score_to_audio, &attack_knots, hop);
+            let mut last_value = 0.0_f64;
+            for (frame, value) in score_to_audio.iter_mut().enumerate() {
+                let score = frame as f64 * hop;
+                let original = *value;
+                let mapped = mapped(score, original).max(last_value);
+                *value = mapped;
+                last_value = mapped;
+            }
         }
     }
 
@@ -2252,7 +2285,7 @@ fn competition_knots(
     /// onset from over a second away, which is how melody re-entries
     /// of a held chord's note got dragged back onto the chord.
     const SHIFT_STEP: usize = 4;
-    const SHIFT_REACH: i32 = 12;
+    const SHIFT_REACH: i32 = 16;
     /// No shift meaningfully beats the aligned placement → lock. Ties
     /// within a frame-step or two are the sustained-tone plateau, not
     /// evidence against the aligned time.
@@ -2700,12 +2733,13 @@ pub fn audio_attacks(audio_frames: &[[f32; 12]], energies: &[f32], hop: f64) -> 
     } else {
         0.0
     };
-    let energy_peaks = if has_energy {
+    let mut energy_peaks = if has_energy {
         coarse_attack_frames(energies, peak_energy)
     } else {
         Vec::new()
     };
-    let mut chroma_peaks = pick_flux_peaks(&chroma_flux(audio_frames), 0.0);
+    let base_flux = chroma_flux(audio_frames);
+    let mut chroma_peaks = pick_flux_peaks(&base_flux, 0.0);
     if has_energy && peak_energy > 0.0 {
         let logs: Vec<f64> = energies
             .iter()
@@ -2721,6 +2755,10 @@ pub fn audio_attacks(audio_frames: &[[f32; 12]], energies: &[f32], hop: f64) -> 
             let hi = (i + 2).min(rise.len() - 1);
             smooth[i] = rise[lo..=hi].iter().sum::<f64>() / (hi - lo + 1) as f64;
         }
+        // A gradual energy swell (a pedal/resonance bloom, a decaying
+        // chord's partials rebalancing) is not a strike. Energy peaks
+        // only count when the rise is reasonably sharp.
+        energy_peaks.retain(|&frame| smooth[frame] >= 0.06);
         let loud_floor = f64::from(peak_energy) * 0.02;
         let soft_floor = f64::from(peak_energy) * 0.004;
         chroma_peaks.retain(|&frame| {
@@ -2729,88 +2767,113 @@ pub fn audio_attacks(audio_frames: &[[f32; 12]], energies: &[f32], hop: f64) -> 
                 .copied()
                 .fold(0.0_f32, f32::max);
             let future = f64::from(future);
-            // A chroma-only peak must be a strike, not the changing
-            // balance of a decaying chord (one partial fading faster
-            // than another moves normalized chroma without any note
-            // being played). Two signatures pass: a real salience lift
-            // (even a soft note bumps energy slightly), or a new pitch
-            // class entering while the previous chord rings (a soft
-            // inner melody note played over a decaying sustain can keep
-            // total energy falling — the chord is dying — yet the new
-            // note appears in chroma). Differential decay alone does
-            // neither: no bin goes from absent to clearly present, and
-            // energy never rises.
             let before_energy = f64::from(energies[frame.saturating_sub(2)]);
             let after_energy = energies[frame..(frame + 5).min(energies.len())]
                 .iter()
                 .copied()
                 .fold(0.0_f32, f32::max);
             let energy_lift =
-                before_energy <= 0.0 || f64::from(after_energy) >= before_energy * 1.02;
-            let before_slice = (
-                frame.saturating_sub(8),
-                frame.saturating_sub(2).min(audio_frames.len()),
-            );
-            let after_slice = (
-                frame,
-                (frame + 6).min(audio_frames.len()),
-            );
-            let novelty = before_slice.0 < before_slice.1
-                && after_slice.0 < after_slice.1
+                before_energy <= 0.0 || f64::from(after_energy) >= before_energy * 1.12;
+            // Loud, clear attacks: real salience lift (or a sharp flux
+            // spike covering attacks whose energy is masked by a
+            // decaying voicing).
+            let loud_ok = future >= loud_floor
+                && (smooth[frame] >= 0.16
+                    || base_flux[frame] >= 0.30
+                    || (energy_lift && smooth[frame] >= 0.06));
+            if loud_ok {
+                return true;
+            }
+            if future < soft_floor {
+                return false;
+            }
+            // Soft/legato notes over a ringing chord: total energy can
+            // stay flat or even fall while a new pitch class clearly
+            // emerges. Require a sharp flux peak, a substantial new
+            // pitch-class level, AND a real rise in that class's
+            // absolute salience — so a partial fading faster than
+            // another (normalized share drifting up while its absolute
+            // energy falls) is not mistaken for a note.
+            base_flux[frame] >= 0.10
                 && (0..12).any(|k| {
-                    let before_max = audio_frames[before_slice.0..before_slice.1]
+                    let before_slice = frame.saturating_sub(8)..frame.saturating_sub(2).max(1);
+                    let after_slice = frame..(frame + 10).min(audio_frames.len());
+                    if before_slice.start >= before_slice.end
+                        || after_slice.start >= after_slice.end
+                    {
+                        return false;
+                    }
+                    let before_chroma = audio_frames[before_slice.clone()]
                         .iter()
                         .map(|fr| fr[k])
                         .fold(0.0_f32, f32::max);
-                    let after_max = audio_frames[after_slice.0..after_slice.1]
+                    let after_chroma = audio_frames[after_slice.clone()]
                         .iter()
                         .map(|fr| fr[k])
                         .fold(0.0_f32, f32::max);
-                    before_max < 0.12 && after_max >= 0.18
-                });
-            (energy_lift || novelty)
-                && (future >= loud_floor || (smooth[frame] >= 0.25 && future >= soft_floor))
-        });
-        // A strike's chroma flux oscillates over its transient for
-        // several hops, so the chroma detector emits a burst of local
-        // maxima around one attack. Once the energy detector has the
-        // strike, keep its sharper peak and drop chroma duplicates in
-        // its neighborhood; chroma-only peaks farther away still cover
-        // legato pitch changes with no salience spike.
-        const CHROMA_DEDUP_FRAMES: usize = 16;
-        chroma_peaks.retain(|&frame| {
-            let position = energy_peaks.partition_point(|&peak| peak <= frame);
-            let near = |other: usize| other.abs_diff(frame) <= CHROMA_DEDUP_FRAMES;
-            let before = position > 0 && near(energy_peaks[position - 1]);
-            let after = position < energy_peaks.len() && near(energy_peaks[position]);
-            !(before || after)
+                    let before_abs = audio_frames[before_slice]
+                        .iter()
+                        .zip(&energies[frame.saturating_sub(8)..frame.saturating_sub(2).max(1)])
+                        .map(|(fr, e)| f64::from(fr[k]) * f64::from(*e))
+                        .fold(0.0_f64, f64::max);
+                    let after_abs = audio_frames[after_slice]
+                        .iter()
+                        .zip(&energies[frame..(frame + 10).min(energies.len())])
+                        .map(|(fr, e)| f64::from(fr[k]) * f64::from(*e))
+                        .fold(0.0_f64, f64::max);
+                    after_chroma >= 0.30
+                        && after_chroma - before_chroma >= 0.18
+                        && after_abs >= before_abs * 1.35
+                })
         });
     }
-    // Union of two sorted frame lists, dropping a peak that sits inside
-    // the previous kept peak's ±2-frame smear (one attack picked by both
-    // detectors). Keeping the lists interleaved matters: an earlier
-    // chain(chroma, energy) put every energy peak after the last chroma
-    // peak, so the merge dropped most energy-only attacks and handed the
-    // stage-2 assignment an out-of-order attack list.
+    // Union of the two sorted frame lists, then merge each burst of
+    // near-simultaneous peaks (one strike's bass/upper hands, chroma
+    // transient, and energy transient can land 5–10 hops apart) into
+    // ONE attack, represented by the burst's sharpest flux frame.
+    // Without this a chord's fragments each pin a separate score
+    // onset in a dense run, cascading every later onset off its
+    // attack.
+    let mut union: Vec<usize> = chroma_peaks;
+    union.extend(energy_peaks);
+    union.sort_unstable();
+    union.dedup();
+    const ATTACK_CLUSTER_FRAMES: usize = 10;
     let mut merged_frames: Vec<usize> = Vec::new();
-    let (mut ci, mut ei) = (0_usize, 0_usize);
-    while ci < chroma_peaks.len() || ei < energy_peaks.len() {
-        let next = if ei >= energy_peaks.len()
-            || (ci < chroma_peaks.len() && chroma_peaks[ci] <= energy_peaks[ei])
-        {
-            let value = chroma_peaks[ci];
-            ci += 1;
-            value
-        } else {
-            let value = energy_peaks[ei];
-            ei += 1;
-            value
-        };
-        if merged_frames
-            .last()
-            .is_none_or(|&last: &usize| next - last > 2)
-        {
-            merged_frames.push(next);
+    if has_energy && peak_energy > 0.0 {
+        let mut cluster_start = 0_usize;
+        while cluster_start < union.len() {
+            let mut cluster_end = cluster_start + 1;
+            while cluster_end < union.len()
+                && union[cluster_end] - union[cluster_end - 1] <= ATTACK_CLUSTER_FRAMES
+            {
+                cluster_end += 1;
+            }
+            let cluster = &union[cluster_start..cluster_end];
+            let best = cluster
+                .iter()
+                .copied()
+                .max_by(|&a, &b| {
+                    base_flux[a]
+                        .partial_cmp(&base_flux[b])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| b.cmp(&a))
+                })
+                .unwrap_or(cluster[0]);
+            merged_frames.push(best);
+            cluster_start = cluster_end;
+        }
+    } else {
+        // Energy-free callers (synthetic fixtures) may carry periodic
+        // frame wobble whose flux peaks are not one strike's burst;
+        // keep the historical ±2-frame dedup there.
+        for next in union {
+            if merged_frames
+                .last()
+                .is_none_or(|&last: &usize| next - last > 2)
+            {
+                merged_frames.push(next);
+            }
         }
     }
     merged_frames
@@ -2907,11 +2970,15 @@ fn assign_onsets_to_attacks(
     /// nearest voiced attack among several.
     const RESCUE_DEVIATION_COST: f64 = 0.2;
     /// Per second of deviation from the current position: moving onto
-    /// the "wrong" nearby attack must cost more than staying.
-    const DEVIATION_COST: f64 = 1.5;
+    /// the "wrong" nearby attack must cost more than staying. Kept
+    /// gentle: the raw warp can lag a whole dense bar by half a second
+    /// (all its onsets shifted together), and a per-onset penalty large
+    /// enough to outvote the fit then skips every note in the bar
+    /// instead of sliding the bar onto its real attacks.
+    const DEVIATION_COST: f64 = 0.4;
     /// A match must beat skipping by this much presence fit (same
     /// scale as the stage-1 fit floor).
-    const MATCH_FLOOR: f64 = 0.24;
+    const MATCH_FLOOR: f64 = 0.15;
     /// An attack whose loudest pitch is not in this group is weaker
     /// evidence of the group's onset: the note's pitch may only be
     /// ringing from an earlier strike while another note is played.
@@ -2993,22 +3060,62 @@ fn assign_onsets_to_attacks(
     // foreign candidates down. Confidence weights each member's
     // vote; confidences are position-dependent estimates, so they
     // scale votes rather than gate them.
-    let presence_at = |group: usize, attack_frame: usize| -> f64 {
+    // How much this group's pitches actually RISE at the attack, not
+    // merely how loud they are afterward. A repeated melody note under
+    // a ringing chord must not be matched to an attack where only the
+    // chord's sustained pitch is audible: a single-note group with no
+    // rise for its own pitch class is penalized hard, while a chord
+    // still tolerates sustained members as long as one or more rise.
+    let onset_fit_at = |group: usize, attack_frame: usize, deviation: f64| -> f64 {
         let members = &groups[group].1;
-        let mut sum = 0.0;
-        let mut weight = 0.0;
+        let mut presence_sum = 0.0;
+        let mut evidence_sum = 0.0;
+        let mut weight_sum = 0.0;
         for &m in members {
             let pc = usize::from(aligned[m].pitch % 12);
             let presence = pc_presence(pc, attack_frame);
+            let before_lo = attack_frame.saturating_sub(10);
+            let before_hi = attack_frame.saturating_sub(2).max(before_lo);
+            let before = if before_lo < before_hi {
+                audio[before_lo..before_hi]
+                    .iter()
+                    .map(|frame| f64::from(frame[pc]))
+                    .fold(0.0_f64, f64::max)
+            } else {
+                0.0
+            };
+            let rise = (presence - before).max(0.0);
+            let evidence = (rise / 0.35).min(1.0);
             let w = f64::from(aligned[m].confidence).max(0.1);
-            sum += w * presence;
-            weight += w;
+            presence_sum += w * presence;
+            evidence_sum += w * evidence;
+            weight_sum += w;
         }
-        if weight > 0.0 {
-            sum / weight
+        if weight_sum <= 0.0 {
+            return 0.0;
+        }
+        let presence = presence_sum / weight_sum;
+        let evidence = evidence_sum / weight_sum;
+        // An attack sitting almost exactly where the raw warp already
+        // placed the onset is allowed to be carried by pitch presence
+        // alone (a repeated pitch under a sustained harmony still
+        // belongs there); moving the onset away from the warp needs
+        // onset evidence that this pitch actually rises at the attack.
+        if deviation <= 0.06 {
+            return presence;
+        }
+        let mut distinct: Vec<usize> = members
+            .iter()
+            .map(|&m| usize::from(aligned[m].pitch % 12))
+            .collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        let shape = if distinct.len() >= 2 {
+            0.75 + 0.25 * evidence
         } else {
-            0.0
-        }
+            0.10 + 0.90 * evidence
+        };
+        presence * shape
     };
 
     // Strongest sounding pitch class outside a group's own set over
@@ -3026,9 +3133,29 @@ fn assign_onsets_to_attacks(
             / count
     };
     let foreign_at = |pcs: &[usize], attack_frame: usize| -> f64 {
+        // Only a foreign pitch class that RISES across the attack is
+        // competing with this group for the strike. A loud chord still
+        // ringing from the previous beat (a sustained G over a moving
+        // bass line, a held accompaniment) is not a new foreign strike:
+        // counting its absolute loudness made the true chord under it
+        // score zero and skip, jumping over printed notes.
+        let before_lo = attack_frame.saturating_sub(10);
+        let before_hi = attack_frame.max(before_lo + 1);
         (0..12)
             .filter(|pc| !pcs.contains(pc))
-            .map(|pc| window_mean(pc, attack_frame))
+            .map(|pc| {
+                let after = window_mean(pc, attack_frame);
+                let before = if before_lo < before_hi && before_hi <= total {
+                    audio[before_lo..before_hi]
+                        .iter()
+                        .map(|frame| f64::from(frame[pc]))
+                        .sum::<f64>()
+                        / (before_hi - before_lo) as f64
+                } else {
+                    0.0
+                };
+                (after - before).max(0.0)
+            })
             .fold(0.0_f64, f64::max)
     };
 
@@ -3131,7 +3258,7 @@ fn assign_onsets_to_attacks(
                 continue;
             }
             voiced_in_reach = true;
-            let own = presence_at(g, af);
+            let own = onset_fit_at(g, af, dt.abs());
             let foreign = foreign_at(pcs, af);
             let own_mean = pcs
                 .iter()
@@ -3144,6 +3271,41 @@ fn assign_onsets_to_attacks(
             let dominance = (foreign - own_mean + FOREIGN_DOMINANCE_MARGIN).max(0.0);
             let fit = (own - FOREIGN_DOMINANCE_COST * dominance).max(0.0);
             matches.push((j, -fit + DEVIATION_COST * dt.abs()));
+        }
+        // No attack in reach voices every chord member. If that is
+        // because a printed member is simply absent from this
+        // recording (an arrangement omits/masks one chord tone), the
+        // chord must not skip while a later group steals the attack
+        // that its sounding member clearly occupies. Within the
+        // ordinary reach, accept an attack where the group's OWN
+        // sounding content is strong even though a member is
+        // missing — but only when NO fully-voiced attack exists in
+        // reach, so the tremolo/missing-member protection above
+        // still rejects a contaminated strike when the real chord
+        // attack is nearby.
+        if pcs.len() >= 2 && !voiced_in_reach {
+            for (j, &attack_t) in attacks.iter().enumerate() {
+                let dt = attack_t - start;
+                if dt.abs() > reach {
+                    continue;
+                }
+                let af = frame_of(attack_t);
+                let own = onset_fit_at(g, af, dt.abs());
+                if own < 0.30 {
+                    continue;
+                }
+                let foreign = foreign_at(pcs, af);
+                let own_mean = pcs
+                    .iter()
+                    .map(|&pc| window_mean(pc, af))
+                    .fold(0.0_f64, f64::max);
+                let dominance = (foreign - own_mean + FOREIGN_DOMINANCE_MARGIN).max(0.0);
+                let fit = (own - FOREIGN_DOMINANCE_COST * dominance).max(0.0);
+                if fit < MATCH_FLOOR {
+                    continue;
+                }
+                matches.push((j, -fit + DEVIATION_COST * dt.abs()));
+            }
         }
         // Nothing in the ordinary reach sounds every member: the
         // group's current position is provably silent for at least
@@ -3174,7 +3336,7 @@ fn assign_onsets_to_attacks(
                 if !voiced(af) {
                     continue;
                 }
-                let own = presence_at(g, af);
+                let own = onset_fit_at(g, af, dt.abs());
                 let foreign = foreign_at(pcs, af);
                 let own_mean = pcs
                     .iter()
@@ -3216,7 +3378,7 @@ fn assign_onsets_to_attacks(
                 if pcs.len() >= 2 && !voiced(af) {
                     continue;
                 }
-                let own = presence_at(g, af);
+                let own = onset_fit_at(g, af, dt.abs());
                 let foreign = foreign_at(pcs, af);
                 if own < CLEAN_RESCUE_FIT_FLOOR
                     || foreign > CLEAN_RESCUE_FOREIGN_MAX
@@ -3275,10 +3437,12 @@ fn assign_onsets_to_attacks(
 
     // Reconstruct: the last state is the cheapest over every ceiling
     // (states are prefix-minimum closed), walk back.
+    let mut decisions: Vec<Option<usize>> = vec![None; groups.len()];
     let mut knots: Vec<(f64, f64, f64)> = Vec::new();
     let mut k = a_count;
     for g in (0..groups.len()).rev() {
         let cell = back[g][k];
+        decisions[g] = cell.decision;
         if let Some(j) = cell.decision {
             let attack_t = attacks[j];
             let start = aligned[groups[g].1[0]].audio_start;
@@ -3302,6 +3466,80 @@ fn assign_onsets_to_attacks(
         }
         k = cell.prev_k;
     }
+    // Second chance for groups the voiced gate skipped: if an attack
+    // is still UNCLAIMED and lies rhythmically between the group's
+    // matched neighbors with real presence for the group's pitches,
+    // pin the group there. A printed chord member the performance
+    // masks or omits (a two-note chord with one member literally
+    // absent from the recording) used to leave its attack unclaimed
+    // and the whole chord riding interpolation, while the attack that
+    // actually carries its sounding member was thrown away. Claimed
+    // attacks are never stolen here, so the member-absence protection
+    // for a tremolo/other strike remains intact.
+    let mut claimed = vec![false; a_count];
+    for decision in &decisions {
+        if let Some(j) = decision {
+            claimed[*j] = true;
+        }
+    }
+    let mut assigned: Vec<(f64, f64)> = knots
+        .iter()
+        .map(|&(score, delta, pos)| (score, pos + delta))
+        .collect();
+    assigned.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    for g in 0..groups.len() {
+        if decisions[g].is_some() {
+            continue;
+        }
+        let score = groups[g].0;
+        let start = aligned[groups[g].1[0]].audio_start;
+        let prev_t = assigned
+            .iter()
+            .filter(|(s, _)| *s < score)
+            .map(|(_, t)| *t)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let next_t = assigned
+            .iter()
+            .filter(|(s, _)| *s > score)
+            .map(|(_, t)| *t)
+            .fold(f64::INFINITY, f64::min);
+        let pcs = &group_pcs[g];
+        let mut best: Option<(usize, f64)> = None;
+        for (j, &attack_t) in attacks.iter().enumerate() {
+            if claimed[j] || attack_t <= prev_t + 1e-6 || attack_t >= next_t - 1e-6 {
+                continue;
+            }
+            if (attack_t - start).abs() > reach {
+                continue;
+            }
+            let af = frame_of(attack_t);
+            let own = onset_fit_at(g, af, (attack_t - start).abs());
+            if own < 0.30 {
+                continue;
+            }
+            let foreign = foreign_at(pcs, af);
+            let own_mean = pcs
+                .iter()
+                .map(|&pc| window_mean(pc, af))
+                .fold(0.0_f64, f64::max);
+            let dominance = (foreign - own_mean + FOREIGN_DOMINANCE_MARGIN).max(0.0);
+            let fit = (own - FOREIGN_DOMINANCE_COST * dominance).max(0.0);
+            if fit < 0.25 {
+                continue;
+            }
+            let benefit = fit - DEVIATION_COST * (attack_t - start).abs();
+            if best.is_none_or(|(_, best_benefit)| benefit > best_benefit) {
+                best = Some((j, benefit));
+            }
+        }
+        if let Some((j, _)) = best {
+            let attack_t = attacks[j];
+            claimed[j] = true;
+            knots.push((score, attack_t - start, start));
+            assigned.push((score, attack_t));
+            assigned.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        }
+    }
     enforce_min_gaps(&mut knots);
     let mut knots: Vec<(f64, f64)> = knots
         .into_iter()
@@ -3312,8 +3550,7 @@ fn assign_onsets_to_attacks(
 }
 
 /// Proven knots must respect the score's own rhythm: consecutive
-/// knots may not compress below half their score gap — the same 2×
-/// local-tempo bound the slope-constrained warp enforces. Shift
+/// knots may not compress below a third of their score gap. Shift
 /// competition cannot see this per onset: a same-pitch re-attack's
 /// content plateau begins at the PREVIOUS chord's attack (the chord
 /// rings its pitch), so each round walks the onset backward onto that
@@ -3322,7 +3559,13 @@ fn assign_onsets_to_attacks(
 /// flat (playhead stalls, then jumps). Between syncpoints the
 /// notated rhythm is the ground truth every sync system falls back
 /// on; this is that fallback, applied wherever proven knots meet the
-/// curve. Knots are `(score_start, delta, current_pos)`: the delta is
+/// curve. The guard is deliberately looser than the warp's 2× slope
+/// cap: two knots here are distinct detected attacks, and a dotted
+/// figure can genuinely be played faster than 2× its notated local
+/// pace (the 833 s passage clamps a true 0.30 s gap against a 0.75 s
+/// score gap; half-gap pricing pushed the following strong attack
+/// 0.10 s late). One third still blocks collapses to a flat map.
+/// Knots are `(score_start, delta, current_pos)`: the delta is
 /// relative to the current position, so absolute targets are
 /// `current_pos + delta`.
 fn enforce_min_gaps(knots: &mut [(f64, f64, f64)]) {
@@ -3330,10 +3573,44 @@ fn enforce_min_gaps(knots: &mut [(f64, f64, f64)]) {
     for k in 1..knots.len() {
         let (score, delta, pos) = knots[k];
         let prev = knots[k - 1];
-        let min_pos = prev.2 + prev.1 + (score - prev.0) / 2.0;
+        let min_pos = prev.2 + prev.1 + (score - prev.0) / 3.0;
         if pos + delta < min_pos {
             knots[k].1 = delta + (min_pos - pos - delta);
         }
+    }
+}
+
+/// Absolute audio time for `score` linearly interpolated between the
+/// two proven attack knots that bracket it, when they are at most
+/// `max_gap` score seconds apart. Returns `None` outside the knots or
+/// across a long unproven stretch (where the raw warp's global tempo
+/// tracing is more trustworthy than a straight line).
+fn absolute_attack_interpolation(
+    score: f64,
+    abs_knots: &[(f64, f64)],
+    max_gap: f64,
+) -> Option<f64> {
+    if abs_knots.len() < 2 {
+        return None;
+    }
+    let first = abs_knots[0];
+    let last = *abs_knots.last().expect("at least two knots");
+    if (score - first.0).abs() <= 1e-9 {
+        return Some(first.1);
+    }
+    if (score - last.0).abs() <= 1e-9 {
+        return Some(last.1);
+    }
+    if score <= first.0 || score >= last.0 {
+        return None;
+    }
+    let upper = abs_knots.partition_point(|knot| knot.0 < score);
+    let (s0, t0) = abs_knots[upper - 1];
+    let (s1, t1) = abs_knots[upper];
+    if s1 - s0 <= max_gap {
+        Some(t0 + (t1 - t0) * (score - s0) / (s1 - s0))
+    } else {
+        None
     }
 }
 
@@ -3857,15 +4134,15 @@ mod tests {
     }
 
     #[test]
-    fn proven_knots_never_compress_below_half_the_score_gap() {
+    fn proven_knots_never_compress_below_a_third_of_the_score_gap() {
         // The measure-6 collapse: shift competition stacked three onsets
         // a beat apart onto one audio instant — a same-pitch re-attack's
         // content plateau begins at the previous chord's attack (the
         // chord rings its pitch), so every round walked the onsets
         // backward while their base fit "improved". The curve's knots
-        // must keep half the notated gap — the same 2× local-tempo cap
-        // the warp itself obeys — so the score→audio map can never go
-        // flat.
+        // must keep a third of the notated gap (loose enough for genuine
+        // fast dotted figures, tight enough that the score→audio map can
+        // never go flat).
         let mut knots = vec![
             (6.50, 1.97, 6.50),  // lands 8.47 (chord, locked)
             (7.50, -0.40, 8.91), // walked onto the chord: would land 8.51
@@ -3876,12 +4153,12 @@ mod tests {
         let at = |k: &(f64, f64, f64)| k.2 + k.1;
         assert!((at(&knots[0]) - 8.47).abs() < 1e-9, "first knot untouched");
         assert!(
-            at(&knots[1]) >= 8.47 + 0.5 - 1e-9,
-            "one-beat gap holds half its score distance: {}",
+            at(&knots[1]) >= 8.47 + 1.0 / 3.0 - 1e-9,
+            "one-beat gap holds a third of its score distance: {}",
             at(&knots[1])
         );
-        assert!(at(&knots[2]) >= at(&knots[1]) + 0.125 - 1e-9);
-        assert!(at(&knots[3]) >= at(&knots[2]) + 0.125 - 1e-9);
+        assert!(at(&knots[2]) >= at(&knots[1]) + 1.0 / 12.0 - 1e-9);
+        assert!(at(&knots[3]) >= at(&knots[2]) + 1.0 / 12.0 - 1e-9);
         // Sorted by score regardless of input order.
         assert!(knots.windows(2).all(|w| w[0].0 <= w[1].0));
     }
@@ -4665,6 +4942,178 @@ mod tests {
         assert!(
             (last.audio_end - chroma.audio_duration).abs() < 1e-6,
             "the final light owns the decay tail"
+        );
+    }
+
+    #[test]
+    fn skipped_onsets_interpolate_absolute_audio_between_close_knots() {
+        // Fractions of the notated beat between two proven attacks map
+        // linearly onto the recording's absolute times. A wide unproven
+        // gap (or a score point outside the knots) declines, leaving
+        // the caller on the raw warp's correction curve.
+        let knots = [(1.0_f64, 10.0_f64), (3.0, 14.0), (9.0, 30.0)];
+        assert_eq!(absolute_attack_interpolation(1.0, &knots, 4.0), Some(10.0));
+        assert!(
+            (absolute_attack_interpolation(2.0, &knots, 4.0).unwrap() - 12.0).abs() < 1e-9,
+            "midpoint of a close gap is absolute, not relative to the raw warp"
+        );
+        assert!(
+            (absolute_attack_interpolation(2.5, &knots, 4.0).unwrap() - 13.0).abs() < 1e-9
+        );
+        assert_eq!(absolute_attack_interpolation(3.0, &knots, 4.0), Some(14.0));
+        assert_eq!(
+            absolute_attack_interpolation(5.0, &knots, 4.0),
+            None,
+            "a 6 s unproven gap is too long to straight-line"
+        );
+        assert_eq!(absolute_attack_interpolation(0.5, &knots, 4.0), None);
+        assert_eq!(absolute_attack_interpolation(9.0, &knots, 4.0), Some(30.0));
+        assert_eq!(absolute_attack_interpolation(10.0, &knots, 4.0), None);
+        assert_eq!(
+            absolute_attack_interpolation(2.0, &[(1.0, 10.0)], 4.0),
+            None
+        );
+    }
+
+    #[test]
+    fn soft_note_over_a_ringing_chord_is_detected_as_an_attack() {
+        // A soft legato note (pitch class 6) enters over a flat-energy
+        // C major ring: total energy never rises, so the energy
+        // detector is silent, but the new pitch class clearly emerges
+        // and its absolute salience rises. The chroma path must keep
+        // this strike as an attack candidate.
+        const HOP: f64 = 0.01;
+        let total = 200_usize;
+        let mut frames = vec![[0.0_f32; 12]; total];
+        for f in 20..=160 {
+            frames[f][0] = 0.6;
+            frames[f][4] = 0.5;
+            frames[f][7] = 0.4;
+            if f >= 100 {
+                frames[f][6] = 0.32;
+            }
+        }
+        let energies = vec![1.0_f32; total];
+        let attacks = audio_attacks(&frames, &energies, HOP);
+        assert!(
+            attacks.iter().any(|&t| (t - 1.0).abs() < 0.05),
+            "soft F# over the C ring must register near 1.00 s: {attacks:?}"
+        );
+    }
+
+    #[test]
+    fn gradual_energy_swell_is_not_an_attack() {
+        // A slow resonance bloom has a log-energy peak in coarse flux
+        // but no strike: the smooth-rise gate drops it. Chroma is
+        // constant, so nothing else can manufacture an attack.
+        const HOP: f64 = 0.01;
+        let total = 200_usize;
+        let mut frames = vec![[0.0_f32; 12]; total];
+        for f in 0..total {
+            let mut frame = [0.0_f32; 12];
+            frame[0] = 1.0;
+            frames[f] = frame;
+        }
+        let mut energies = vec![1.0_f32; total];
+        for f in 0..40 {
+            energies[f] = 0.2;
+        }
+        // Linear dB ramp: +0.04 log units per frame for 60 frames, well
+        // under the 0.06 sharp-rise floor.
+        for f in 40..100 {
+            energies[f] = 0.2 * (0.04_f32 * (f - 39) as f32).exp();
+        }
+        for f in 100..total {
+            energies[f] = energies[99];
+        }
+        let attacks = audio_attacks(&frames, &energies, HOP);
+        assert!(
+            attacks.is_empty(),
+            "a gradual swell must produce no attack: {attacks:?}"
+        );
+    }
+
+    #[test]
+    fn fading_partial_drift_is_not_an_attack() {
+        // In a decaying chord the normalized share of a surviving
+        // partial rises as its neighbours fade faster, spiking chroma
+        // flux while the partial's ABSOLUTE salience falls. That is a
+        // decay wall, not a new note: the soft path requires the new
+        // pitch's absolute salience to rise by 1.35×.
+        const HOP: f64 = 0.01;
+        let total = 200_usize;
+        let mut frames = vec![[0.0_f32; 12]; total];
+        for f in 0..100 {
+            frames[f][0] = 0.9;
+            frames[f][1] = 0.1;
+        }
+        for f in 100..total {
+            frames[f][0] = 0.1;
+            frames[f][1] = 0.9;
+        }
+        let mut energies = vec![1.0_f32; total];
+        for f in 100..total {
+            energies[f] = 0.015;
+        }
+        let attacks = audio_attacks(&frames, &energies, HOP);
+        assert!(
+            !attacks.iter().any(|&t| (t - 1.0).abs() < 0.05),
+            "decay-wall share drift must not register as an attack: {attacks:?}"
+        );
+    }
+
+    #[test]
+    fn second_chance_rescues_an_unclaimed_attack_between_matched_knots() {
+        // Three groups: the outer two pin strongly; the middle single
+        // note sits 0.46 s before its true attack with only a soft
+        // re-attack rise on its already-ringing pitch. Its fit is under
+        // the ordinary match floor (skip wins), but the attack between
+        // its matched neighbors is unclaimed and voiced, so the second-
+        // chance pass pins it there.
+        const HOP: f64 = 0.01;
+        let total = 200_usize;
+        let mut frames = vec![[0.0_f32; 12]; total];
+        // Loud D attack at 0.50, then C rings in at 0.68 and D settles.
+        for f in 50..65 {
+            frames[f][2] = 1.0;
+        }
+        for f in 65..100 {
+            frames[f][0] = 0.89;
+            frames[f][2] = 0.456;
+        }
+        for f in 100..150 {
+            frames[f][0] = 0.98;
+            frames[f][2] = 0.199;
+        }
+        for f in 150..total {
+            frames[f][4] = 1.0;
+        }
+        let note = |pitch: u8, score: f64, audio: f64| AlignedNoteEvent {
+            pitch,
+            audio_start: audio,
+            audio_end: audio + 0.2,
+            score_start: score,
+            score_end: score + 0.2,
+            velocity: 90,
+            track: 0,
+            confidence: 1.0,
+        };
+        let aligned = vec![
+            note(62, 0.50, 0.50), // D, pinned at 0.50
+            note(62, 0.50, 0.50), // octave-doubled D member
+            note(60, 1.00, 0.54), // C, parked 0.46 s early
+            note(64, 1.50, 1.50), // E, pinned at 1.50
+        ];
+        let attacks = [0.50, 1.00, 1.50];
+        let knots = assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &attacks);
+        let target = knots
+            .iter()
+            .find(|(s, _)| (s - 1.00).abs() < 1e-9)
+            .map(|(_, delta)| 0.54 + delta)
+            .expect("middle note must be rescued onto the unclaimed attack");
+        assert!(
+            (target - 1.00).abs() < 0.02,
+            "unclaimed 1.00 attack should pin the skipped middle note: {target:.3}"
         );
     }
 

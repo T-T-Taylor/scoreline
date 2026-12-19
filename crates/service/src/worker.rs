@@ -63,6 +63,13 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
     };
     let theme = parse_optional::<Theme>(render.theme_json.as_deref())?;
     let band = parse_optional::<Rect>(render.band_json.as_deref())?;
+    let crop = parse_optional::<Rect>(render.crop_json.as_deref())?;
+    let output_size = match (render.output_width, render.output_height) {
+        (Some(width), Some(height)) if width >= 2 && height >= 2 => {
+            Some((width as u32, height as u32))
+        }
+        _ => None,
+    };
     let window = match (render.start_sec, render.end_sec) {
         (Some(start), Some(end)) => Some((start, end)),
         _ => None,
@@ -106,6 +113,8 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
         // ~480p decode + ultrafast encode — the settings loop's
         // look-check; OMR/alignment are identical to delivery.
         preview: render.preview.then_some((854, 480)),
+        output_size,
+        crop,
     };
 
     // Stream progress events into a drainer task that persists them and

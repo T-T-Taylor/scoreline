@@ -894,3 +894,143 @@ textarea {
   justify-content: flex-end;
   gap: 0.5rem;
 }
+
+
+/* ---- crop frame & clip selection ----------------------------------- */
+
+.crop-overlay {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.crop-box {
+  position: absolute;
+  border: 2px solid var(--accent-sky);
+  box-shadow: 0 0 0 9999px rgba(4, 6, 9, 0.58);
+  pointer-events: none;
+  box-sizing: border-box;
+}
+
+.crop-move {
+  position: absolute;
+  top: 0.3rem;
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: auto;
+  touch-action: none;
+  border: 1px solid rgba(11, 20, 16, 0.55);
+  border-radius: 999px;
+  padding: 0.12rem 0.5rem;
+  font-size: 0.68rem;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  color: #0b1410;
+  background: var(--accent-sky);
+  cursor: grab;
+}
+
+.crop-move:active {
+  cursor: grabbing;
+}
+
+.crop-handle {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  background: var(--accent-sky);
+  border: 1px solid #0b1410;
+  border-radius: 2px;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.crop-handle.nw { left: -7px; top: -7px; cursor: nwse-resize; }
+.crop-handle.ne { right: -7px; top: -7px; cursor: nesw-resize; }
+.crop-handle.sw { left: -7px; bottom: -7px; cursor: nesw-resize; }
+.crop-handle.se { right: -7px; bottom: -7px; cursor: nwse-resize; }
+
+.inline-field.compact {
+  min-width: 0;
+  flex: none;
+}
+
+.clip-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding-top: 0.7rem;
+}
+
+.clip-track {
+  position: relative;
+  height: 26px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid var(--panel-edge);
+  cursor: pointer;
+  overflow: hidden;
+  touch-action: none;
+}
+
+.clip-selected {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(93, 211, 158, 0.22);
+  border-left: 2px solid var(--accent-mint);
+  border-right: 2px solid var(--accent-mint);
+  box-sizing: border-box;
+  cursor: grab;
+  touch-action: none;
+  min-width: 4px;
+}
+
+.clip-selected.full {
+  background: rgba(93, 211, 158, 0.10);
+  cursor: default;
+}
+
+.clip-selected:active {
+  cursor: grabbing;
+}
+
+.clip-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 10px;
+  background: var(--accent-mint);
+  border: 1px solid #0b1410;
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.clip-handle.start { left: -2px; border-radius: 4px 0 0 4px; }
+.clip-handle.end { right: -2px; border-radius: 0 4px 4px 0; }
+
+.clip-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: #fff;
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.7);
+  pointer-events: none;
+}
+
+.clip-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.clip-hint {
+  font-size: 0.75rem;
+  margin-left: auto;
+}

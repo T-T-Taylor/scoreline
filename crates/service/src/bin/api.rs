@@ -553,10 +553,49 @@ async fn create_render(
             ));
         }
     }
-    // Validate the overrides parse to real theme/band types rather than
-    // storing user-supplied JSON the worker would choke on later.
+    if body.output_width.is_some() != body.output_height.is_some() {
+        return Err(ApiError::BadRequest(
+            "output_width and output_height go together".into(),
+        ));
+    }
+    if let (Some(width), Some(height)) = (body.output_width, body.output_height) {
+        if !(2..=8192).contains(&width) || !(2..=8192).contains(&height) {
+            return Err(ApiError::BadRequest(
+                "output_width and output_height must be between 2 and 8192 px".into(),
+            ));
+        }
+    }
+    // Validate the overrides parse to real theme/band/crop types rather
+    // than storing user-supplied JSON the worker would choke on later.
     let theme_json = validate_override::<Theme>(body.theme, "theme")?;
     let band_json = validate_override::<scoreline_core::Rect>(body.band, "band")?;
+    let crop_json = match body.crop {
+        None => None,
+        Some(value) => {
+            let rect: scoreline_core::Rect = serde_json::from_value(value)
+                .map_err(|error| ApiError::BadRequest(format!("crop: {error}")))?;
+            let valid = rect.x.is_finite()
+                && rect.y.is_finite()
+                && rect.width.is_finite()
+                && rect.height.is_finite()
+                && rect.x >= -1e-5
+                && rect.y >= -1e-5
+                && rect.width > 0.0
+                && rect.height > 0.0
+                && rect.x + rect.width <= 1.0 + 1e-4
+                && rect.y + rect.height <= 1.0 + 1e-4;
+            if !valid {
+                return Err(ApiError::BadRequest(
+                    "crop must be a normalized rectangle inside 0..1 with positive width and height"
+                        .into(),
+                ));
+            }
+            Some(
+                serde_json::to_string(&rect)
+                    .map_err(|error| ApiError::Internal(format!("serializing crop: {error}")))?,
+            )
+        }
+    };
 
     // Previews default to the first 15 s when the caller gave no window —
     // the point is a fast look-check, not the whole song.
@@ -570,8 +609,9 @@ async fn create_render(
     let row = sqlx::query_as::<_, Render>(
         "INSERT INTO renders
             (id, tenant_id, project_id, score_asset_id, recording_asset_id, style,
-             theme_json, band_json, start_sec, end_sec, opacity, preview)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             theme_json, band_json, start_sec, end_sec, opacity, output_width,
+             output_height, crop_json, preview)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
          RETURNING *",
     )
     .bind(uuid::Uuid::new_v4().to_string())
@@ -585,6 +625,9 @@ async fn create_render(
     .bind(start_sec)
     .bind(end_sec)
     .bind(body.opacity)
+    .bind(body.output_width.map(|value| value as i32))
+    .bind(body.output_height.map(|value| value as i32))
+    .bind(crop_json)
     .bind(body.preview)
     .fetch_one(&state.db)
     .await?;

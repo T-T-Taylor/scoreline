@@ -47,7 +47,15 @@
 
   type Style = "sheet" | "falling";
   type BandHandle = "nw" | "ne" | "sw" | "se" | "n" | "e" | "s" | "w";
+  type CropHandle = "nw" | "ne" | "sw" | "se";
+  type OutputPreset = "original" | "16:9" | "9:16" | "1:1" | "4:5" | "custom";
   interface Band {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }
+  interface ViewRect {
     x: number;
     y: number;
     width: number;
@@ -84,6 +92,15 @@
   const LOOKAHEAD_SECONDS = 3.4;
   const ACTIVE_GLOW = 0.35;
   const BAND_HANDLES: BandHandle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
+  const CROP_HANDLES: CropHandle[] = ["nw", "ne", "sw", "se"];
+  const OUTPUT_PRESETS: { value: OutputPreset; label: string }[] = [
+    { value: "original", label: "Original (source size)" },
+    { value: "16:9", label: "16:9 — 1920×1080 (landscape)" },
+    { value: "9:16", label: "9:16 — 1080×1920 (Shorts / vertical)" },
+    { value: "1:1", label: "1:1 — 1080×1080 (square)" },
+    { value: "4:5", label: "4:5 — 1080×1350 (portrait post)" },
+    { value: "custom", label: "Custom size…" },
+  ];
 
   function defaultTheme(): ThemeState {
     return {
@@ -122,8 +139,13 @@
   let lineColor = $state("#55555F");
   let band = $state<Band>({ x: 0, y: 0, width: 1, height: 0.45 });
   let opacity = $state(1);
+  let outputPreset = $state<OutputPreset>("original");
+  let customWidth = $state(1920);
+  let customHeight = $state(1080);
+  let crop = $state<Band>({ x: 0, y: 0, width: 1, height: 1 });
   let startSec = $state("");
   let endSec = $state("");
+  let clipTrackEl = $state<HTMLDivElement | null>(null);
   let exporting = $state<"full" | "preview" | null>(null);
   let editorError = $state("");
   let exportNote = $state("");
@@ -142,6 +164,51 @@
     return bundle?.audio_duration ?? 0;
   });
   const bandView = $derived(effectiveBand());
+  const outputSize = $derived.by((): [number, number] | null => {
+    switch (outputPreset) {
+      case "original":
+        return null;
+      case "16:9":
+        return [1920, 1080];
+      case "9:16":
+        return [1080, 1920];
+      case "1:1":
+        return [1080, 1080];
+      case "4:5":
+        return [1080, 1350];
+      case "custom":
+        return [evenDim(customWidth), evenDim(customHeight)];
+    }
+  });
+  const outputAspect = $derived.by(() => {
+    const size = outputSize;
+    return size ? size[0] / size[1] : videoAspect;
+  });
+  const cropActive = $derived(outputSize !== null);
+  const cropView = $derived(effectiveCrop());
+  const cropOverlayView = $derived(
+    cropActive ? cropView : { x: 0, y: 0, width: 1, height: 1 },
+  );
+  const bandOverlayStyle = $derived.by(() => {
+    const view = cropOverlayView;
+    const b = bandView;
+    return `left:${(view.x + b.x * view.width) * 100}%; top:${(view.y + b.y * view.height) * 100}%; width:${b.width * view.width * 100}%; height:${b.height * view.height * 100}%;`;
+  });
+  const parsedStart = $derived(parseOptionalSeconds(startSec));
+  const parsedEnd = $derived(parseOptionalSeconds(endSec));
+  const clipRange = $derived.by(() => {
+    const d = duration;
+    if (!(d > 0)) return { start: 0, end: 0, duration: 0, active: false };
+    const hasStart = typeof parsedStart === "number";
+    const hasEnd = typeof parsedEnd === "number";
+    if (!hasStart && !hasEnd) {
+      return { start: 0, end: d, duration: d, active: false };
+    }
+    const s = hasStart ? clamp(parsedStart as number, 0, d) : 0;
+    const e = hasEnd ? clamp(parsedEnd as number, 0, d) : d;
+    if (!(e > s)) return { start: 0, end: d, duration: d, active: false };
+    return { start: s, end: e, duration: d, active: true };
+  });
   const trackIds = $derived.by(() => {
     if (!bundle) return [0];
     const tracks = new Set<number>();
@@ -184,6 +251,24 @@
 
   function round4(value: number): number {
     return Math.round(value * 10000) / 10000;
+  }
+
+  function roundClip(value: number): number {
+    return Math.round(value * 100) / 100;
+  }
+
+  function evenDim(value: number): number {
+    const base = Number.isFinite(value) ? value : 1920;
+    return clamp(Math.round(base / 2) * 2, 2, 8192);
+  }
+
+  function formatClipTime(seconds: number): string {
+    if (!Number.isFinite(seconds) || seconds < 0) return "0:00.0";
+    const tenths = Math.round(seconds * 10);
+    const total = Math.floor(tenths / 10);
+    const minutes = Math.floor(total / 60);
+    const sec = total % 60;
+    return `${minutes}:${sec.toString().padStart(2, "0")}.${tenths % 10}`;
   }
 
   function smoothstep(t: number): number {
@@ -249,6 +334,105 @@
     const x = clamp(Number.isFinite(band.x) ? band.x : 0, 0, 1 - width);
     const y = clamp(Number.isFinite(band.y) ? band.y : 0, 0, 1 - height);
     return { x, y, width, height };
+  }
+
+  function effectiveCrop(): Band {
+    const rawWidth = Number.isFinite(crop.width) ? crop.width : 1;
+    const rawHeight = Number.isFinite(crop.height) ? crop.height : 1;
+    const width = clamp(rawWidth, 0.02, 1);
+    const height = clamp(rawHeight, 0.02, 1);
+    const x = clamp(Number.isFinite(crop.x) ? crop.x : 0, 0, 1 - width);
+    const y = clamp(Number.isFinite(crop.y) ? crop.y : 0, 0, 1 - height);
+    return { x, y, width, height };
+  }
+
+  function cropNormRatio(): number {
+    return Math.max(0.01, outputAspect / Math.max(videoAspect, 0.01));
+  }
+
+  function defaultCropFor(aspect: number): Band {
+    const ratio = Math.max(0.01, aspect / Math.max(videoAspect, 0.01));
+    if (ratio >= 1) {
+      const height = 1 / ratio;
+      return { x: 0, y: round4((1 - height) / 2), width: 1, height: round4(height) };
+    }
+    return { x: round4((1 - ratio) / 2), y: 0, width: round4(ratio), height: 1 };
+  }
+
+  let lastCropAspectKey = "";
+  $effect(() => {
+    const size = outputSize;
+    const key = size ? `${outputAspect.toFixed(6)}:${videoAspect.toFixed(6)}` : "";
+    if (key === lastCropAspectKey) return;
+    lastCropAspectKey = key;
+    crop = size ? defaultCropFor(outputAspect) : { x: 0, y: 0, width: 1, height: 1 };
+  });
+
+  function selectOutputPreset(event: Event) {
+    outputPreset = (event.currentTarget as HTMLSelectElement).value as OutputPreset;
+  }
+
+  function commitCustomSize(field: "width" | "height", event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const value = Number(input.value);
+    if (!Number.isFinite(value)) {
+      input.value = String(field === "width" ? customWidth : customHeight);
+      return;
+    }
+    const even = evenDim(value);
+    if (field === "width") customWidth = even;
+    else customHeight = even;
+    input.value = String(even);
+  }
+
+  function resetCrop() {
+    crop = defaultCropFor(outputAspect);
+  }
+
+  function commitCropField(field: keyof Band, event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const value = Number(input.value);
+    if (!Number.isFinite(value)) {
+      input.value = String(round4(effectiveCrop()[field]));
+      return;
+    }
+    const ratio = cropNormRatio();
+    const next = { ...effectiveCrop() };
+    if (field === "x") {
+      next.x = clamp(value, 0, 1 - next.width);
+    } else if (field === "y") {
+      next.y = clamp(value, 0, 1 - next.height);
+    } else if (field === "width") {
+      const minH = 0.05;
+      const minW = Math.min(1, Math.max(0.05, minH * ratio));
+      let width = clamp(value, Math.min(minW, next.width), 1);
+      let height = width / ratio;
+      if (height > 1) {
+        height = 1;
+        width = ratio;
+      }
+      next.width = width;
+      next.height = height;
+    } else {
+      const minH = 0.05;
+      let height = clamp(value, Math.min(minH, next.height), 1);
+      let width = height * ratio;
+      if (width > 1) {
+        width = 1;
+        height = 1 / ratio;
+      }
+      next.width = width;
+      next.height = height;
+    }
+    next.x = clamp(next.x, 0, Math.max(0, 1 - next.width));
+    next.y = clamp(next.y, 0, Math.max(0, 1 - next.height));
+    crop = {
+      x: round4(next.x),
+      y: round4(next.y),
+      width: round4(next.width),
+      height: round4(next.height),
+    };
+    input.value = String(round4(effectiveCrop()[field]));
   }
 
   function commitBandField(field: keyof Band, event: Event) {
@@ -858,6 +1042,13 @@
       band.y,
       band.width,
       band.height,
+      crop.x,
+      crop.y,
+      crop.width,
+      crop.height,
+      outputPreset,
+      customWidth,
+      customHeight,
       theme.active_color,
       theme.grid_color,
       theme.paper_color,
@@ -1047,6 +1238,16 @@
     ctx.restore();
   }
 
+  function outputView(width: number, height: number): ViewRect {
+    if (!cropActive) return { x: 0, y: 0, width, height };
+    const c = effectiveCrop();
+    const x = Math.max(0, Math.min(width - 1, Math.round(c.x * width)));
+    const y = Math.max(0, Math.min(height - 1, Math.round(c.y * height)));
+    const w = Math.max(1, Math.min(width - x, Math.round(c.width * width)));
+    const h = Math.max(1, Math.min(height - y, Math.round(c.height * height)));
+    return { x, y, width: w, height: h };
+  }
+
   function drawFrame() {
     const canvas = canvasEl;
     if (!canvas) return;
@@ -1064,12 +1265,22 @@
     const video = videoEl;
     const now =
       video && Number.isFinite(video.currentTime) ? video.currentTime : currentTime;
+    const view = outputView(width, height);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(view.x, view.y, view.width, view.height);
+    ctx.clip();
     if (style === "sheet") {
-      if (!inkImage || !lineImage) return;
-      drawSheet(ctx, width, height, now, current.sheet, inkImage, lineImage);
+      if (!inkImage || !lineImage) {
+        ctx.restore();
+        return;
+      }
+      drawSheet(ctx, width, height, now, current.sheet, inkImage, lineImage, view);
     } else {
-      drawFalling(ctx, width, height, now, current);
+      ctx.translate(view.x, view.y);
+      drawFalling(ctx, view.width, view.height, now, current);
     }
+    ctx.restore();
   }
 
   function drawSheet(
@@ -1080,12 +1291,25 @@
     sheet: PreviewBundle["sheet"],
     ink: HTMLImageElement,
     line: HTMLImageElement,
+    view: ViewRect = { x: 0, y: 0, width, height },
   ) {
     const region = effectiveBand();
-    const bx = Math.max(0, Math.min(width - 1, Math.round(region.x * width)));
-    const by = Math.max(0, Math.min(height - 1, Math.round(region.y * height)));
-    const bw = Math.max(1, Math.min(width - bx, Math.round(region.width * width)));
-    const bh = Math.max(1, Math.min(height - by, Math.round(region.height * height)));
+    const bx = Math.max(
+      view.x,
+      Math.min(view.x + view.width - 1, Math.round(view.x + region.x * view.width)),
+    );
+    const by = Math.max(
+      view.y,
+      Math.min(view.y + view.height - 1, Math.round(view.y + region.y * view.height)),
+    );
+    const bw = Math.max(
+      1,
+      Math.min(view.x + view.width - bx, Math.round(region.width * view.width)),
+    );
+    const bh = Math.max(
+      1,
+      Math.min(view.y + view.height - by, Math.round(region.height * view.height)),
+    );
     const stripW = sheet.strip_width;
     const stripH = sheet.strip_height;
     if (stripW <= 0 || stripH <= 0) return;
@@ -1105,7 +1329,7 @@
       bctx.fillRect(0, 0, bw, bh);
     }
     const smoke = clamp(theme.smoke, 0, 1);
-    const noiseReady = smoke > 0 ? ensureNoiseField(width, height) : true;
+    const noiseReady = smoke > 0 ? ensureNoiseField(view.width, view.height) : true;
     const smokeAmount = noiseReady ? smoke : 0;
     if (
       smokeAmount > 0 &&
@@ -1191,7 +1415,17 @@
 
     const fade = clamp(theme.edge_fade, 0, 0.45);
     if (fade > 0 || smokeAmount > 0) {
-      applyWeightMask(bctx, bw, bh, bx, by, width, height, smokeAmount, fade);
+      applyWeightMask(
+        bctx,
+        bw,
+        bh,
+        bx - view.x,
+        by - view.y,
+        view.width,
+        view.height,
+        smokeAmount,
+        fade,
+      );
     }
 
     const bandOpacity = clamp(opacity, 0, 1);
@@ -1282,6 +1516,9 @@
     const startX = event.clientX;
     const startY = event.clientY;
     const startBand = { ...effectiveBand() };
+    const view = cropActive
+      ? effectiveCrop()
+      : { x: 0, y: 0, width: 1, height: 1 };
     try {
       target.setPointerCapture(pointerId);
     } catch {
@@ -1289,8 +1526,10 @@
     }
     const onMove = (moveEvent: PointerEvent) => {
       if (moveEvent.pointerId !== pointerId) return;
-      const dx = (moveEvent.clientX - startX) / rect.width;
-      const dy = (moveEvent.clientY - startY) / rect.height;
+      const dx =
+        (moveEvent.clientX - startX) / rect.width / Math.max(view.width, 0.01);
+      const dy =
+        (moveEvent.clientY - startY) / rect.height / Math.max(view.height, 0.01);
       const min = 0.02;
       let { x, y, width, height } = startBand;
       if (mode === "move") {
@@ -1338,6 +1577,230 @@
     lineColor = "#55555F";
     opacity = 1;
     resetBand();
+  }
+
+  // ---- crop frame dragging --------------------------------------------
+
+  function startCropMove(event: PointerEvent) {
+    event.preventDefault();
+    event.stopPropagation();
+    const frame = frameEl;
+    if (!frame) return;
+    const rect = frame.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const target = event.currentTarget as HTMLElement;
+    const pointerId = event.pointerId;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const startCrop = { ...effectiveCrop() };
+    try {
+      target.setPointerCapture(pointerId);
+    } catch {
+      /* ignore */
+    }
+    const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== pointerId) return;
+      const dx = (moveEvent.clientX - startX) / rect.width;
+      const dy = (moveEvent.clientY - startY) / rect.height;
+      crop = {
+        x: round4(clamp(startCrop.x + dx, 0, 1 - startCrop.width)),
+        y: round4(clamp(startCrop.y + dy, 0, 1 - startCrop.height)),
+        width: startCrop.width,
+        height: startCrop.height,
+      };
+    };
+    const onUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== pointerId) return;
+      target.removeEventListener("pointermove", onMove);
+      target.removeEventListener("pointerup", onUp);
+      target.removeEventListener("pointercancel", onUp);
+      try {
+        target.releasePointerCapture(pointerId);
+      } catch {
+        /* ignore */
+      }
+    };
+    target.addEventListener("pointermove", onMove);
+    target.addEventListener("pointerup", onUp);
+    target.addEventListener("pointercancel", onUp);
+  }
+
+  function startCropResize(event: PointerEvent, handle: CropHandle) {
+    event.preventDefault();
+    event.stopPropagation();
+    const frame = frameEl;
+    if (!frame) return;
+    const rect = frame.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const ratio = cropNormRatio();
+    const target = event.currentTarget as HTMLElement;
+    const pointerId = event.pointerId;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const startCrop = { ...effectiveCrop() };
+    try {
+      target.setPointerCapture(pointerId);
+    } catch {
+      /* ignore */
+    }
+    const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== pointerId) return;
+      const dx = (moveEvent.clientX - startX) / rect.width;
+      const dy = (moveEvent.clientY - startY) / rect.height;
+      const w0 = startCrop.width;
+      const h0 = startCrop.height;
+      const sx = handle.includes("e") ? 1 : -1;
+      const sy = handle.includes("s") ? 1 : -1;
+      const denom = w0 * w0 + h0 * h0;
+      const ds = denom > 0 ? (sx * dx * w0 + sy * dy * h0) / denom : 0;
+      let width = w0 * (1 + ds);
+      const right = startCrop.x + startCrop.width;
+      const bottom = startCrop.y + startCrop.height;
+      const availW = handle.includes("w") ? right : 1 - startCrop.x;
+      const availH = handle.includes("n") ? bottom : 1 - startCrop.y;
+      const maxW = Math.max(0.02, Math.min(availW, availH * ratio));
+      const minW = Math.min(
+        Math.max(0.05, 0.05 * ratio),
+        Math.min(startCrop.width, maxW),
+      );
+      width = clamp(width, minW, maxW);
+      const height = width / ratio;
+      let x = handle.includes("w") ? right - width : startCrop.x;
+      let y = handle.includes("n") ? bottom - height : startCrop.y;
+      x = clamp(x, 0, Math.max(0, 1 - width));
+      y = clamp(y, 0, Math.max(0, 1 - height));
+      crop = {
+        x: round4(x),
+        y: round4(y),
+        width: round4(width),
+        height: round4(height),
+      };
+    };
+    const onUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== pointerId) return;
+      target.removeEventListener("pointermove", onMove);
+      target.removeEventListener("pointerup", onUp);
+      target.removeEventListener("pointercancel", onUp);
+      try {
+        target.releasePointerCapture(pointerId);
+      } catch {
+        /* ignore */
+      }
+    };
+    target.addEventListener("pointermove", onMove);
+    target.addEventListener("pointerup", onUp);
+    target.addEventListener("pointercancel", onUp);
+  }
+
+  // ---- clip selection dragging ---------------------------------------
+
+  function setClipRange(start: number, end: number) {
+    const d = duration;
+    if (!(d > 0)) return;
+    const minLen = Math.min(0.05, d);
+    let s = clamp(start, 0, d);
+    let e = clamp(end, 0, d);
+    if (e < s + minLen) {
+      if (s + minLen <= d) e = s + minLen;
+      else s = Math.max(0, e - minLen);
+    }
+    startSec = String(roundClip(s));
+    endSec = String(roundClip(e));
+  }
+
+  function clearClipSelection() {
+    startSec = "";
+    endSec = "";
+  }
+
+  function setStartAtPlayhead() {
+    if (!(duration > 0)) return;
+    const now = clamp(currentTime, 0, duration);
+    let end = typeof parsedEnd === "number" ? parsedEnd : duration;
+    if (!(end > now + 0.03)) end = Math.min(duration, now + 0.03);
+    if (end <= now) {
+      startSec = String(roundClip(Math.max(0, end - 0.03)));
+      endSec = String(roundClip(end));
+      return;
+    }
+    startSec = String(roundClip(now));
+    endSec = String(roundClip(end));
+  }
+
+  function setEndAtPlayhead() {
+    if (!(duration > 0)) return;
+    const now = clamp(currentTime, 0, duration);
+    let start = typeof parsedStart === "number" ? parsedStart : 0;
+    if (!(now > start + 0.03)) start = Math.max(0, now - 0.03);
+    if (now <= start) {
+      startSec = String(roundClip(start));
+      endSec = String(roundClip(Math.min(duration, start + 0.03)));
+      return;
+    }
+    startSec = String(roundClip(start));
+    endSec = String(roundClip(now));
+  }
+
+  function startClipDrag(event: PointerEvent, mode: "move" | "start" | "end") {
+    event.preventDefault();
+    event.stopPropagation();
+    const track = clipTrackEl;
+    if (!track) return;
+    const rect = track.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const d = duration;
+    if (!(d > 0)) return;
+    const range = clipRange;
+    const start0 = range.start;
+    const end0 = range.end;
+    const minLen = Math.min(0.05, d);
+    const target = event.currentTarget as HTMLElement;
+    const pointerId = event.pointerId;
+    const startX = event.clientX;
+    try {
+      target.setPointerCapture(pointerId);
+    } catch {
+      /* ignore */
+    }
+    const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== pointerId) return;
+      const dxSeconds = ((moveEvent.clientX - startX) / rect.width) * d;
+      if (mode === "move") {
+        const length = end0 - start0;
+        const newStart = clamp(start0 + dxSeconds, 0, Math.max(0, d - length));
+        setClipRange(newStart, newStart + length);
+      } else if (mode === "start") {
+        const newStart = clamp(start0 + dxSeconds, 0, Math.max(0, end0 - minLen));
+        setClipRange(newStart, end0);
+      } else {
+        const newEnd = clamp(end0 + dxSeconds, start0 + minLen, d);
+        setClipRange(start0, newEnd);
+      }
+    };
+    const onUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== pointerId) return;
+      target.removeEventListener("pointermove", onMove);
+      target.removeEventListener("pointerup", onUp);
+      target.removeEventListener("pointercancel", onUp);
+      try {
+        target.releasePointerCapture(pointerId);
+      } catch {
+        /* ignore */
+      }
+    };
+    target.addEventListener("pointermove", onMove);
+    target.addEventListener("pointerup", onUp);
+    target.addEventListener("pointercancel", onUp);
+  }
+
+  function handleClipTrackClick(event: PointerEvent) {
+    if (event.target !== event.currentTarget) return;
+    const track = clipTrackEl;
+    if (!track || !(duration > 0)) return;
+    const rect = track.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const fraction = clamp((event.clientX - rect.left) / rect.width, 0, 1);
+    seekTo(fraction * duration);
   }
 
   // ---- export ---------------------------------------------------------
@@ -1396,6 +1859,13 @@
       opacity: clamp(opacity, 0, 1),
       ...(start !== undefined && end !== undefined ? { start_sec: start, end_sec: end } : {}),
       ...(style === "sheet" ? { band: effectiveBand() } : {}),
+      ...(outputSize
+        ? {
+            output_width: outputSize[0],
+            output_height: outputSize[1],
+            crop: effectiveCrop(),
+          }
+        : {}),
       ...(mode === "preview" ? { preview: true } : {}),
     };
     exporting = mode;
@@ -1484,7 +1954,7 @@
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
               class="band-box"
-              style={`left:${bandView.x * 100}%; top:${bandView.y * 100}%; width:${bandView.width * 100}%; height:${bandView.height * 100}%;`}
+              style={bandOverlayStyle}
               onpointerdown={(event: PointerEvent) => startBandDrag(event, "move")}
             >
               {#each BAND_HANDLES as handle (handle)}
@@ -1492,6 +1962,30 @@
                 <span
                   class={`band-handle ${handle}`}
                   onpointerdown={(event: PointerEvent) => startBandDrag(event, handle)}
+                ></span>
+              {/each}
+            </div>
+          </div>
+        {/if}
+        {#if cropActive}
+          <div class="crop-overlay">
+            <div
+              class="crop-box"
+              style={`left:${cropView.x * 100}%; top:${cropView.y * 100}%; width:${cropView.width * 100}%; height:${cropView.height * 100}%;`}
+            >
+              <button
+                type="button"
+                class="crop-move"
+                onpointerdown={(event: PointerEvent) => startCropMove(event)}
+                title="Drag to move the export frame"
+              >
+                {outputSize ? `${outputSize[0]}×${outputSize[1]}` : "frame"}
+              </button>
+              {#each CROP_HANDLES as handle (handle)}
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <span
+                  class={`crop-handle ${handle}`}
+                  onpointerdown={(event: PointerEvent) => startCropResize(event, handle)}
                 ></span>
               {/each}
             </div>
@@ -1555,6 +2049,60 @@
         />
       </div>
     {/if}
+    {#if duration > 0}
+      <div class="clip-bar">
+        <div class="field-label">
+          <span>Clip selection</span>
+          <span>
+            {clipRange.active
+              ? `${formatClipTime(clipRange.start)} – ${formatClipTime(clipRange.end)} (${formatClipTime(Math.max(0, clipRange.end - clipRange.start))})`
+              : `Full clip (${formatClipTime(duration)})`}
+          </span>
+        </div>
+        <div
+          class="clip-track"
+          bind:this={clipTrackEl}
+          onpointerdown={handleClipTrackClick}
+          role="group"
+          aria-label="Clip range selection"
+        >
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class="clip-selected"
+            class:full={!clipRange.active}
+            style={`left:${clipRange.duration > 0 ? (clipRange.start / clipRange.duration) * 100 : 0}%; width:${clipRange.duration > 0 ? ((clipRange.end - clipRange.start) / clipRange.duration) * 100 : 100}%;`}
+            onpointerdown={(event: PointerEvent) => startClipDrag(event, "move")}
+          >
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <span
+              class="clip-handle start"
+              onpointerdown={(event: PointerEvent) => startClipDrag(event, "start")}
+            ></span>
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <span
+              class="clip-handle end"
+              onpointerdown={(event: PointerEvent) => startClipDrag(event, "end")}
+            ></span>
+          </div>
+          <div
+            class="clip-playhead"
+            style={`left:${clipRange.duration > 0 ? (clamp(currentTime, 0, clipRange.duration) / clipRange.duration) * 100 : 0}%;`}
+          ></div>
+        </div>
+        <div class="clip-actions">
+          <button class="ghost tiny" onclick={setStartAtPlayhead}>Start at playhead</button>
+          <button class="ghost tiny" onclick={setEndAtPlayhead}>End at playhead</button>
+          <button
+            class="ghost tiny"
+            onclick={clearClipSelection}
+            disabled={!startSec.trim() && !endSec.trim()}
+          >
+            Full clip
+          </button>
+          <span class="muted clip-hint">Drag the shaded range or its handles; click the track to seek.</span>
+        </div>
+      </div>
+    {/if}
   {/if}
 
   {#if canPreview}
@@ -1603,8 +2151,8 @@
     </div>
     {#if exportNote}<p class="hint export-note">{exportNote}</p>{/if}
     <p class="hint">
-      The preview and the export use these same settings — style, theme, band, opacity
-      and time window. Leave the window empty for the whole recording.
+      The preview and the export use these same settings — style, theme, band, opacity,
+      clip selection and output frame. Leave the clip range empty for the whole recording.
     </p>
   {/if}
 
@@ -1634,6 +2182,108 @@
           Falling notes
         </button>
       </div>
+    </div>
+
+    <div class="panel-section">
+      <div class="field-label">
+        <span>Output frame</span>
+        <span>
+          {outputSize
+            ? `${outputSize[0]}×${outputSize[1]}`
+            : `Original (${Math.round(videoAspect * 1080)}×1080)`}
+        </span>
+      </div>
+      <label class="inline-field compact">
+        <span>Export size</span>
+        <select value={outputPreset} onchange={selectOutputPreset}>
+          {#each OUTPUT_PRESETS as preset (preset.value)}
+            <option value={preset.value}>{preset.label}</option>
+          {/each}
+        </select>
+      </label>
+      {#if outputPreset === "custom"}
+        <div class="band-inputs">
+          <label>
+            Width (px)
+            <input
+              type="number"
+              min="2"
+              max="8192"
+              step="2"
+              value={customWidth}
+              onchange={(event: Event) => commitCustomSize("width", event)}
+            />
+          </label>
+          <label>
+            Height (px)
+            <input
+              type="number"
+              min="2"
+              max="8192"
+              step="2"
+              value={customHeight}
+              onchange={(event: Event) => commitCustomSize("height", event)}
+            />
+          </label>
+        </div>
+      {/if}
+      {#if outputSize}
+        <div class="field-label">
+          <span>Crop frame</span>
+          <button class="ghost tiny" onclick={resetCrop}>Reset frame</button>
+        </div>
+        <div class="band-inputs">
+          <label>
+            X
+            <input
+              type="number"
+              min="0"
+              max="1"
+              step="0.01"
+              value={round4(cropView.x)}
+              onchange={(event: Event) => commitCropField("x", event)}
+            />
+          </label>
+          <label>
+            Y
+            <input
+              type="number"
+              min="0"
+              max="1"
+              step="0.01"
+              value={round4(cropView.y)}
+              onchange={(event: Event) => commitCropField("y", event)}
+            />
+          </label>
+          <label>
+            W
+            <input
+              type="number"
+              min="0.02"
+              max="1"
+              step="0.01"
+              value={round4(cropView.width)}
+              onchange={(event: Event) => commitCropField("width", event)}
+            />
+          </label>
+          <label>
+            H
+            <input
+              type="number"
+              min="0.02"
+              max="1"
+              step="0.01"
+              value={round4(cropView.height)}
+              onchange={(event: Event) => commitCropField("height", event)}
+            />
+          </label>
+        </div>
+        <p class="hint">
+          Drag the {outputSize[0]}×{outputSize[1]} frame (or its corners) over the
+          recording to choose what fills the export. The sheet band and notes sit
+          inside this frame.
+        </p>
+      {/if}
     </div>
 
     <div class="panel-section">
