@@ -57,8 +57,7 @@
   let scoreAssetId = $state("");
   let recordingAssetId = $state("");
   let busy = $state(false);
-  let liveRenderId = $state<string | null>(null);
-  let liveEvents = $state<{ at: string; text: string }[]>([]);
+  let liveEventsByRender = $state<Record<string, { at: string; text: string }[]>>({});
   let scoreInput = $state<HTMLInputElement | null>(null);
   let recordingInput = $state<HTMLInputElement | null>(null);
   let backgroundInput = $state<HTMLInputElement | null>(null);
@@ -82,10 +81,17 @@
   let feedbackBusy = $state(false);
   let feedbackNote = $state("");
 
-  let stream: EventSource | null = null;
-  let reconnectTimer: number | undefined;
-  /** Bumped whenever the watched render changes; stale reconnects stop. */
-  let watchSeq = 0;
+  /** One live SSE watcher per active render, so queuing a second
+   * export never cuts off the first one's progress or completion. */
+  interface RenderWatch {
+    stream: EventSource | null;
+    reconnectTimer: number | undefined;
+    lastEventId: number;
+    stopped: boolean;
+    projectId: string;
+    renderId: string;
+  }
+  const renderWatches = new Map<string, RenderWatch>();
 
   const scores = $derived(assets.filter((a) => a.kind === "score"));
   const recordings = $derived(assets.filter((a) => a.kind === "recording"));
@@ -93,7 +99,7 @@
 
   onMount(() => {
     void boot();
-    return () => stream?.close();
+    return () => closeAllStreams();
   });
 
   async function boot() {
@@ -107,9 +113,8 @@
     project = null;
     assets = [];
     renders = [];
-    liveEvents = [];
     message = "";
-    closeStream();
+    closeAllStreams();
     try {
       projects = await listProjects();
     } catch (error) {
@@ -142,7 +147,7 @@
   }
 
   async function signOut() {
-    closeStream();
+    closeAllStreams();
     try {
       await logout();
     } finally {
@@ -172,11 +177,10 @@
     view = "project";
     assets = [];
     renders = [];
-    liveEvents = [];
     scoreAssetId = "";
     recordingAssetId = "";
     message = "";
-    closeStream();
+    closeAllStreams();
     try {
       const [assetRows, renderRows] = await Promise.all([
         listAssets(target.id),
@@ -188,8 +192,10 @@
       const recording = recordings[0];
       if (score) scoreAssetId = score.id;
       if (recording) recordingAssetId = recording.id;
-      const active = renders.find((r) => !isTerminal(r.status));
-      if (active) watchRender(target.id, active.id);
+      // Resume every export still in flight, not just the first one.
+      for (const render of renders) {
+        if (!isTerminal(render.status)) watchRender(target.id, render.id);
+      }
     } catch (error) {
       message = error instanceof Error ? error.message : String(error);
     }
@@ -225,7 +231,9 @@
 
   function handleRenderCreated(render: Render) {
     renders = [render, ...renders];
-    if (project) watchRender(project.id, render.id);
+    if (project && !isTerminal(render.status)) {
+      watchRender(project.id, render.id);
+    }
   }
 
   async function doCancel(renderId: string) {
@@ -234,34 +242,87 @@
     try {
       const updated = await cancelRender(project.id, renderId);
       renders = renders.map((r) => (r.id === updated.id ? updated : r));
+      // A queued render cancels outright, so its stream will never see a
+      // terminal event; stop watching it now. A running one becomes
+      // `cancelling` and keeps its stream until the worker finishes.
+      if (isTerminal(updated.status)) {
+        stopRenderWatch(renderId);
+      }
     } catch (error) {
       message = error instanceof Error ? error.message : String(error);
     }
   }
 
+  function stopRenderWatch(renderId: string) {
+    const watch = renderWatches.get(renderId);
+    if (!watch) return;
+    watch.stopped = true;
+    watch.stream?.close();
+    if (watch.reconnectTimer !== undefined) {
+      clearTimeout(watch.reconnectTimer);
+      watch.reconnectTimer = undefined;
+    }
+    renderWatches.delete(renderId);
+    if (renderId in liveEventsByRender) {
+      const { [renderId]: _removed, ...rest } = liveEventsByRender;
+      liveEventsByRender = rest;
+    }
+  }
+
+  function closeAllStreams() {
+    for (const watch of renderWatches.values()) {
+      watch.stopped = true;
+      watch.stream?.close();
+      watch.stream = null;
+      if (watch.reconnectTimer !== undefined) {
+        clearTimeout(watch.reconnectTimer);
+        watch.reconnectTimer = undefined;
+      }
+    }
+    renderWatches.clear();
+    liveEventsByRender = {};
+  }
+
   function watchRender(projectId: string, renderId: string) {
-    closeStream();
-    const seq = watchSeq;
-    liveRenderId = renderId;
-    liveEvents = [];
-    let lastEventId = 0;
+    const existing = renderWatches.get(renderId);
+    if (existing && !existing.stopped) return;
+    if (existing) stopRenderWatch(renderId);
+
+    const watch: RenderWatch = {
+      stream: null,
+      reconnectTimer: undefined,
+      lastEventId: 0,
+      stopped: false,
+      projectId,
+      renderId,
+    };
+    renderWatches.set(renderId, watch);
+
+    const isCurrent = () =>
+      !watch.stopped &&
+      renderWatches.get(renderId) === watch &&
+      project?.id === projectId;
 
     const connect = () => {
-      if (seq !== watchSeq) return;
+      if (!isCurrent()) return;
       const source = openRenderStream(
         projectId,
         renderId,
-        lastEventId,
+        watch.lastEventId,
         (msg) => {
-          if (seq !== watchSeq) return;
-          lastEventId = Math.max(lastEventId, msg.id);
-          liveEvents = [
-            ...liveEvents.slice(-80),
-            {
-              at: new Date().toLocaleTimeString(),
-              text: describeProgress(msg.payload),
-            },
-          ];
+          if (!isCurrent()) return;
+          watch.lastEventId = Math.max(watch.lastEventId, msg.id);
+          const previous = liveEventsByRender[renderId] ?? [];
+          liveEventsByRender = {
+            ...liveEventsByRender,
+            [renderId]: [
+              ...previous.slice(-79),
+              {
+                at: new Date().toLocaleTimeString(),
+                text: describeProgress(msg.payload),
+              },
+            ],
+          };
           const progressJson = JSON.stringify(msg.payload);
           renders = renders.map((r) =>
             r.id === renderId
@@ -274,28 +335,29 @@
           );
         },
         (render) => {
-          if (seq !== watchSeq) return;
+          if (!isCurrent()) return;
           renders = renders.map((r) => (r.id === render.id ? render : r));
-          closeStream();
+          stopRenderWatch(renderId);
         },
       );
-      stream = source;
+      watch.stream = source;
       source.onerror = () => {
-        if (seq !== watchSeq) return;
+        if (!isCurrent()) return;
         source.close();
-        if (stream === source) stream = null;
+        if (watch.stream === source) watch.stream = null;
+        if (watch.reconnectTimer !== undefined) return;
         // EventSource's own reconnect replays from event 0 and cannot
         // carry `?after=`, so reconnect ourselves with the cursor; first
         // check whether the render finished while disconnected.
-        reconnectTimer = window.setTimeout(async () => {
-          reconnectTimer = undefined;
-          if (seq !== watchSeq) return;
+        watch.reconnectTimer = window.setTimeout(async () => {
+          watch.reconnectTimer = undefined;
+          if (!isCurrent()) return;
           try {
             const current = await getRender(projectId, renderId);
-            if (seq !== watchSeq) return;
+            if (!isCurrent()) return;
+            renders = renders.map((r) => (r.id === current.id ? current : r));
             if (isTerminal(current.status)) {
-              renders = renders.map((r) => (r.id === current.id ? current : r));
-              closeStream();
+              stopRenderWatch(renderId);
               return;
             }
           } catch {
@@ -471,18 +533,6 @@
     }
   }
 
-  function closeStream() {
-    if (stream) {
-      stream.close();
-      stream = null;
-    }
-    if (reconnectTimer !== undefined) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = undefined;
-    }
-    liveRenderId = null;
-    watchSeq++;
-  }
 </script>
 
 {#if booting}
@@ -704,9 +754,9 @@
                     preload="metadata"
                   ></video>
                 {/if}
-                {#if liveRenderId === r.id && liveEvents.length > 0}
+                {#if liveEventsByRender[r.id]?.length}
                   <ul class="live">
-                    {#each liveEvents as e, i (i)}
+                    {#each liveEventsByRender[r.id] ?? [] as e, i (i)}
                       <li><span class="muted">{e.at}</span> {e.text}</li>
                     {/each}
                   </ul>
