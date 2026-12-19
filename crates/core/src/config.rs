@@ -376,6 +376,10 @@ pub const DEFAULT_TIMEOUT_SEC: f32 = 30.0;
 
 /// Default size multiplier for the timeout promo text.
 pub const DEFAULT_TIMEOUT_TEXT_SCALE: f32 = 1.0;
+/// Default horizontal centre of the timeout promo card (`0.5` = centered).
+pub const DEFAULT_TIMEOUT_TEXT_X: f32 = 0.5;
+/// Default vertical centre of the timeout promo card (`0.5` = centered).
+pub const DEFAULT_TIMEOUT_TEXT_Y: f32 = 0.5;
 /// Smallest accepted timeout promo text size multiplier.
 pub const TIMEOUT_TEXT_SCALE_MIN: f32 = 0.25;
 /// Largest accepted timeout promo text size multiplier.
@@ -461,6 +465,12 @@ pub struct RenderConfig {
     pub timeout_text_style: TimeoutTextStyle,
     /// Color of the timeout promo text.
     pub timeout_text_color: Color,
+    /// Horizontal centre of the promo card, normalized 0.0–1.0 of the
+    /// output frame (`0.5` = centered).
+    pub timeout_text_x: f32,
+    /// Vertical centre of the promo card, normalized 0.0–1.0 of the
+    /// output frame (`0.5` = centered).
+    pub timeout_text_y: f32,
 }
 
 impl Default for RenderConfig {
@@ -477,6 +487,8 @@ impl Default for RenderConfig {
             timeout_text_scale: DEFAULT_TIMEOUT_TEXT_SCALE,
             timeout_text_style: TimeoutTextStyle::Bold,
             timeout_text_color: Color::WHITE,
+            timeout_text_x: DEFAULT_TIMEOUT_TEXT_X,
+            timeout_text_y: DEFAULT_TIMEOUT_TEXT_Y,
         }
     }
 }
@@ -639,6 +651,8 @@ mod tests {
         assert_eq!(cfg.timeout_text_scale, 1.0);
         assert_eq!(cfg.timeout_text_style, TimeoutTextStyle::Bold);
         assert_eq!(cfg.timeout_text_color, Color::WHITE);
+        assert_eq!(cfg.timeout_text_x, 0.5);
+        assert_eq!(cfg.timeout_text_y, 0.5);
 
         let json2 = serde_json::to_string(&cfg).unwrap();
         assert_eq!(cfg, serde_json::from_str::<RenderConfig>(&json2).unwrap());
@@ -649,6 +663,8 @@ mod tests {
             timeout_text_scale: 1.5,
             timeout_text_style: TimeoutTextStyle::BoldItalic,
             timeout_text_color: Color::from_hex("#FFD166").unwrap(),
+            timeout_text_x: 0.25,
+            timeout_text_y: 0.75,
             ..cfg
         };
         let json3 = serde_json::to_string(&with_timeout).unwrap();

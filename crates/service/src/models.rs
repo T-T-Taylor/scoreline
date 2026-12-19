@@ -110,6 +110,10 @@ pub struct Render {
     pub timeout_text_style: String,
     /// Timeout promo text color as `#RRGGBB`.
     pub timeout_text_color: String,
+    /// Horizontal centre of the promo card, normalized 0.0–1.0 (`0.5` centered).
+    pub timeout_text_x: f64,
+    /// Vertical centre of the promo card, normalized 0.0–1.0 (`0.5` centered).
+    pub timeout_text_y: f64,
     /// Quick low-res draft (`ultrafast` + downscaled source) for the
     /// settings loop — cheap to iterate on, not for delivery.
     pub preview: bool,
@@ -163,6 +167,12 @@ pub struct RenderInput {
     pub timeout_text_style: Option<String>,
     /// Timeout promo text color as a hex string (`#RRGGBB`).
     pub timeout_text_color: Option<String>,
+    /// Horizontal centre of the promo card, normalized 0.0–1.0
+    /// (`0.5` = centered).
+    pub timeout_text_x: Option<f64>,
+    /// Vertical centre of the promo card, normalized 0.0–1.0
+    /// (`0.5` = centered).
+    pub timeout_text_y: Option<f64>,
     /// Quick low-res draft for the settings loop; default full quality.
     #[serde(default)]
     pub preview: bool,

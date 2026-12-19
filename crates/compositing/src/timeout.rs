@@ -179,12 +179,31 @@ fn wrap_lines(
     lines
 }
 
+/// Places one card axis at the requested normalized centre while keeping
+/// the whole card inside the canvas. Oversized cards fall back to a
+/// centered clip instead of pinning to the left/top edge.
+fn placed_axis(canvas: f32, card: f32, center_norm: f32) -> f32 {
+    let extent = canvas - card;
+    if extent <= 0.0 {
+        extent * 0.5
+    } else {
+        let center = if center_norm.is_finite() {
+            center_norm.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        (center * canvas - card * 0.5).clamp(0.0, extent)
+    }
+}
+
 fn layout_timeout_text(
     text: &str,
     canvas_w: f32,
     canvas_h: f32,
     scale: f32,
     style: TimeoutTextStyle,
+    text_x: f32,
+    text_y: f32,
 ) -> Option<TextLayout> {
     if canvas_w <= 0.0 || canvas_h <= 0.0 {
         return None;
@@ -219,8 +238,8 @@ fn layout_timeout_text(
         if (card_w <= max_card_width && card_h <= max_card_height)
             || font_size <= FONT_MIN_SHRUNK
         {
-            let card_x = (canvas_w - card_w) * 0.5;
-            let card_y = (canvas_h - card_h) * 0.5;
+            let card_x = placed_axis(canvas_w, card_w, text_x);
+            let card_y = placed_axis(canvas_h, card_h, text_y);
             let radius = (font_size * CARD_RADIUS_MULT)
                 .min(card_w * 0.5)
                 .min(card_h * 0.5);
@@ -260,19 +279,29 @@ impl TimeoutOverlay {
     /// `scale` multiplies the default font size (clamped to the
     /// supported 0.25–4.0 range); `style` picks bold/regular plus a
     /// synthetic oblique for italics; `color` tints the glyphs (default
-    /// white).
+    /// white). `position` is the card's normalized centre
+    /// `(x, y)` inside the output frame (`(0.5, 0.5)` = centered).
     pub fn new(
         text: &str,
         canvas: (u32, u32),
         scale: f32,
         style: TimeoutTextStyle,
         color: Color,
+        position: (f32, f32),
     ) -> Option<Self> {
         let (canvas_w, canvas_h) = canvas;
         if canvas_w == 0 || canvas_h == 0 {
             return None;
         }
-        let layout = layout_timeout_text(text, canvas_w as f32, canvas_h as f32, scale, style)?;
+        let layout = layout_timeout_text(
+            text,
+            canvas_w as f32,
+            canvas_h as f32,
+            scale,
+            style,
+            position.0,
+            position.1,
+        )?;
         let (cx, cy, cw, ch) = layout.card;
         // A 2 px margin covers the rounded-corner anti-aliasing.
         let min_x = (cx.floor() as i32 - 2).clamp(0, canvas_w as i32) as u32;
@@ -436,8 +465,9 @@ pub fn draw_timeout_text(
     scale: f32,
     style: TimeoutTextStyle,
     color: Color,
+    position: (f32, f32),
 ) {
-    if let Some(overlay) = TimeoutOverlay::new(text, canvas, scale, style, color) {
+    if let Some(overlay) = TimeoutOverlay::new(text, canvas, scale, style, color, position) {
         overlay.draw(frame, canvas, alpha);
     }
 }
@@ -572,6 +602,8 @@ mod tests {
             1080.0,
             1.0,
             TimeoutTextStyle::Bold,
+            0.5,
+            0.5,
         )
         .expect("layout");
         assert!(!layout.lines.is_empty());
@@ -592,7 +624,16 @@ mod tests {
     #[test]
     fn text_layout_keeps_explicit_lines_and_skips_empty_text() {
         assert!(
-            layout_timeout_text("   \n  ", 640.0, 360.0, 1.0, TimeoutTextStyle::Bold).is_none()
+            layout_timeout_text(
+                "   \n  ",
+                640.0,
+                360.0,
+                1.0,
+                TimeoutTextStyle::Bold,
+                0.5,
+                0.5,
+            )
+            .is_none()
         );
         let layout = layout_timeout_text(
             "First line\nSecond line",
@@ -600,6 +641,8 @@ mod tests {
             720.0,
             1.0,
             TimeoutTextStyle::Bold,
+            0.5,
+            0.5,
         )
         .expect("layout");
         let texts: Vec<&str> = layout.lines.iter().map(|l| l.text.as_str()).collect();
@@ -619,6 +662,7 @@ mod tests {
             1.0,
             TimeoutTextStyle::Bold,
             Color::WHITE,
+            (0.5, 0.5),
         )
         .expect("overlay");
         overlay.draw(&mut frame, canvas, 1.0);
@@ -663,6 +707,8 @@ mod tests {
             1080.0,
             1.0,
             TimeoutTextStyle::Bold,
+            0.5,
+            0.5,
         )
         .expect("normal layout");
         let big = layout_timeout_text(
@@ -671,6 +717,8 @@ mod tests {
             1080.0,
             2.0,
             TimeoutTextStyle::Regular,
+            0.5,
+            0.5,
         )
         .expect("big layout");
         assert!(
@@ -692,6 +740,7 @@ mod tests {
             1.5,
             TimeoutTextStyle::Italic,
             Color::from_hex("#FF0000").unwrap(),
+            (0.5, 0.5),
         )
         .expect("red italic overlay");
         red_overlay.draw(&mut red_frame, canvas, 1.0);
@@ -711,7 +760,8 @@ mod tests {
                 *pixel = [20, 50, 90, 255];
             }
             let overlay =
-                TimeoutOverlay::new("Slanted", canvas, 1.0, style, Color::WHITE).unwrap();
+                TimeoutOverlay::new("Slanted", canvas, 1.0, style, Color::WHITE, (0.5, 0.5))
+                    .unwrap();
             overlay.draw(&mut frame, canvas, 1.0);
             frame
         };
@@ -725,6 +775,102 @@ mod tests {
             .count();
         assert!(differing > 20, "italic should slant the text, differs at {differing} pixels");
         assert_ne!(upright, regular);
+    }
+
+    #[test]
+    fn text_position_moves_the_card_and_clamps_it_inside_the_frame() {
+        let canvas = (1920.0, 1080.0);
+        let centered = layout_timeout_text(
+            "Promo",
+            canvas.0,
+            canvas.1,
+            1.0,
+            TimeoutTextStyle::Bold,
+            0.5,
+            0.5,
+        )
+        .expect("centered");
+        let (cx, cy, cw, ch) = centered.card;
+        assert!((cx + cw * 0.5 - canvas.0 * 0.5).abs() < 1e-3);
+        assert!((cy + ch * 0.5 - canvas.1 * 0.5).abs() < 1e-3);
+
+        // Moving to (0.3, 0.2) centers the card there.
+        let moved = layout_timeout_text(
+            "Promo",
+            canvas.0,
+            canvas.1,
+            1.0,
+            TimeoutTextStyle::Bold,
+            0.3,
+            0.2,
+        )
+        .expect("moved");
+        let (mx, my, mw, mh) = moved.card;
+        assert!((mx + mw * 0.5 - canvas.0 * 0.3).abs() < 1e-3);
+        assert!((my + mh * 0.5 - canvas.1 * 0.2).abs() < 1e-3);
+
+        // A centre at the frame edge keeps the whole card visible.
+        let edge = layout_timeout_text(
+            "Promo",
+            canvas.0,
+            canvas.1,
+            1.0,
+            TimeoutTextStyle::Bold,
+            1.0,
+            0.0,
+        )
+        .expect("edge");
+        let (ex, ey, ew, eh) = edge.card;
+        assert!((ex + ew - canvas.0).abs() < 1e-3, "card right edge stays inside");
+        assert!(ey.abs() < 1e-3, "card top edge stays inside");
+        assert!(ex >= 0.0 && ey + eh <= canvas.1 + 1e-3);
+
+        // Invalid coordinates fall back to the centered layout.
+        let fallback = layout_timeout_text(
+            "Promo",
+            canvas.0,
+            canvas.1,
+            1.0,
+            TimeoutTextStyle::Bold,
+            f32::NAN,
+            f32::INFINITY,
+        )
+        .expect("fallback");
+        assert!((fallback.card.0 - cx).abs() < 1e-3);
+        assert!((fallback.card.1 - cy).abs() < 1e-3);
+
+        // The overlay rasterizer draws the moved card where requested.
+        let small = (320u32, 180u32);
+        let mut frame = vec![0_u8; 320 * 180 * 4];
+        for pixel in frame.as_chunks_mut::<4>().0 {
+            *pixel = [20, 50, 90, 255];
+        }
+        let overlay = TimeoutOverlay::new(
+            "Promo",
+            small,
+            1.0,
+            TimeoutTextStyle::Bold,
+            Color::WHITE,
+            (0.25, 0.75),
+        )
+        .expect("moved overlay");
+        overlay.draw(&mut frame, small, 1.0);
+        let mut left_bright = 0;
+        let mut right_bright = 0;
+        for (index, pixel) in frame.chunks_exact(4).enumerate() {
+            let x = index % 320;
+            if pixel[0] > 185 && pixel[1] > 185 && pixel[2] > 185 {
+                if x < 160 {
+                    left_bright += 1;
+                } else {
+                    right_bright += 1;
+                }
+            }
+        }
+        assert!(
+            left_bright > 20 && right_bright == 0,
+            "moved promo should sit in the left half: left={left_bright}, right={right_bright}"
+        );
     }
 
     #[test]

@@ -9,9 +9,10 @@ pub mod effect;
 pub mod types;
 
 pub use config::{
-    Color, DEFAULT_TIMEOUT_SEC, DEFAULT_TIMEOUT_TEXT_SCALE, FallingStyle, HighlightEffect, Rect,
-    RenderConfig, SplitLayout, StyleType, Theme, TIMEOUT_TEXT_SCALE_MAX, TIMEOUT_TEXT_SCALE_MIN,
-    TimeoutTextStyle, VariantSet,
+    Color, DEFAULT_TIMEOUT_SEC, DEFAULT_TIMEOUT_TEXT_SCALE, DEFAULT_TIMEOUT_TEXT_X,
+    DEFAULT_TIMEOUT_TEXT_Y, FallingStyle, HighlightEffect, Rect, RenderConfig, SplitLayout,
+    StyleType, Theme, TIMEOUT_TEXT_SCALE_MAX, TIMEOUT_TEXT_SCALE_MIN, TimeoutTextStyle,
+    VariantSet,
 };
 pub use effect::{
     effect_seed, fire_color, fire_palette, flicker, highlight_tint, hsv_color, rainbow_color,

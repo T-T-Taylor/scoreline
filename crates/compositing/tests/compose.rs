@@ -1000,3 +1000,79 @@ fn sheet_timeout_fades_band_and_shows_promo_text_headlessly() {
     let _ = std::fs::remove_file(&composed);
     let _ = std::fs::remove_file(&clip);
 }
+
+#[test]
+fn timeout_promo_text_disappears_when_the_music_ends() {
+    // The recording keeps playing after the performance (a spoken outro),
+    // but both the visualization and its teaser message stop with the
+    // music. Only the clean recording picture remains.
+    let clip = temp_path("timeout-end-clip");
+    let composed = temp_path("timeout-end-composed");
+    build_synthetic_clip_frames(&clip, 28);
+
+    let score = tiny_score();
+    let aligned_note = |pitch: u8, score_start: f64, audio_start: f64| AlignedNoteEvent {
+        pitch,
+        audio_start,
+        audio_end: audio_start + 1.0,
+        score_start,
+        score_end: score_start + 1.0,
+        velocity: 100,
+        track: 0,
+        confidence: 1.0,
+    };
+    let mut timeline = AlignedTimeline::new(
+        vec![aligned_note(60, 0.0, 0.3), aligned_note(64, 4.0, 4.0)],
+        10.0,
+        44_100,
+        vec![],
+    );
+    timeline.music_start = 0.0;
+    timeline.music_end = 2.0;
+    let layer = SheetLayer::build(&score, &timeline, score.staves_per_system).expect("layer");
+    let config = RenderConfig {
+        style: StyleType::Horizontal,
+        position: DEFAULT_BAND,
+        timeout_sec: Some(0.2),
+        timeout_text: "More at example.com".into(),
+        timeout_text_x: 0.3,
+        timeout_text_y: 0.3,
+        ..RenderConfig::default()
+    };
+    compose_video(
+        &clip,
+        &composed,
+        &timeline,
+        ComposeParams {
+            config,
+            sheet: Some(layer),
+            ..ComposeParams::default()
+        },
+    )
+    .expect("sheet timeout draws on the CPU");
+
+    let mut decoder = VideoDecoder::open(&composed).expect("re-open composed");
+    let mut frames = Vec::new();
+    for frame in decoder.by_ref() {
+        frames.push(frame.expect("composed frame"));
+    }
+
+    // Before the music ends: the promo card + text is visible at (0.3, 0.3).
+    let during = frame_near(&frames, 1.9);
+    assert!(during.time >= 1.65, "during frame timestamp {}", during.time);
+    let (bright, darkened) = count_timeout_overlay_pixels(during, (10, 5, 150, 80));
+    assert!(bright > 20, "expected promo text pixels during music, got {bright}");
+    assert!(darkened > 40, "expected dark card pixels during music, got {darkened}");
+
+    // After the music ends: no band, no promo card, no text — just video.
+    let after = frame_near(&frames, 2.4);
+    assert!(after.time > 2.0, "after frame timestamp {}", after.time);
+    let (bright, darkened) = count_timeout_overlay_pixels(after, (0, 0, 192, 108));
+    assert_eq!(bright, 0, "promo text must disappear after music ends");
+    assert_eq!(darkened, 0, "promo card must disappear after music ends");
+    assert_pixel_close(after, 10, 8, [20, 50, 90, 255], 16, "outro video is clean");
+    assert_pixel_close(after, 57, 32, [20, 50, 90, 255], 16, "old card spot is clean");
+
+    let _ = std::fs::remove_file(&composed);
+    let _ = std::fs::remove_file(&clip);
+}

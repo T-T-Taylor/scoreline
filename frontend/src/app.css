@@ -826,6 +826,109 @@ textarea {
   font-variant-numeric: tabular-nums;
 }
 
+.timeout-position-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.timeout-position-row .hint {
+  flex: 1 1 12rem;
+  margin: 0;
+}
+
+.timeout-position-row button {
+  flex: none;
+  white-space: nowrap;
+}
+
+.timeout-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.timeout-box {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px dashed rgba(255, 255, 255, 0.35);
+  cursor: move;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.timeout-box:hover {
+  border-color: rgba(255, 255, 255, 0.75);
+}
+
+.timeout-box.selected {
+  border: 1.5px dashed var(--accent-mint);
+  background: rgba(93, 211, 158, 0.06);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45) inset;
+}
+
+.timeout-badge {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 4px);
+  padding: 0.08rem 0.4rem;
+  border-radius: 4px;
+  background: var(--accent-mint);
+  color: #0b1410;
+  font-size: 0.62rem;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.timeout-edit-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.timeout-editor {
+  position: absolute;
+  box-sizing: border-box;
+  display: flex;
+  background: rgba(10, 10, 14, 0.94);
+  border: 1.5px solid var(--accent-mint);
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.4);
+  pointer-events: auto;
+}
+
+.timeout-editor textarea {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  resize: none;
+  overflow: hidden;
+  text-align: center;
+  font-family: "Scoreline DejaVu Sans", "DejaVu Sans", "Segoe UI", Arial, sans-serif;
+  font-weight: 400;
+  font-style: normal;
+  user-select: text;
+  -webkit-user-select: text;
+  caret-color: var(--accent-mint);
+}
+
+.timeout-editor textarea.bold {
+  font-weight: 700;
+}
+
+.timeout-editor textarea.italic {
+  font-style: italic;
+}
+
 .timeout-text-field {
   display: flex;
   flex-direction: column;

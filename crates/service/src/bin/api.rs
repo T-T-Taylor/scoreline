@@ -33,7 +33,8 @@ use tokio_util::io::ReaderStream;
 
 use scoreline_core::{
     Color, FallingStyle, Theme, TimeoutTextStyle, DEFAULT_TIMEOUT_TEXT_SCALE,
-    TIMEOUT_TEXT_SCALE_MAX, TIMEOUT_TEXT_SCALE_MIN,
+    DEFAULT_TIMEOUT_TEXT_X, DEFAULT_TIMEOUT_TEXT_Y, TIMEOUT_TEXT_SCALE_MAX,
+    TIMEOUT_TEXT_SCALE_MIN,
 };
 use scoreline_feedback::{FeedbackReport, SCHEMA_VERSION};
 
@@ -623,6 +624,24 @@ async fn create_render(
     let timeout_text_scale = body
         .timeout_text_scale
         .unwrap_or(f64::from(DEFAULT_TIMEOUT_TEXT_SCALE));
+    let timeout_text_x = match body.timeout_text_x {
+        None => f64::from(DEFAULT_TIMEOUT_TEXT_X),
+        Some(value) if value.is_finite() && (0.0..=1.0).contains(&value) => value,
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "timeout_text_x must be between 0 and 1".into(),
+            ))
+        }
+    };
+    let timeout_text_y = match body.timeout_text_y {
+        None => f64::from(DEFAULT_TIMEOUT_TEXT_Y),
+        Some(value) if value.is_finite() && (0.0..=1.0).contains(&value) => value,
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "timeout_text_y must be between 0 and 1".into(),
+            ))
+        }
+    };
 
     let style = body.style.unwrap_or_else(|| "sheet".into());
     let style = style.to_ascii_lowercase();
@@ -702,8 +721,8 @@ async fn create_render(
              theme_json, band_json, start_sec, end_sec, opacity, output_width,
              output_height, crop_json, background_asset_id, falling_style,
              timeout_sec, timeout_text, timeout_text_scale, timeout_text_style,
-             timeout_text_color, preview)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+             timeout_text_color, timeout_text_x, timeout_text_y, preview)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
          RETURNING *",
     )
     .bind(uuid::Uuid::new_v4().to_string())
@@ -727,6 +746,8 @@ async fn create_render(
     .bind(timeout_text_scale)
     .bind(&timeout_text_style)
     .bind(&timeout_text_color)
+    .bind(timeout_text_x)
+    .bind(timeout_text_y)
     .bind(body.preview)
     .fetch_one(&state.db)
     .await?;

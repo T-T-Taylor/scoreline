@@ -66,6 +66,8 @@ export interface Render {
   timeout_text_scale: number;
   timeout_text_style: string;
   timeout_text_color: string;
+  timeout_text_x: number;
+  timeout_text_y: number;
   preview: boolean;
   status: RenderStatus;
   progress_json: string | null;
@@ -103,6 +105,10 @@ export interface RenderInput {
   timeout_text_style?: "bold" | "regular" | "italic" | "bold-italic";
   /** Promo text color as `#RRGGBB` (default `#FFFFFF`). */
   timeout_text_color?: string;
+  /** Normalized horizontal centre of the promo card (`0..1`, default 0.5). */
+  timeout_text_x?: number;
+  /** Normalized vertical centre of the promo card (`0..1`, default 0.5). */
+  timeout_text_y?: number;
   /** Quick low-res draft for look-checking; the server defaults a
    * windowless preview to the first 15 s. */
   preview?: boolean;

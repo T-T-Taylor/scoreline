@@ -21,7 +21,8 @@ use std::path::PathBuf;
 
 use scoreline_core::{
     Color, HighlightEffect, Rect, StyleType, Theme, TimeoutTextStyle,
-    DEFAULT_TIMEOUT_TEXT_SCALE, TIMEOUT_TEXT_SCALE_MAX, TIMEOUT_TEXT_SCALE_MIN,
+    DEFAULT_TIMEOUT_TEXT_SCALE, DEFAULT_TIMEOUT_TEXT_X, DEFAULT_TIMEOUT_TEXT_Y,
+    TIMEOUT_TEXT_SCALE_MAX, TIMEOUT_TEXT_SCALE_MIN,
 };
 use scoreline_export::{run_job, CancelToken, ExportJob, Progress};
 use scoreline_pdf_input::{audiveris_command, default_omr_backend, OmrBackend, TranscribeOptions};
@@ -75,6 +76,10 @@ teaser timeout (both styles):
   --timeout-text-style <s>  bold (default), regular, italic, or
                         bold-italic
   --timeout-text-color <c>  promo text color, #RRGGBB (default: #FFFFFF)
+  --timeout-text-x <f>  promo card horizontal centre, 0.0–1.0
+                        (default: 0.5 = centered)
+  --timeout-text-y <f>  promo card vertical centre, 0.0–1.0
+                        (default: 0.5 = centered)
 
 input:
   --dpi <n>         PDF rasterization DPI (default: 300)
@@ -124,6 +129,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         timeout_text_scale: cli.timeout_text_scale,
         timeout_text_style: cli.timeout_text_style,
         timeout_text_color: cli.timeout_text_color,
+        timeout_text_x: cli.timeout_text_x,
+        timeout_text_y: cli.timeout_text_y,
     };
     let stats = run_job(
         &job,
@@ -203,6 +210,10 @@ struct Cli {
     timeout_text_style: TimeoutTextStyle,
     /// Color of the promo text.
     timeout_text_color: Color,
+    /// Normalized horizontal centre of the promo card (0.5 = centered).
+    timeout_text_x: f32,
+    /// Normalized vertical centre of the promo card (0.5 = centered).
+    timeout_text_y: f32,
 }
 
 /// `--help` short-circuits; everything else parses into a [`Cli`].
@@ -243,6 +254,8 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<ParseOutcome, Strin
         timeout_text_scale: DEFAULT_TIMEOUT_TEXT_SCALE,
         timeout_text_style: TimeoutTextStyle::Bold,
         timeout_text_color: Color::WHITE,
+        timeout_text_x: DEFAULT_TIMEOUT_TEXT_X,
+        timeout_text_y: DEFAULT_TIMEOUT_TEXT_Y,
     };
     let mut start: Option<f64> = None;
     let mut end: Option<f64> = None;
@@ -442,6 +455,14 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<ParseOutcome, Strin
                 cli.timeout_text_color = Color::from_hex(&raw).ok_or_else(|| {
                     format!("--timeout-text-color wants a hex color like #RRGGBB, got {raw}")
                 })?;
+                index += 1;
+            }
+            "--timeout-text-x" => {
+                cli.timeout_text_x = fraction("--timeout-text-x", value("--timeout-text-x")?)?;
+                index += 1;
+            }
+            "--timeout-text-y" => {
+                cli.timeout_text_y = fraction("--timeout-text-y", value("--timeout-text-y")?)?;
                 index += 1;
             }
             "-h" | "--help" => return Ok(ParseOutcome::Help),
@@ -697,12 +718,18 @@ mod tests {
             "italic",
             "--timeout-text-color",
             "#FFD166",
+            "--timeout-text-x",
+            "0.25",
+            "--timeout-text-y",
+            "0.8",
         ]);
         assert_eq!(cli.timeout_sec, Some(30.0));
         assert_eq!(cli.timeout_text, "More at example.com");
         assert_eq!(cli.timeout_text_scale, 1.5);
         assert_eq!(cli.timeout_text_style, TimeoutTextStyle::Italic);
         assert_eq!(cli.timeout_text_color, Color::from_hex("#FFD166").unwrap());
+        assert_eq!(cli.timeout_text_x, 0.25);
+        assert_eq!(cli.timeout_text_y, 0.8);
         let message =
             |args: &[&str]| parse_args(args.iter().map(|arg| arg.to_string())).expect_err("errors");
         assert_eq!(message(&["s.pdf", "r.mp4", "--timeout"]), "--timeout needs a value");
@@ -729,6 +756,14 @@ mod tests {
         assert_eq!(
             message(&["s.pdf", "r.mp4", "--timeout-text-color", "red"]),
             "--timeout-text-color wants a hex color like #RRGGBB, got red"
+        );
+        assert_eq!(
+            message(&["s.pdf", "r.mp4", "--timeout-text-x", "1.5"]),
+            "--timeout-text-x wants a number in 0.0–1.0, got 1.5"
+        );
+        assert_eq!(
+            message(&["s.pdf", "r.mp4", "--timeout-text-y", "north"]),
+            "--timeout-text-y wants a number in 0.0–1.0, got north"
         );
     }
 

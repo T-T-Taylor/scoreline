@@ -4,7 +4,7 @@
   // real time. Theme, band, opacity and export window edits repaint
   // immediately and feed the same RenderInput the server export takes.
 
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import {
     assetFileUrl,
     createFeedback,
@@ -90,6 +90,25 @@
     minY: number;
     width: number;
     height: number;
+  }
+  interface TimeoutOverlayBox {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    fontPx: number;
+  }
+  interface TimeoutLayout {
+    fontSize: number;
+    lineHeight: number;
+    padX: number;
+    padY: number;
+    lines: { text: string; width: number }[];
+    cardX: number;
+    cardY: number;
+    cardW: number;
+    cardH: number;
+    radius: number;
   }
 
   const MIN_PITCH = 21;
@@ -188,6 +207,12 @@
   let timeoutTextScale = $state(1);
   let timeoutTextStyle = $state<TimeoutTextStyle>("bold");
   let timeoutTextColor = $state("#FFFFFF");
+  let timeoutTextX = $state(0.5);
+  let timeoutTextY = $state(0.5);
+  let timeoutSelected = $state(false);
+  let timeoutEditing = $state(false);
+  let timeoutEditEl = $state<HTMLTextAreaElement | null>(null);
+  let timeoutOverlayBox = $state<TimeoutOverlayBox | null>(null);
   let theme = $state<ThemeState>(defaultTheme());
   let lineOverride = $state(false);
   let lineColor = $state("#55555F");
@@ -554,28 +579,34 @@
     ctx.closePath();
   }
 
-  /// Draws the promo card + centered text inside `view`, mirroring
+  function placedTimeoutAxis(canvas: number, card: number, centerNorm: number): number {
+    const extent = canvas - card;
+    if (extent <= 0) return extent * 0.5;
+    const center = Number.isFinite(centerNorm) ? clamp(centerNorm, 0, 1) : 0.5;
+    return clamp(center * canvas - card * 0.5, 0, extent);
+  }
+
+  /// Lays out the promo card + wrapped text inside `view`, mirroring
   /// `crates/compositing/src/timeout.rs` (including the synthetic
-  /// oblique used for italic styles).
-  function drawTimeoutOverlay(
+  /// oblique used for italic styles). Returns the computed card box in
+  /// canvas pixels so the preview can make it draggable/editable.
+  function layoutTimeoutOverlay(
     ctx: CanvasRenderingContext2D,
     view: ViewRect,
     rawText: string,
-    alpha: number,
     rawScale: number,
     style: TimeoutTextStyle,
-    rawColor: string,
-  ) {
-    if (!(alpha > 0) || view.width <= 0 || view.height <= 0) return;
+    rawX: number,
+    rawY: number,
+  ): TimeoutLayout | null {
+    if (view.width <= 0 || view.height <= 0) return null;
     const normalized = rawText.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
-    if (!normalized) return;
+    if (!normalized) return null;
     const scale = Number.isFinite(rawScale)
       ? clamp(rawScale, TIMEOUT_TEXT_SCALE_MIN, TIMEOUT_TEXT_SCALE_MAX)
       : 1;
     const bold = style === "bold" || style === "bold-italic";
-    const italic = style === "italic" || style === "bold-italic";
-    const font = (size: number) =>
-      `${bold ? 700 : 400} ${size}px ${TIMEOUT_FONT_FAMILY}`;
+    const font = (size: number) => `${bold ? 700 : 400} ${size}px ${TIMEOUT_FONT_FAMILY}`;
     const paragraphs = normalized
       .split("\n")
       .map((line) => line.split(/\s+/).filter(Boolean).join(" "));
@@ -590,6 +621,7 @@
     let fontSize = Math.max(1, baseSize * scale);
     let lines: { text: string; width: number }[] = [];
     let lineHeight = 0;
+    let padX = 0;
     let padY = 0;
     let cardW = 0;
     let cardH = 0;
@@ -622,7 +654,7 @@
         }
       }
       lineHeight = fontSize * TIMEOUT_LINE_HEIGHT_MULT;
-      const padX = fontSize * TIMEOUT_PAD_X_MULT;
+      padX = fontSize * TIMEOUT_PAD_X_MULT;
       padY = fontSize * TIMEOUT_PAD_Y_MULT;
       const widest = lines.reduce((widestLine, line) => Math.max(widestLine, line.width), 0);
       cardW = widest + padX * 2;
@@ -635,23 +667,53 @@
       }
       fontSize = Math.max(TIMEOUT_FONT_MIN_SHRUNK, fontSize * TIMEOUT_SHRINK_STEP);
     }
+    ctx.restore();
 
-    const cardX = view.x + (view.width - cardW) * 0.5;
-    const cardY = view.y + (view.height - cardH) * 0.5;
-    const radius = Math.min(
-      fontSize * TIMEOUT_CARD_RADIUS_MULT,
-      cardW * 0.5,
-      cardH * 0.5,
-    );
+    const cardX = view.x + placedTimeoutAxis(view.width, cardW, rawX);
+    const cardY = view.y + placedTimeoutAxis(view.height, cardH, rawY);
+    const radius = Math.min(fontSize * TIMEOUT_CARD_RADIUS_MULT, cardW * 0.5, cardH * 0.5);
+    return {
+      fontSize,
+      lineHeight,
+      padX,
+      padY,
+      lines,
+      cardX,
+      cardY,
+      cardW,
+      cardH,
+      radius,
+    };
+  }
+
+  function drawTimeoutOverlay(
+    ctx: CanvasRenderingContext2D,
+    view: ViewRect,
+    rawText: string,
+    alpha: number,
+    rawScale: number,
+    style: TimeoutTextStyle,
+    rawColor: string,
+    rawX: number,
+    rawY: number,
+  ): TimeoutLayout | null {
+    if (!(alpha > 0)) return null;
+    const layout = layoutTimeoutOverlay(ctx, view, rawText, rawScale, style, rawX, rawY);
+    if (!layout) return null;
+    const { fontSize, lineHeight, padY, lines, cardX, cardY, cardW, cardH, radius } = layout;
+    const bold = style === "bold" || style === "bold-italic";
+    const italic = style === "italic" || style === "bold-italic";
+    const font = `${bold ? 700 : 400} ${fontSize}px ${TIMEOUT_FONT_FAMILY}`;
+    ctx.save();
     roundedRectPath(ctx, cardX, cardY, cardW, cardH, radius);
     ctx.fillStyle = `rgba(10, 10, 14, ${TIMEOUT_CARD_ALPHA * alpha})`;
     ctx.fill();
 
-    ctx.font = font(fontSize);
+    ctx.font = font;
     const metrics = ctx.measureText("Mg");
     const ascent = metrics.fontBoundingBoxAscent ?? fontSize * 0.93;
     const descent = metrics.fontBoundingBoxDescent ?? fontSize * 0.24;
-    const centerX = view.x + view.width * 0.5;
+    const centerX = cardX + cardW * 0.5;
     const textColor = parseHexColor(rawColor);
     ctx.textAlign = "center";
     ctx.textBaseline = "alphabetic";
@@ -673,6 +735,28 @@
       }
     }
     ctx.restore();
+    return layout;
+  }
+
+  function sameTimeoutBox(a: TimeoutOverlayBox, b: TimeoutOverlayBox): boolean {
+    return (
+      Math.abs(a.x - b.x) < 0.0005 &&
+      Math.abs(a.y - b.y) < 0.0005 &&
+      Math.abs(a.width - b.width) < 0.0005 &&
+      Math.abs(a.height - b.height) < 0.0005 &&
+      Math.abs(a.fontPx - b.fontPx) < 0.05
+    );
+  }
+
+  function publishTimeoutBox(box: TimeoutOverlayBox | null) {
+    if (!box) {
+      // While inline editing is active, an emptied message still keeps
+      // the editor on screen at its last box instead of vanishing.
+      if (!timeoutEditing && timeoutOverlayBox !== null) timeoutOverlayBox = null;
+      return;
+    }
+    if (timeoutOverlayBox && sameTimeoutBox(timeoutOverlayBox, box)) return;
+    timeoutOverlayBox = box;
   }
 
   function trackColorHex(track: number): string {
@@ -1510,6 +1594,9 @@
       timeoutTextScale,
       timeoutTextStyle,
       timeoutTextColor,
+      timeoutTextX,
+      timeoutTextY,
+      timeoutEditing,
       startSec,
       endSec,
       videoAspect,
@@ -1715,7 +1802,10 @@
     ctx.globalCompositeOperation = "source-over";
     ctx.clearRect(0, 0, width, height);
     const current = bundle;
-    if (!current) return;
+    if (!current) {
+      publishTimeoutBox(null);
+      return;
+    }
     const video = videoEl;
     const now =
       video && Number.isFinite(video.currentTime) ? video.currentTime : currentTime;
@@ -1739,6 +1829,7 @@
       if (style === "sheet") {
         if (!inkImage || !lineImage) {
           ctx.restore();
+          publishTimeoutBox(null);
           return;
         }
         drawSheet(ctx, width, height, now, current.sheet, inkImage, lineImage, view);
@@ -1759,8 +1850,12 @@
       }
     }
     ctx.restore();
-    if (phase.textAlpha > 0) {
-      drawTimeoutOverlay(
+    let timeoutBox: TimeoutOverlayBox | null = null;
+    // The promo message lives on the music's clock like the sheet
+    // itself: once the music ends (or before it starts), neither is
+    // drawn — the recording's outro keeps playing clean.
+    if (inMusic && phase.textAlpha > 0) {
+      const layout = drawTimeoutOverlay(
         ctx,
         view,
         timeoutText,
@@ -1768,8 +1863,20 @@
         timeoutTextScale,
         timeoutTextStyle,
         timeoutTextColor,
+        timeoutTextX,
+        timeoutTextY,
       );
+      if (layout) {
+        timeoutBox = {
+          x: layout.cardX / width,
+          y: layout.cardY / height,
+          width: layout.cardW / width,
+          height: layout.cardH / height,
+          fontPx: layout.fontSize / canvasDpr,
+        };
+      }
     }
+    publishTimeoutBox(timeoutBox);
   }
 
   function drawSheet(
@@ -2423,6 +2530,132 @@
     target.addEventListener("pointercancel", onUp);
   }
 
+  // ---- teaser message box dragging / inline editing ------------------
+
+  function setTimeoutEnabled(enabled: boolean) {
+    timeoutEnabled = enabled;
+    if (!enabled) {
+      timeoutSelected = false;
+      timeoutEditing = false;
+    }
+  }
+
+  function centerTimeoutMessage() {
+    timeoutTextX = 0.5;
+    timeoutTextY = 0.5;
+  }
+
+  function deselectTimeoutMessage() {
+    if (!timeoutEditing) timeoutSelected = false;
+  }
+
+  function clampTimeoutCenter(value: number, half: number): number {
+    if (half >= 0.5) return 0.5;
+    return clamp(value, half, 1 - half);
+  }
+
+  let timeoutPointerDownAt = 0;
+  let timeoutPointerDownX = 0;
+  let timeoutPointerDownY = 0;
+
+  function startTimeoutDrag(event: PointerEvent) {
+    if (timeoutEditing) return;
+    const box = timeoutOverlayBox;
+    const frame = frameEl;
+    if (!box || !frame) return;
+    const at = event.timeStamp || Date.now();
+    const isDoubleClick =
+      at - timeoutPointerDownAt >= 0 &&
+      at - timeoutPointerDownAt <= 350 &&
+      Math.hypot(event.clientX - timeoutPointerDownX, event.clientY - timeoutPointerDownY) <= 8;
+    timeoutPointerDownAt = at;
+    timeoutPointerDownX = event.clientX;
+    timeoutPointerDownY = event.clientY;
+    if (isDoubleClick) {
+      timeoutPointerDownAt = 0;
+      void startTimeoutEdit(event);
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    timeoutSelected = true;
+    const rect = frame.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const target = event.currentTarget as HTMLElement;
+    const pointerId = event.pointerId;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const view = cropActive ? effectiveCrop() : { x: 0, y: 0, width: 1, height: 1 };
+    const viewW = Math.max(view.width, 0.01);
+    const viewH = Math.max(view.height, 0.01);
+    // The overlay box is in stage-frame fractions; convert its actual
+    // centre (which may be clamped at a frame edge) into output-view
+    // fractions so the first drag movement starts where the card sits.
+    const startCenterX = (box.x + box.width * 0.5 - view.x) / viewW;
+    const startCenterY = (box.y + box.height * 0.5 - view.y) / viewH;
+    const halfW = box.width * 0.5 / viewW;
+    const halfH = box.height * 0.5 / viewH;
+    try {
+      target.setPointerCapture(pointerId);
+    } catch {
+      /* ignore */
+    }
+    const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== pointerId) return;
+      if (
+        Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) > 4
+      ) {
+        timeoutPointerDownAt = 0;
+      }
+      const dx = (moveEvent.clientX - startX) / rect.width / viewW;
+      const dy = (moveEvent.clientY - startY) / rect.height / viewH;
+      timeoutTextX = round4(clampTimeoutCenter(startCenterX + dx, halfW));
+      timeoutTextY = round4(clampTimeoutCenter(startCenterY + dy, halfH));
+    };
+    const onUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== pointerId) return;
+      target.removeEventListener("pointermove", onMove);
+      target.removeEventListener("pointerup", onUp);
+      target.removeEventListener("pointercancel", onUp);
+      try {
+        target.releasePointerCapture(pointerId);
+      } catch {
+        /* ignore */
+      }
+    };
+    target.addEventListener("pointermove", onMove);
+    target.addEventListener("pointerup", onUp);
+    target.addEventListener("pointercancel", onUp);
+  }
+
+  async function startTimeoutEdit(event: MouseEvent) {
+    if (!timeoutEnabled || timeoutEditing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    timeoutSelected = true;
+    timeoutEditing = true;
+    await tick();
+    const input = timeoutEditEl;
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }
+
+  function finishTimeoutEdit() {
+    if (!timeoutEditing) return;
+    timeoutEditing = false;
+    scheduleDraw();
+  }
+
+  function handleTimeoutEditKey(event: KeyboardEvent) {
+    if (event.key === "Escape" || (event.key === "Enter" && (event.ctrlKey || event.metaKey))) {
+      event.preventDefault();
+      event.stopPropagation();
+      finishTimeoutEdit();
+    }
+  }
+
   function resetLook() {
     theme = defaultTheme();
     fallingStyle = "classic";
@@ -2750,6 +2983,8 @@
             timeout_text_scale: timeoutTextScale,
             timeout_text_style: timeoutTextStyle,
             timeout_text_color: timeoutTextColor.trim().toUpperCase(),
+            timeout_text_x: round4(clamp(timeoutTextX, 0, 1)),
+            timeout_text_y: round4(clamp(timeoutTextY, 0, 1)),
           }
         : {}),
       ...(start !== undefined && end !== undefined ? { start_sec: start, end_sec: end } : {}),
@@ -2822,11 +3057,13 @@
     </div>
   {:else}
     <div class="stage">
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
         class="stage-frame"
         class:background-active={Boolean(backgroundAsset)}
         bind:this={frameEl}
         style={`--aspect: ${videoAspect}; aspect-ratio: ${videoAspect};`}
+        onpointerdown={deselectTimeoutMessage}
       >
         {#if recordingAssetId}
           <!-- svelte-ignore a11y_media_has_caption -->
@@ -2910,6 +3147,47 @@
                   onpointerdown={(event: PointerEvent) => startCropResize(event, handle)}
                 ></span>
               {/each}
+            </div>
+          </div>
+        {/if}
+        {#if timeoutOverlayBox && !timeoutEditing}
+          {@const box = timeoutOverlayBox}
+          <div class="timeout-overlay">
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class="timeout-box"
+              class:selected={timeoutSelected}
+              style={`left:${box.x * 100}%; top:${box.y * 100}%; width:${box.width * 100}%; height:${box.height * 100}%;`}
+              onpointerdown={(event: PointerEvent) => startTimeoutDrag(event)}
+              ondblclick={(event: MouseEvent) => {
+                void startTimeoutEdit(event);
+              }}
+              title="Drag to move · Double-click to edit the message"
+            >
+              {#if timeoutSelected}
+                <span class="timeout-badge">Drag to move · double-click to edit</span>
+              {/if}
+            </div>
+          </div>
+        {/if}
+        {#if timeoutEditing && timeoutOverlayBox}
+          {@const editBox = timeoutOverlayBox}
+          <div class="timeout-edit-layer">
+            <div
+              class="timeout-editor"
+              style={`left:${editBox.x * 100}%; top:${editBox.y * 100}%; width:${editBox.width * 100}%; height:${editBox.height * 100}%; padding:${editBox.fontPx * TIMEOUT_PAD_Y_MULT}px ${editBox.fontPx * TIMEOUT_PAD_X_MULT}px; border-radius:${editBox.fontPx * TIMEOUT_CARD_RADIUS_MULT}px;`}
+            >
+              <textarea
+                bind:this={timeoutEditEl}
+                bind:value={timeoutText}
+                class:bold={timeoutTextStyle === "bold" || timeoutTextStyle === "bold-italic"}
+                class:italic={timeoutTextStyle === "italic" || timeoutTextStyle === "bold-italic"}
+                style={`font-size:${editBox.fontPx}px; line-height:${TIMEOUT_LINE_HEIGHT_MULT}; color:${timeoutTextColor};`}
+                onblur={finishTimeoutEdit}
+                onkeydown={handleTimeoutEditKey}
+                spellcheck="true"
+                aria-label="Edit teaser message"
+              ></textarea>
             </div>
           </div>
         {/if}
@@ -3324,7 +3602,7 @@
           type="checkbox"
           checked={timeoutEnabled}
           onchange={(event: Event) =>
-            (timeoutEnabled = (event.currentTarget as HTMLInputElement).checked)}
+            setTimeoutEnabled((event.currentTarget as HTMLInputElement).checked)}
         />
         <span>Fade out the notes after a set time and show a message</span>
       </label>
@@ -3387,10 +3665,25 @@
           />
           <output>{Math.round(timeoutTextScale * 100)}%</output>
         </label>
+        <div class="timeout-position-row">
+          <button
+            type="button"
+            class="ghost tiny"
+            onclick={centerTimeoutMessage}
+            disabled={timeoutTextX === 0.5 && timeoutTextY === 0.5}
+          >
+            Center message
+          </button>
+          <span class="hint">
+            Scrub to when the message is showing: drag the box on the preview to move it,
+            or double-click it to edit the text right there.
+          </span>
+        </div>
         <p class="hint">
           The recording keeps playing while the visualization fades over
-          {TIMEOUT_FADE_SECONDS.toFixed(1)}s and the message appears centered. New lines start
-          new paragraphs; leave the message empty to just fade the notes.
+          {TIMEOUT_FADE_SECONDS.toFixed(1)}s and the message appears. The message disappears
+          when the music ends, just like the visualization. New lines start new paragraphs;
+          leave the message empty to just fade the notes.
         </p>
       {/if}
     </div>

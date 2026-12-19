@@ -132,6 +132,8 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
             .unwrap_or(TimeoutTextStyle::Bold),
         timeout_text_color: Color::from_hex(&render.timeout_text_color)
             .unwrap_or(Color::WHITE),
+        timeout_text_x: render.timeout_text_x as f32,
+        timeout_text_y: render.timeout_text_y as f32,
     };
 
     // Stream progress events into a drainer task that persists them and

@@ -66,6 +66,8 @@ const SCHEMA: &[&str] = &[
         timeout_text_scale DOUBLE PRECISION NOT NULL DEFAULT 1.0,
         timeout_text_style TEXT NOT NULL DEFAULT 'bold',
         timeout_text_color TEXT NOT NULL DEFAULT '#FFFFFF',
+        timeout_text_x DOUBLE PRECISION NOT NULL DEFAULT 0.5,
+        timeout_text_y DOUBLE PRECISION NOT NULL DEFAULT 0.5,
         preview BOOLEAN NOT NULL DEFAULT FALSE,
         status TEXT NOT NULL DEFAULT 'queued',
         progress_json TEXT,
@@ -89,6 +91,8 @@ const SCHEMA: &[&str] = &[
     "ALTER TABLE renders ADD COLUMN IF NOT EXISTS timeout_text_scale DOUBLE PRECISION NOT NULL DEFAULT 1.0",
     "ALTER TABLE renders ADD COLUMN IF NOT EXISTS timeout_text_style TEXT NOT NULL DEFAULT 'bold'",
     "ALTER TABLE renders ADD COLUMN IF NOT EXISTS timeout_text_color TEXT NOT NULL DEFAULT '#FFFFFF'",
+    "ALTER TABLE renders ADD COLUMN IF NOT EXISTS timeout_text_x DOUBLE PRECISION NOT NULL DEFAULT 0.5",
+    "ALTER TABLE renders ADD COLUMN IF NOT EXISTS timeout_text_y DOUBLE PRECISION NOT NULL DEFAULT 0.5",
     "CREATE TABLE IF NOT EXISTS render_events (
         id BIGSERIAL PRIMARY KEY,
         render_id TEXT NOT NULL REFERENCES renders(id) ON DELETE CASCADE,

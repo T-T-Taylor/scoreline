@@ -218,6 +218,7 @@ pub fn compose_video(
                 config.timeout_text_scale,
                 config.timeout_text_style,
                 config.timeout_text_color,
+                (config.timeout_text_x, config.timeout_text_y),
             )
         });
 
@@ -373,7 +374,7 @@ pub fn compose_video(
             }
         }
         if let Some(overlay) = &timeout_overlay {
-            if phase.text_alpha > 0.0 {
+            if show_visualization && phase.text_alpha > 0.0 {
                 overlay.draw(&mut base, (width, height), phase.text_alpha);
             }
         }
@@ -393,7 +394,9 @@ pub fn compose_video(
 /// full export). The visualization is shown inside
 /// `[music_start, music_end]`; the timeout's countdown is anchored at
 /// `max(0, music_start - window_origin)` in output time, so it starts
-/// when the music does rather than when the video file does.
+/// when the music does rather than when the video file does. The promo
+/// text shares the visualization's music-span gate: once the music ends
+/// (a spoken outro, or the end of the recording), no overlay is drawn.
 pub fn music_frame_state(
     frame_time: f64,
     music_start: f64,
@@ -418,10 +421,13 @@ pub fn music_frame_state(
     };
     let show_visualization =
         frame_time + 1e-9 >= music_start && frame_time <= music_end + 1e-9;
+    if !show_visualization {
+        return (false, TimeoutPhase::default());
+    }
     let output_time = (frame_time - origin).max(0.0);
     let timeout_anchor = (music_start - origin).max(0.0);
     let phase = timeout_phase(output_time - timeout_anchor, timeout_sec);
-    (show_visualization, phase)
+    (true, phase)
 }
 
 /// Whether a background asset path should be decoded as a still image
@@ -826,10 +832,17 @@ mod tests {
         assert!(show);
         assert!((phase.overlay_alpha - 0.5).abs() < 1e-5, "got {phase:?}");
         assert!(phase.text_alpha > 0.0);
-        // After music end: visualization hidden, but promo text persists.
+        // While the promos are on but still before music end, both stay
+        // visible.
+        let (show, phase) = music_frame_state(165.0, 80.0, 166.0, 0.0, Some(30.0));
+        assert!(show);
+        assert_eq!(phase.text_alpha, 1.0);
+        // After music end: visualization hidden AND promo text hidden —
+        // both disappear with the music, not just the visualization.
         let (show, phase) = music_frame_state(170.0, 80.0, 166.0, 0.0, Some(30.0));
         assert!(!show);
-        assert_eq!(phase.text_alpha, 1.0);
+        assert_eq!(phase, TimeoutPhase::default());
+        assert_eq!(phase.text_alpha, 0.0);
     }
 
     #[test]

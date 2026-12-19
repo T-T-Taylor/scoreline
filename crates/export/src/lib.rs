@@ -20,7 +20,7 @@ use scoreline_audio_features::AudioError;
 use scoreline_compositing::{compose_video, ComposeParams, ComposeStats, CompositingError};
 use scoreline_core::{
     Color, FallingStyle, Rect, RenderConfig, StyleType, Theme, TimeoutTextStyle,
-    DEFAULT_TIMEOUT_TEXT_SCALE,
+    DEFAULT_TIMEOUT_TEXT_SCALE, DEFAULT_TIMEOUT_TEXT_X, DEFAULT_TIMEOUT_TEXT_Y,
 };
 use scoreline_pdf_input::{
     default_omr_backend, transcribe_score_variants, PdfInputError, ScoreVariants,
@@ -85,6 +85,10 @@ pub struct ExportJob {
     pub timeout_text_style: TimeoutTextStyle,
     /// Color of the timeout promo text.
     pub timeout_text_color: Color,
+    /// Normalized horizontal centre of the promo card (`0.5` = centered).
+    pub timeout_text_x: f32,
+    /// Normalized vertical centre of the promo card (`0.5` = centered).
+    pub timeout_text_y: f32,
 }
 
 impl Default for ExportJob {
@@ -113,6 +117,8 @@ impl Default for ExportJob {
             timeout_text_scale: DEFAULT_TIMEOUT_TEXT_SCALE,
             timeout_text_style: TimeoutTextStyle::Bold,
             timeout_text_color: Color::WHITE,
+            timeout_text_x: DEFAULT_TIMEOUT_TEXT_X,
+            timeout_text_y: DEFAULT_TIMEOUT_TEXT_Y,
         }
     }
 }
@@ -363,6 +369,8 @@ pub fn run_job(
                 timeout_text_scale: job.timeout_text_scale,
                 timeout_text_style: job.timeout_text_style,
                 timeout_text_color: job.timeout_text_color,
+                timeout_text_x: job.timeout_text_x,
+                timeout_text_y: job.timeout_text_y,
                 ..RenderConfig::default()
             },
             Some(layer),
@@ -380,6 +388,8 @@ pub fn run_job(
                 timeout_text_scale: job.timeout_text_scale,
                 timeout_text_style: job.timeout_text_style,
                 timeout_text_color: job.timeout_text_color,
+                timeout_text_x: job.timeout_text_x,
+                timeout_text_y: job.timeout_text_y,
                 ..RenderConfig::default()
             },
             None,
