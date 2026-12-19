@@ -9,7 +9,9 @@
 use std::path::{Path, PathBuf};
 
 use scoreline_compositing::{ComposeParams, CompositingError, compose_video};
-use scoreline_core::{AlignedNoteEvent, AlignedTimeline, Color, Theme};
+use scoreline_core::{
+    AlignedNoteEvent, AlignedTimeline, Color, HighlightEffect, RenderConfig, Theme,
+};
 use scoreline_render::RenderError;
 use scoreline_video_io::{
     VideoDecoder, VideoEncoder, VideoEncoderOptions, VideoFrame,
@@ -265,6 +267,92 @@ fn synthetic_clip_composes_notes_over_video_without_audio() {
     drop(decoder);
     let _ = std::fs::remove_file(&clip);
     let _ = std::fs::remove_file(&composed);
+}
+
+#[test]
+fn light_up_effects_render_through_the_compositor() {
+    let clip = temp_path("effects-clip");
+    build_synthetic_clip(&clip);
+    let timeline = AlignedTimeline::new(
+        (60..=67).map(|pitch| note(pitch, 0.3, 1.0, 0)).collect(),
+        10.0,
+        44_100,
+        vec![],
+    );
+    let theme = Theme::default();
+    let mint = bytes_of(theme.track_color(0));
+
+    for effect in [
+        HighlightEffect::Fire,
+        HighlightEffect::Sparkle,
+        HighlightEffect::Rainbow,
+    ] {
+        let composed = temp_path(&format!("effects-{}", effect.as_str()));
+        let config = RenderConfig {
+            theme: Theme {
+                highlight_effect: effect,
+                ..Theme::default()
+            },
+            ..RenderConfig::default()
+        };
+        let params = ComposeParams {
+            config,
+            ..ComposeParams::default()
+        };
+        let stats = match compose_or_skip(&clip, &composed, &timeline, params) {
+            Ok(stats) => stats,
+            Err(CompositingError::Render(RenderError::NoAdapter(_))) => {
+                let _ = std::fs::remove_file(&clip);
+                return;
+            }
+            Err(error) => panic!("{effect:?} compose failed: {error}"),
+        };
+        assert!(stats.frames_written >= 7, "{effect:?}");
+
+        let mut decoder = VideoDecoder::open(&composed).expect("re-open composed");
+        let mut frames = Vec::new();
+        for frame in decoder.by_ref() {
+            frames.push(frame.expect("composed frame"));
+        }
+        // Before the onset the chord still falls in its plain track color.
+        let future = frame_near(&frames, 0.1);
+        assert_pixel_close(future, 88, 76, mint, 14, "future note stays mint");
+        // While sounding, the body and pressed key take the effect color.
+        let sounding = frame_near(&frames, 0.5);
+        let [r, g, b, _] = pixel_at(sounding, 88, 85);
+        match effect {
+            HighlightEffect::Fire => {
+                assert!(
+                    r > 150 && i32::from(r) > i32::from(b) + 50,
+                    "fire body warm orange/gold, got {:?}",
+                    [r, g, b]
+                );
+                let [kr, kg, kb, _] = pixel_at(sounding, 88, 94);
+                assert!(
+                    i32::from(kr) > i32::from(kb) + 40,
+                    "fire key warm, got {:?}",
+                    [kr, kg, kb]
+                );
+            }
+            HighlightEffect::Sparkle => {
+                assert!(
+                    r > 180 && g > 170,
+                    "sparkle body brightens toward warm white, got {:?}",
+                    [r, g, b]
+                );
+            }
+            HighlightEffect::Rainbow => {
+                let diff = (i32::from(r) - i32::from(mint[0])).abs()
+                    + (i32::from(g) - i32::from(mint[1])).abs()
+                    + (i32::from(b) - i32::from(mint[2])).abs();
+                assert!(diff > 45, "rainbow replaces mint, got {:?}", [r, g, b]);
+            }
+            HighlightEffect::Glow => unreachable!(),
+        }
+        drop(decoder);
+        let _ = std::fs::remove_file(&composed);
+    }
+    let _ = std::fs::remove_file(&clip);
 }
 
 fn temp_asset(name: &str, extension: &str) -> PathBuf {
@@ -539,7 +627,7 @@ fn winter_composes_with_audio_passthrough() {
 
 // ---- Sheet-scroll mode: pure CPU, no GPU adapter anywhere in the path ----
 
-use scoreline_core::{MeasureSpan, NoteEvent, Rect, RenderConfig, SheetNoteMeta, StyleType};
+use scoreline_core::{MeasureSpan, NoteEvent, Rect, SheetNoteMeta, StyleType};
 use scoreline_pdf_input::{PageImage, PageTranscription, TranscribedScore};
 use scoreline_sheet::{DEFAULT_BAND, SheetLayer};
 

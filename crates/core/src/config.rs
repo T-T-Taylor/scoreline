@@ -239,6 +239,55 @@ impl StyleType {
     ];
 }
 
+/// Animated light-up effect applied to sounding notes, pressed keys, and
+/// highlighted sheet noteheads. Serialized lowercase so JSON/CLI values
+/// match exactly (`glow`, `fire`, `sparkle`, `rainbow`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HighlightEffect {
+    /// Blend toward the active color (falling notes) or keep the track
+    /// color (pressed keys and sheet heads) — the original behavior.
+    #[default]
+    Glow,
+    /// Sounding notes burn with flickering ember/flame colors.
+    Fire,
+    /// Sounding notes twinkle toward warm white with drifting sparks.
+    Sparkle,
+    /// Sounding notes sweep through the hue wheel.
+    Rainbow,
+}
+
+impl HighlightEffect {
+    /// Every variant, in the order the UI lists them.
+    pub const ALL: [HighlightEffect; 4] = [
+        HighlightEffect::Glow,
+        HighlightEffect::Fire,
+        HighlightEffect::Sparkle,
+        HighlightEffect::Rainbow,
+    ];
+
+    /// Parses a JSON/CLI value (`glow`, `fire`, `sparkle`, `rainbow`).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "glow" | "color" => Some(HighlightEffect::Glow),
+            "fire" | "flame" => Some(HighlightEffect::Fire),
+            "sparkle" | "sparkles" => Some(HighlightEffect::Sparkle),
+            "rainbow" => Some(HighlightEffect::Rainbow),
+            _ => None,
+        }
+    }
+
+    /// Wire/CLI name (`glow`, `fire`, `sparkle`, `rainbow`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HighlightEffect::Glow => "glow",
+            HighlightEffect::Fire => "fire",
+            HighlightEffect::Sparkle => "sparkle",
+            HighlightEffect::Rainbow => "rainbow",
+        }
+    }
+}
+
 /// Colors for one visualization. JSON themes use hex strings, e.g.
 /// `{ "background": "#0E0E13", "note_colors": ["#41D1A7", ...] }`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -250,6 +299,9 @@ pub struct Theme {
     pub note_colors: Vec<Color>,
     /// Color for the currently-sounding part of a note.
     pub active_color: Color,
+    /// Animated light-up effect for sounding notes, pressed keys, and
+    /// highlighted sheet heads (`glow` keeps the plain color behavior).
+    pub highlight_effect: HighlightEffect,
     /// Piano-roll / grid line color — the sheet playhead and the
     /// falling-notes strike line.
     pub grid_color: Color,
@@ -304,6 +356,7 @@ impl Default for Theme {
             background: hex("#0E0E13"),
             note_colors: vec![hex("#41D1A7")], // mint green, all tracks
             active_color: Color::WHITE,
+            highlight_effect: HighlightEffect::Glow,
             grid_color: hex("#26262F"),
             show_line: true,
             paper_color: Color::WHITE,
@@ -509,6 +562,26 @@ mod tests {
         assert_eq!(theme.note_colors, Theme::default().note_colors);
         // Themes saved before the line toggle existed keep the line on.
         assert!(theme.show_line);
+        // Themes saved before light-up effects existed glow as before.
+        assert_eq!(theme.highlight_effect, HighlightEffect::Glow);
+    }
+
+    #[test]
+    fn highlight_effect_parses_and_round_trips() {
+        for effect in HighlightEffect::ALL {
+            assert_eq!(HighlightEffect::parse(effect.as_str()), Some(effect));
+            let json = serde_json::to_string(&effect).unwrap();
+            assert_eq!(json, format!("\"{}\"", effect.as_str()));
+            assert_eq!(serde_json::from_str::<HighlightEffect>(&json).unwrap(), effect);
+        }
+        assert_eq!(HighlightEffect::default(), HighlightEffect::Glow);
+        assert_eq!(HighlightEffect::parse("FLAME"), Some(HighlightEffect::Fire));
+        assert_eq!(HighlightEffect::parse("comet"), None);
+
+        let theme: Theme =
+            serde_json::from_str("{\"background\": \"#101010\", \"highlight_effect\": \"fire\"}")
+                .unwrap();
+        assert_eq!(theme.highlight_effect, HighlightEffect::Fire);
     }
 
     #[test]

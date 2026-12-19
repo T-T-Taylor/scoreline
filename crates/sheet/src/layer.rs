@@ -11,7 +11,10 @@
 //! The draw is pure CPU over RGBA buffers: no GPU, no renderer — the
 //! compositing path and the real-time preview call the same function.
 
-use scoreline_core::{AlignedTimeline, Color, Rect, RenderConfig};
+use scoreline_core::{
+    effect_seed, highlight_tint, AlignedTimeline, Color, HighlightEffect, Rect, RenderConfig,
+    SPARKLE_WARM,
+};
 use scoreline_pdf_input::TranscribedScore;
 
 use crate::scroll::{ScrollKnot, ScrollMap};
@@ -77,6 +80,12 @@ struct ActiveBox {
     /// and sorted — binary-search membership per screen pixel.
     pixels: Vec<i64>,
     color: Color,
+    /// Soft halo color painted on the paper around the head (fire,
+    /// sparkle, rainbow); `None` for the plain glow effect.
+    glow: Option<Color>,
+    /// Halo strength (alpha at the head's edge) and screen-space radius.
+    glow_strength: f32,
+    glow_pad: f32,
 }
 
 /// The ready-to-draw sheet view: strip pixels, scroll map, and the
@@ -1072,13 +1081,49 @@ impl SheetLayer {
                 .iter()
                 .map(|&(x, y)| i64::from(y) * strip_w + i64::from(x))
                 .collect();
+            let base = theme.track_color(spot.track);
+            let seed = effect_seed(
+                f64::from(spot.x) * 0.5,
+                f64::from(spot.y) * 0.5 + f64::from(spot.track) * 13.0,
+            );
+            // Sprite tints quantize their colors so the browser's
+            // per-color sprite cache stays small; boundaries/glows use
+            // the continuous helpers.
+            let color = highlight_tint(
+                theme.highlight_effect,
+                base,
+                theme.active_color,
+                now,
+                seed,
+                true,
+            );
+            let (glow, glow_strength) = match theme.highlight_effect {
+                HighlightEffect::Glow => (None, 0.0),
+                HighlightEffect::Fire => (
+                    Some(highlight_tint(
+                        HighlightEffect::Fire,
+                        base,
+                        theme.active_color,
+                        now,
+                        seed + 1.7,
+                        false,
+                    )),
+                    0.55,
+                ),
+                HighlightEffect::Sparkle => (Some(SPARKLE_WARM), 0.38),
+                HighlightEffect::Rainbow => (Some(color), 0.32),
+            };
+            let glow_pad = (spot.half_h * scale * 1.6).clamp(4.0, 18.0);
             active.push(ActiveBox {
                 x0,
                 x1,
                 y0,
                 y1,
                 pixels,
-                color: theme.track_color(spot.track),
+                color,
+                glow,
+                glow_strength,
+                glow_pad,
             });
         }
 
@@ -1118,9 +1163,30 @@ impl SheetLayer {
             }
             // Boxes covering this row (there are only a few).
             let mut row_boxes: Vec<&ActiveBox> = Vec::with_capacity(active.len());
+            let mut row_glows: Vec<(f32, f32, f32, f32, Color, f32)> = Vec::new();
             for active_box in &active {
-                if (row as f32) >= active_box.y0.floor() && (row as f32) < active_box.y1.ceil() {
+                if (row as f32) >= active_box.y0.floor()
+                    && (row as f32) < active_box.y1.ceil()
+                {
                     row_boxes.push(active_box);
+                }
+                if let Some(glow) = active_box.glow {
+                    let top = active_box.y0 - active_box.glow_pad;
+                    let bottom = active_box.y1 + active_box.glow_pad;
+                    if (row as f32) + 0.5 >= top && (row as f32) + 0.5 < bottom {
+                        let cx = (active_box.x0 + active_box.x1) * 0.5;
+                        let cy = (active_box.y0 + active_box.y1) * 0.5;
+                        let rx = (active_box.x1 - active_box.x0) * 0.5 + active_box.glow_pad;
+                        let ry = (active_box.y1 - active_box.y0) * 0.5 + active_box.glow_pad;
+                        row_glows.push((
+                            cx,
+                            cy,
+                            rx.max(1.0),
+                            ry.max(1.0),
+                            glow,
+                            active_box.glow_strength,
+                        ));
+                    }
                 }
             }
             for col in bx..bx + bw {
@@ -1208,6 +1274,29 @@ impl SheetLayer {
                 let mut ob = ink_color.b * 255.0 * a_ink
                     + paper.b * 255.0 * a_paper
                     + f32::from(frame[out + 2]) * keep;
+
+                // Effect halos: soft elliptical glow around each lit head
+                // on top of paper and ink.
+                if !row_glows.is_empty() {
+                    let px = col as f32 + 0.5;
+                    let py = row as f32 + 0.5;
+                    for &(cx, cy, rx, ry, glow, strength) in &row_glows {
+                        let dx = (px - cx) / rx;
+                        let dy = (py - cy) / ry;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 < 1.0 {
+                            let falloff = 1.0 - d2;
+                            let a = (strength * row_weight * falloff * falloff)
+                                .clamp(0.0, 0.9);
+                            if a > 0.002 {
+                                let inv = 1.0 - a;
+                                or = or * inv + glow.r * 255.0 * a;
+                                og = og * inv + glow.g * 255.0 * a;
+                                ob = ob * inv + glow.b * 255.0 * a;
+                            }
+                        }
+                    }
+                }
 
                 // The playhead line, over everything — unless the
                 // caller turned it off.
@@ -2487,6 +2576,66 @@ mod tests {
                 .chunks(4)
                 .all(|px| px[..3] == [0, 0, 0]),
             "rows below the band stay video"
+        );
+    }
+
+    #[test]
+    fn light_up_effects_tint_heads_and_add_warm_glow() {
+        let score = tiny_score();
+        let timeline = AlignedTimeline::new(vec![aligned(0.0, 0)], 10.0, 44_100, vec![]);
+        let layer = SheetLayer::build(&score, &timeline, 1).expect("builds");
+        let (w, h) = (120_u32, 90_u32);
+        let band = Rect::new(0.0, 0.0, 1.0, 0.5);
+        let draw_with = |effect: HighlightEffect, now: f64| {
+            let config = RenderConfig {
+                theme: scoreline_core::Theme {
+                    highlight_effect: effect,
+                    ..scoreline_core::Theme::default()
+                },
+                ..RenderConfig::default()
+            };
+            let mut frame = vec![0_u8; (w * h * 4) as usize];
+            layer.draw(&mut frame, (w, h), band, now, &config);
+            frame
+        };
+
+        let glow = draw_with(HighlightEffect::Glow, 0.5);
+        // Default glow keeps the mint track color (red modest, green high).
+        assert!(glow[..45 * w as usize * 4]
+            .chunks(4)
+            .any(|px| px[0] < 120 && px[1] > 150 && px[2] > 100));
+
+        let fire = draw_with(HighlightEffect::Fire, 0.5);
+        assert!(
+            fire[..45 * w as usize * 4]
+                .chunks(4)
+                .any(|px| px[0] > 140 && i32::from(px[0]) > i32::from(px[2]) + 40 && px[1] < px[0]),
+            "fire head renders warm orange/gold"
+        );
+        assert_ne!(fire, glow, "fire replaces the mint highlight");
+        // The warm halo tints paper around the head: some band pixel that
+        // was pure white under glow is no longer white under fire.
+        let band_len = 45 * w as usize * 4;
+        let tinted_paper = (0..band_len / 4).any(|i| {
+            let o = i * 4;
+            glow[o..o + 3] == [255, 255, 255] && fire[o..o + 3] != [255, 255, 255]
+        });
+        assert!(tinted_paper, "fire paints a halo on the paper around the head");
+
+        let sparkle = draw_with(HighlightEffect::Sparkle, 0.5);
+        let rainbow = draw_with(HighlightEffect::Rainbow, 0.5);
+        assert_ne!(sparkle, glow, "sparkle changes the head treatment");
+        assert_ne!(rainbow, glow, "rainbow changes the head treatment");
+        assert_eq!(fire, draw_with(HighlightEffect::Fire, 0.5), "deterministic");
+        assert_ne!(
+            fire,
+            draw_with(HighlightEffect::Fire, 0.62),
+            "fire flickers with time"
+        );
+        assert_ne!(
+            rainbow,
+            draw_with(HighlightEffect::Rainbow, 0.9),
+            "rainbow sweeps with time"
         );
     }
 

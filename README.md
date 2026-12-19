@@ -386,6 +386,17 @@ locally.
   Three variants (`RenderConfig.falling_style`: `classic`, `neon`,
   `minimal`) restyle the keybed, notes and guides, and `Theme.show_line`
   toggles the strike line (and the sheet playhead) independently.
+* **Light-up effects (`Theme.highlight_effect`, CLI `--highlight-effect`):**
+  `glow` (default) keeps the selected colors. `fire` ignites sounding notes
+  and pressed keys with ember/orange/gold flicker, flame tongues, and rising
+  embers; `sparkle` twinkles sounding notes toward warm white with drifting
+  cross-shaped sparks; `rainbow` sweeps their hue around the colour wheel
+  with a white-hot core. The same effects tint and halo highlighted sheet
+  noteheads. Every helper in `crates/core/src/effect.rs` is a deterministic
+  pure function of audio time and a per-note seed (mirrored by the browser
+  preview), so exported frames and the live preview match without any RNG
+  state; sheet sprite tints use bounded quantized palettes to keep the
+  preview cache small. Old themes without the field parse as `glow`.
 * **Render pixel contract:** frames are premultiplied RGBA8, tight-packed,
   top row first, in `Rgba8Unorm` (no sRGB conversion) so colors authored as
   sRGB floats map 1:1 onto bytes. Straight-alpha inputs are premultiplied
@@ -413,7 +424,8 @@ locally.
 * **The sheet-scroll band is the printed score, re-flowed:** detected
   systems stack into one uniform-height strip; the playhead anchors a
   third of the band in from the left; sounding notes' ink is recolored
-  outright (not tinted) to the track color, coverage-driven so
+  outright (not tinted) to the track color — or to the theme's light-up
+  effect tint with a soft halo on the paper — coverage-driven so
   anti-aliased noteheads keep their shape. Highlights key on the exact
   identity triple `(score_start, pitch, track)` the alignment preserves.
 * **Sheet geometry reconciles two sources of truth:** detection boxes

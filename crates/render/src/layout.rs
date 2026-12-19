@@ -8,7 +8,11 @@
 //! Colors are straight (non-premultiplied) alpha from core config; the
 //! renderer premultiplies at draw time.
 
-use scoreline_core::{AlignedTimeline, Color, FallingStyle, Rect, RenderConfig};
+use scoreline_core::{
+    effect_seed, flicker, highlight_tint, rainbow_color, AlignedNoteEvent, AlignedTimeline, Color,
+    FallingStyle, HighlightEffect, Rect, RenderConfig, Theme, FIRE_AMBER, FIRE_FLAME, FIRE_GOLD,
+    SPARKLE_WARM,
+};
 
 /// Lowest pitch mapped across the region (piano range: A0).
 pub const MIN_PITCH: u8 = 21;
@@ -132,6 +136,259 @@ pub fn white_keys_below(pitch: u8) -> usize {
 }
 
 /// Key width/height and position on the keyboard, in region pixels.
+/// Deterministic per-note seed shared with the browser preview.
+fn note_effect_seed(note: &AlignedNoteEvent) -> f64 {
+    effect_seed(
+        note.audio_start,
+        f64::from(note.pitch) + f64::from(note.track) * 13.0 + 1.0,
+    )
+}
+
+/// Color of a sounding note's body under the theme's light-up effect.
+/// `Glow` keeps the original blend toward `active_color`; the animated
+/// effects replace that color outright.
+fn note_effect_color(theme: &Theme, base: Color, note: &AlignedNoteEvent, now: f64) -> Color {
+    if theme.highlight_effect == HighlightEffect::Glow {
+        base.lerp(theme.active_color, ACTIVE_GLOW)
+    } else {
+        highlight_tint(
+            theme.highlight_effect,
+            base,
+            theme.active_color,
+            now,
+            note_effect_seed(note),
+            false,
+        )
+    }
+}
+
+/// Halo color behind a sounding note under each effect.
+fn note_effect_glow(theme: &Theme, note: &AlignedNoteEvent, now: f64) -> Color {
+    let seed = note_effect_seed(note);
+    let base = theme.track_color(note.track);
+    match theme.highlight_effect {
+        HighlightEffect::Glow => base,
+        HighlightEffect::Fire => FIRE_FLAME.lerp(FIRE_GOLD, 0.35 * flicker(now, seed + 1.3)),
+        HighlightEffect::Sparkle => {
+            base.lerp(theme.active_color, 0.35).lerp(SPARKLE_WARM, 0.5)
+        }
+        HighlightEffect::Rainbow => rainbow_color(now + 0.12, seed),
+    }
+}
+
+/// Color of a pressed key under the theme's light-up effect.
+fn key_effect_color(theme: &Theme, track: u16, pitch: u8, now: f64) -> Color {
+    let base = theme.track_color(track);
+    if theme.highlight_effect == HighlightEffect::Glow {
+        return base;
+    }
+    let seed = effect_seed(f64::from(pitch), f64::from(track) * 13.0 + 5.0);
+    highlight_tint(
+        theme.highlight_effect,
+        base,
+        theme.active_color,
+        now,
+        seed,
+        false,
+    )
+}
+
+/// Fire dressing over a sounding note: hot core layers, side flame
+/// tongues licking upward, and embers lifting off the bar.
+#[allow(clippy::too_many_arguments)]
+fn fire_dressing(
+    quads: &mut Vec<NoteQuad>,
+    region: Rect,
+    x: f32,
+    note_w: f32,
+    top: f32,
+    bottom: f32,
+    alpha: f32,
+    now: f64,
+    seed: f64,
+) {
+    let h = bottom - top;
+    if h <= 0.0 {
+        return;
+    }
+    // Inner flame core, narrower and brighter as the flicker peaks.
+    let f = flicker(now, seed + 0.7);
+    let core_w = note_w * (0.52 + 0.14 * f);
+    let core_x =
+        x + (note_w - core_w) * 0.5 + (now * 13.0 + seed).sin() as f32 * note_w * 0.05;
+    push_clamped(
+        quads,
+        NoteQuad {
+            x: core_x,
+            y: top + h * 0.06,
+            width: core_w,
+            height: h * 0.82,
+            color: Color { a: alpha * 0.60, ..FIRE_FLAME },
+            kind: QuadKind::NoteGlow,
+        },
+        region,
+    );
+    // White-gold heat at the leading (bottom) end.
+    let hot_w = note_w * (0.28 + 0.10 * flicker(now, seed + 2.3));
+    let hot_h = h * (0.42 + 0.16 * flicker(now, seed + 4.1));
+    push_clamped(
+        quads,
+        NoteQuad {
+            x: x + (note_w - hot_w) * 0.5,
+            y: bottom - hot_h,
+            width: hot_w,
+            height: hot_h,
+            color: Color { a: alpha * 0.85, ..FIRE_GOLD },
+            kind: QuadKind::NoteGlow,
+        },
+        region,
+    );
+
+    // Flame tongues licking up both sides, concentrated near the bottom.
+    for i in 0..4 {
+        let fi = f64::from(i);
+        let n = flicker(now + fi * 0.13, seed + fi * 1.37 + 2.0);
+        let tongue_h = (h * (0.16 + 0.26 * n)).max(3.0);
+        let tongue_w = note_w * (0.20 + 0.12 * n);
+        let left = i % 2 == 0;
+        let jitter = (now as f32 * 6.3 + i as f32 * 2.1 + seed as f32).sin() * note_w * 0.18;
+        let tx = if left {
+            x - tongue_w * 0.55 + jitter * 0.4
+        } else {
+            x + note_w - tongue_w * 0.45 - jitter * 0.4
+        };
+        let ty = bottom - tongue_h - h * 0.06 * i as f32;
+        let color = if left { FIRE_FLAME } else { FIRE_AMBER };
+        push_clamped(
+            quads,
+            NoteQuad {
+                x: tx,
+                y: ty,
+                width: tongue_w,
+                height: tongue_h,
+                color: Color { a: alpha * (0.50 + 0.30 * n), ..color },
+                kind: QuadKind::NoteGlow,
+            },
+            region,
+        );
+    }
+
+    // Embers lifting off the note.
+    let ember = (note_w * 0.14).clamp(1.5, 4.0);
+    for i in 0..5 {
+        let fi = f64::from(i);
+        let rise = (now * (0.75 + 0.11 * fi) + seed * 0.37 + fi * 0.23).rem_euclid(1.0) as f32;
+        let ex = x
+            + note_w
+                * (0.10
+                    + 0.80 * ((seed as f32 * 0.61 + i as f32 * 1.91 + rise * 4.0).sin().abs()));
+        let ey = bottom - rise * (h + 26.0);
+        let size = ember * (1.0 - 0.55 * rise);
+        let color = if i % 3 == 0 { FIRE_GOLD } else { FIRE_AMBER };
+        push_clamped(
+            quads,
+            NoteQuad {
+                x: ex - size * 0.5,
+                y: ey - size * 0.5,
+                width: size,
+                height: size,
+                color: Color { a: alpha * (1.0 - rise) * 0.9, ..color },
+                kind: QuadKind::NoteGlow,
+            },
+            region,
+        );
+    }
+}
+
+/// Sparkle dressing over a sounding note: tiny twinkling crosses that
+/// drift upward along the bar, appearing and vanishing with the flicker.
+#[allow(clippy::too_many_arguments)]
+fn sparkle_dressing(
+    quads: &mut Vec<NoteQuad>,
+    region: Rect,
+    x: f32,
+    note_w: f32,
+    top: f32,
+    bottom: f32,
+    alpha: f32,
+    now: f64,
+    seed: f64,
+) {
+    let h = bottom - top;
+    if h <= 0.0 {
+        return;
+    }
+    let size = (note_w * 0.16).clamp(1.5, 4.5);
+    for i in 0..5 {
+        let fi = f64::from(i);
+        let tw = flicker(now + fi * 0.27, seed + fi * 2.17 + 1.0);
+        if tw < 0.30 {
+            continue;
+        }
+        let drift =
+            (now * (0.35 + 0.07 * fi) + seed * 0.41 + fi * 0.19).rem_euclid(1.0) as f32;
+        let sx = x
+            + note_w
+                * (0.05
+                    + 0.90 * ((seed as f32 * 0.53 + i as f32 * 1.73 + drift * 3.1).sin().abs()));
+        let sy = bottom - drift * h;
+        let s = size * (0.55 + 0.55 * tw);
+        let color = Color { a: alpha * tw, ..SPARKLE_WARM };
+        push_clamped(
+            quads,
+            NoteQuad {
+                x: sx - s,
+                y: sy - s * 0.2,
+                width: s * 2.0,
+                height: s * 0.4,
+                color,
+                kind: QuadKind::NoteGlow,
+            },
+            region,
+        );
+        push_clamped(
+            quads,
+            NoteQuad {
+                x: sx - s * 0.2,
+                y: sy - s,
+                width: s * 0.4,
+                height: s * 2.0,
+                color,
+                kind: QuadKind::NoteGlow,
+            },
+            region,
+        );
+    }
+}
+
+/// Rainbow dressing: a slender white-hot core down the note's centre so
+/// the hue-cycled body reads as glowing rather than merely painted.
+fn rainbow_dressing(
+    quads: &mut Vec<NoteQuad>,
+    region: Rect,
+    x: f32,
+    note_w: f32,
+    top: f32,
+    bottom: f32,
+    alpha: f32,
+) {
+    let core_w = (note_w * 0.30).max(1.0);
+    push_clamped(
+        quads,
+        NoteQuad {
+            x: x + (note_w - core_w) * 0.5,
+            y: top,
+            width: core_w,
+            height: bottom - top,
+            color: Color { a: alpha * 0.35, ..Color::WHITE },
+            kind: QuadKind::NoteGlow,
+        },
+        region,
+    );
+}
+
+/// The pixel box of one piano key (`height` is the black-key height for
+/// sharps).
 struct KeyBox {
     x: f32,
     width: f32,
@@ -273,7 +530,9 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
             // Classic recolors the pressed white key outright; neon and
             // minimal draw a dedicated lit overlay after the keybed.
             let fill = match (style, lit_track) {
-                (FallingStyle::Classic, Some(track)) => theme.track_color(track),
+                (FallingStyle::Classic, Some(track)) => {
+                    key_effect_color(theme, track, pitch, ctx.now)
+                }
                 _ => white_key,
             };
             // Classic keys are full height; neon/minimal inset slightly so
@@ -315,10 +574,13 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
             let lit_track = lit[usize::from(pitch - MIN_PITCH)];
             let base = black_key;
             let fill = match lit_track {
-                Some(track) => match style {
-                    FallingStyle::Minimal => theme.track_color(track),
-                    _ => theme.track_color(track).lerp(Color::WHITE, 0.08),
-                },
+                Some(track) => {
+                    let color = key_effect_color(theme, track, pitch, ctx.now);
+                    match style {
+                        FallingStyle::Minimal => color,
+                        _ => color.lerp(Color::WHITE, 0.08),
+                    }
+                }
                 None => base,
             };
             quads.push(NoteQuad {
@@ -340,7 +602,7 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                     continue;
                 };
                 let key = key_box(pitch, region, key_top, white_w);
-                let color = theme.track_color(track);
+                let color = key_effect_color(theme, track, pitch, ctx.now);
                 if style == FallingStyle::Neon {
                     let pad = (white_w * 0.20).max(1.0);
                     let glow = Color { a: 0.30, ..color };
@@ -481,9 +743,14 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
         let alpha = base.a * opacity;
         let sounding = note.audio_start <= ctx.now;
         let painted = if sounding {
-            base.lerp(theme.active_color, ACTIVE_GLOW)
+            note_effect_color(theme, base, note, ctx.now)
         } else {
             base
+        };
+        let effect_glow = if sounding && theme.highlight_effect != HighlightEffect::Glow {
+            Some(note_effect_glow(theme, note, ctx.now))
+        } else {
+            None
         };
 
         if style == FallingStyle::Neon {
@@ -495,8 +762,21 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                 height: (bottom - top) + pad * 0.5,
                 color: Color {
                     a: alpha * if sounding { 0.42 } else { 0.26 },
-                    ..base
+                    ..effect_glow.unwrap_or(base)
                 },
+                kind: QuadKind::NoteGlow,
+            };
+            push_clamped(&mut quads, glow, region);
+        } else if let Some(glow_color) = effect_glow {
+            // Classic/minimal have no built-in note halo; effects bring
+            // their own soft glow so fire/sparkle/rainbow read clearly.
+            let pad = (white_w * 0.18).max(1.0);
+            let glow = NoteQuad {
+                x: x - pad,
+                y: top - pad * 0.5,
+                width: note_w + pad * 2.0,
+                height: (bottom - top) + pad * 0.5,
+                color: Color { a: alpha * 0.34, ..glow_color },
                 kind: QuadKind::NoteGlow,
             };
             push_clamped(&mut quads, glow, region);
@@ -511,6 +791,22 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
             kind: QuadKind::NoteBody,
         };
         push_clamped(&mut quads, body, region);
+
+        if sounding {
+            let seed = note_effect_seed(note);
+            match theme.highlight_effect {
+                HighlightEffect::Glow => {}
+                HighlightEffect::Fire => fire_dressing(
+                    &mut quads, region, x, note_w, top, bottom, alpha, ctx.now, seed,
+                ),
+                HighlightEffect::Sparkle => sparkle_dressing(
+                    &mut quads, region, x, note_w, top, bottom, alpha, ctx.now, seed,
+                ),
+                HighlightEffect::Rainbow => {
+                    rainbow_dressing(&mut quads, region, x, note_w, top, bottom, alpha)
+                }
+            }
+        }
     }
 
     quads
@@ -845,5 +1141,109 @@ mod tests {
         let notes_tl = timeline(vec![aligned_note(60, 0.0, 0.5, 0)]);
         let context = ctx(&notes_tl, &config, 0.0);
         assert!(falling_quads(&context).is_empty());
+    }
+
+    fn effect_config(effect: HighlightEffect) -> RenderConfig {
+        RenderConfig {
+            theme: scoreline_core::Theme {
+                highlight_effect: effect,
+                ..scoreline_core::Theme::default()
+            },
+            ..RenderConfig::default()
+        }
+    }
+
+    #[test]
+    fn light_up_effects_animate_sounding_notes_and_keys() {
+        let timeline = timeline(vec![aligned_note(60, 1.0, 1.5, 0)]);
+        let base = scoreline_core::Theme::default().track_color(0);
+        let white_w = CANVAS.0 / WHITE_KEY_COUNT as f32;
+        let c4_left = white_keys_below(60) as f32 * white_w;
+
+        for effect in HighlightEffect::ALL {
+            let config = effect_config(effect);
+            let quads = falling_quads(&ctx(&timeline, &config, 1.2));
+            let bodies = notes(&quads);
+            assert_eq!(bodies.len(), 1, "{effect:?}: body count unchanged");
+            let body = bodies[0];
+            match effect {
+                HighlightEffect::Glow => {
+                    assert!(body.color.r > base.r, "glow blends toward active: {body:?}");
+                    let key = quads
+                        .iter()
+                        .find(|q| q.kind == QuadKind::KeyboardWhite
+                            && q.x >= c4_left - 1.0
+                            && q.x + q.width <= c4_left + white_w + 1.0)
+                        .expect("C4 key");
+                    assert!((key.color.r - base.r).abs() < 1e-3, "glow key stays track color");
+                }
+                HighlightEffect::Fire => {
+                    assert!(
+                        body.color.r > body.color.b + 0.35 && body.color.r >= body.color.g,
+                        "fire body is ember/orange: {:?}",
+                        body.color
+                    );
+                    let key = quads
+                        .iter()
+                        .find(|q| q.kind == QuadKind::KeyboardWhite
+                            && q.x >= c4_left - 1.0
+                            && q.x + q.width <= c4_left + white_w + 1.0)
+                        .expect("C4 key");
+                    assert!(key.color.r > key.color.b + 0.25, "fire key burns: {:?}", key.color);
+                    let glow_count = quads
+                        .iter()
+                        .filter(|q| q.kind == QuadKind::NoteGlow)
+                        .count();
+                    assert!(glow_count >= 6, "fire adds core, tongues, embers: {glow_count}");
+                }
+                HighlightEffect::Sparkle => {
+                    assert!(
+                        body.color.r > base.r && body.color.g >= base.g,
+                        "sparkle brightens toward warm white: {:?}",
+                        body.color
+                    );
+                    assert!(
+                        quads.iter().any(|q| q.kind == QuadKind::NoteGlow),
+                        "sparkle adds twinkle quads"
+                    );
+                }
+                HighlightEffect::Rainbow => {
+                    assert_ne!(body.color, base);
+                    assert!(
+                        (body.color.r - base.r).abs()
+                            + (body.color.g - base.g).abs()
+                            + (body.color.b - base.b).abs()
+                            > 0.3,
+                        "rainbow replaces the mint body: {:?}",
+                        body.color
+                    );
+                }
+            }
+
+            // Same time → same quads; later time animates the effect.
+            let again = falling_quads(&ctx(&timeline, &config, 1.2));
+            assert_eq!(quads, again, "{effect:?} must be deterministic");
+            let later = falling_quads(&ctx(&timeline, &config, 1.26));
+            let later_body = notes(&later)[0];
+            if effect != HighlightEffect::Glow {
+                assert_ne!(body.color, later_body.color, "{effect:?} must animate");
+            }
+        }
+    }
+
+    #[test]
+    fn light_up_effects_leave_future_notes_untouched() {
+        let timeline = timeline(vec![aligned_note(60, 1.0, 1.5, 0)]);
+        let base = scoreline_core::Theme::default().track_color(0);
+        // Before the onset the note is still falling: no effect dressing.
+        let future = falling_quads(&ctx(&timeline, &effect_config(HighlightEffect::Fire), 0.5));
+        let bodies = notes(&future);
+        assert_eq!(bodies.len(), 1);
+        assert!((bodies[0].color.r - base.r).abs() < 1e-4, "future note keeps track color");
+        assert!(bodies[0].color.g > bodies[0].color.b, "still mint, not fire");
+        assert!(
+            future.iter().all(|q| q.kind != QuadKind::NoteGlow),
+            "no fire dressing on future notes"
+        );
     }
 }

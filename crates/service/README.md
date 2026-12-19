@@ -143,6 +143,16 @@ or `bold-italic`) and `timeout_text_color` (`#RRGGBB`, default `#FFFFFF`);
 their columns have matching NOT NULL defaults so existing renders keep
 the original white bold look.
 
+`theme.highlight_effect` selects how sounding notes, pressed keys, and
+highlighted sheet noteheads light up: `glow` (default — the selected
+track/active colors), `fire` (flickering embers, flames and rising
+sparks), `sparkle` (twinkling warm-white sparks), or `rainbow` (cycling
+hues with a white-hot core). The editor exposes it as **Light-up effect**
+and sends it inside the render's theme JSON; the worker validates the
+typed `Theme`, and themes saved before the field existed parse as `glow`.
+The effect helpers live in `scoreline-core` and are mirrored by the
+browser preview, so preview and export animate identically.
+
 Every project/asset/render query is scoped by the authenticated tenant —
 foreign rows read as 404, never as a leak. Uploads stream to a temp file
 under the shared volume and are moved into place (no whole-file buffering);

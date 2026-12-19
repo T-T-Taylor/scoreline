@@ -49,6 +49,7 @@
 
   type Style = "sheet" | "falling";
   type FallingStyle = "classic" | "neon" | "minimal";
+  type HighlightEffect = "glow" | "fire" | "sparkle" | "rainbow";
   type TimeoutTextStyle = "bold" | "regular" | "italic" | "bold-italic";
   type BandHandle = "nw" | "ne" | "sw" | "se" | "n" | "e" | "s" | "w";
   type CropHandle = "nw" | "ne" | "sw" | "se";
@@ -69,6 +70,7 @@
     background: string;
     note_colors: string[];
     active_color: string;
+    highlight_effect: HighlightEffect;
     grid_color: string;
     show_line: boolean;
     paper_color: string;
@@ -147,6 +149,7 @@
       background: "#0E0E13",
       note_colors: ["#41D1A7"],
       active_color: "#FFFFFF",
+      highlight_effect: "glow",
       grid_color: "#26262F",
       show_line: true,
       paper_color: "#FFFFFF",
@@ -383,6 +386,126 @@
       b: from.b + (to.b - from.b) * amount,
       a: from.a + (to.a - from.a) * amount,
     };
+  }
+
+  // Light-up effect helpers mirror `crates/core/src/effect.rs`. Pure
+  // functions of audio time and a per-note seed so preview matches export.
+  const FIRE_EMBER: Rgba = { r: 0.58, g: 0.09, b: 0.02, a: 1 };
+  const FIRE_FLAME: Rgba = { r: 1.0, g: 0.32, b: 0.04, a: 1 };
+  const FIRE_AMBER: Rgba = { r: 1.0, g: 0.64, b: 0.12, a: 1 };
+  const FIRE_GOLD: Rgba = { r: 1.0, g: 0.88, b: 0.50, a: 1 };
+  const SPARKLE_WARM: Rgba = { r: 1.0, g: 0.95, b: 0.72, a: 1 };
+  const FIRE_PALETTE: Rgba[] = [FIRE_EMBER, FIRE_FLAME, FIRE_AMBER, FIRE_GOLD];
+  const SPARKLE_LEVELS = [0.25, 0.45, 0.65, 0.85];
+
+  function effectSeed(a: number, b: number): number {
+    const v = a * 2.173 + b * 4.319;
+    return ((v % 11) + 11) % 11;
+  }
+
+  function flicker(now: number, seed: number): number {
+    const v =
+      0.5 +
+      0.24 * Math.sin(now * 11.3 + seed * 2.17) +
+      0.16 * Math.sin(now * 17.7 + seed * 4.31) +
+      0.1 * Math.sin(now * 29.1 + seed * 7.73);
+    return clamp(v, 0, 1);
+  }
+
+  function fireColor(now: number, seed: number): Rgba {
+    const f = flicker(now, seed);
+    if (f < 0.35) return lerpRgba(FIRE_EMBER, FIRE_FLAME, f / 0.35);
+    if (f < 0.7) return lerpRgba(FIRE_FLAME, FIRE_AMBER, (f - 0.35) / 0.35);
+    return lerpRgba(FIRE_AMBER, FIRE_GOLD, (f - 0.7) / 0.3);
+  }
+
+  function firePalette(now: number, seed: number): Rgba {
+    const index = Math.min(3, Math.floor(flicker(now, seed) * 3.999));
+    return FIRE_PALETTE[index];
+  }
+
+  function sparkleColor(base: Rgba, active: Rgba, now: number, seed: number): Rgba {
+    const glow = lerpRgba(base, active, 0.35);
+    return lerpRgba(glow, SPARKLE_WARM, 0.25 + 0.65 * flicker(now, seed));
+  }
+
+  function sparklePalette(base: Rgba, active: Rgba, now: number, seed: number): Rgba {
+    const index = Math.min(3, Math.floor(flicker(now, seed) * 3.999));
+    return lerpRgba(lerpRgba(base, active, 0.35), SPARKLE_WARM, SPARKLE_LEVELS[index]);
+  }
+
+  function hsvColor(h: number, s: number, v: number): Rgba {
+    const hue = (((h % 1) + 1) % 1) * 6;
+    const sector = Math.floor(hue);
+    const f = hue - sector;
+    const p = v * (1 - s);
+    const q = v * (1 - s * f);
+    const t = v * (1 - s * (1 - f));
+    let r = v;
+    let g = t;
+    let b = p;
+    switch (((sector % 6) + 6) % 6) {
+      case 0:
+        [r, g, b] = [v, t, p];
+        break;
+      case 1:
+        [r, g, b] = [q, v, p];
+        break;
+      case 2:
+        [r, g, b] = [p, v, t];
+        break;
+      case 3:
+        [r, g, b] = [p, q, v];
+        break;
+      case 4:
+        [r, g, b] = [t, p, v];
+        break;
+      default:
+        [r, g, b] = [v, p, q];
+    }
+    return { r, g, b, a: 1 };
+  }
+
+  function rainbowColor(now: number, seed: number): Rgba {
+    const raw = now * 0.42 + seed * 0.091;
+    return hsvColor(raw - Math.floor(raw), 0.85, 1);
+  }
+
+  function rainbowPalette(now: number, seed: number): Rgba {
+    const steps = 24;
+    const raw = now * 0.42 + seed * 0.091;
+    const wrapped = raw - Math.floor(raw);
+    return hsvColor(Math.floor(wrapped * steps) / steps, 0.85, 1);
+  }
+
+  function highlightTint(
+    effect: HighlightEffect,
+    base: Rgba,
+    active: Rgba,
+    now: number,
+    seed: number,
+    quantized: boolean,
+  ): Rgba {
+    switch (effect) {
+      case "glow":
+        return base;
+      case "fire":
+        return quantized ? firePalette(now, seed) : fireColor(now, seed);
+      case "sparkle":
+        return quantized
+          ? sparklePalette(base, active, now, seed)
+          : sparkleColor(base, active, now, seed);
+      case "rainbow":
+        return quantized ? rainbowPalette(now, seed) : rainbowColor(now, seed);
+    }
+  }
+
+  function rgbaHex(color: Rgba): string {
+    const channel = (value: number) =>
+      Math.round(clamp(value, 0, 1) * 255)
+        .toString(16)
+        .padStart(2, "0");
+    return `#${channel(color.r)}${channel(color.g)}${channel(color.b)}`;
   }
 
   function timeoutPhase(
@@ -1370,6 +1493,7 @@
       customWidth,
       customHeight,
       theme.active_color,
+      theme.highlight_effect,
       theme.grid_color,
       theme.show_line,
       fallingStyle,
@@ -1716,8 +1840,14 @@
       dy: number;
       dw: number;
       dh: number;
+      tint: string;
+      glow: Rgba | null;
+      glowStrength: number;
+      glowPad: number;
     }[] = [];
     const highlights = sheet.highlights;
+    const effect = theme.highlight_effect;
+    const activeRgba = parseHexColor(theme.active_color);
     for (let index = 0; index < highlights.length; index++) {
       const highlight = highlights[index];
       if (highlight.audio_start <= now && now < highlight.audio_end) {
@@ -1728,7 +1858,36 @@
         const dw = bounds.width * scale;
         const dh = bounds.height * scale;
         if (dx + dw < 0 || dx > bw || dy + dh < 0 || dy > bh) continue;
-        active.push({ index, dx, dy, dw, dh });
+        const base = parseHexColor(trackColorHex(highlight.track));
+        const seed = effectSeed(
+          highlight.x * 0.5,
+          highlight.y * 0.5 + highlight.track * 13.0,
+        );
+        const tint = highlightTint(effect, base, activeRgba, now, seed, true);
+        let glow: Rgba | null = null;
+        let glowStrength = 0;
+        if (effect === "fire") {
+          glow = highlightTint("fire", base, activeRgba, now, seed + 1.7, false);
+          glowStrength = 0.55;
+        } else if (effect === "sparkle") {
+          glow = SPARKLE_WARM;
+          glowStrength = 0.38;
+        } else if (effect === "rainbow") {
+          glow = tint;
+          glowStrength = 0.32;
+        }
+        const glowPad = clamp(highlight.half_h * scale * 1.6, 4, 18);
+        active.push({
+          index,
+          dx,
+          dy,
+          dw,
+          dh,
+          tint: rgbaHex(tint),
+          glow,
+          glowStrength,
+          glowPad,
+        });
       }
     }
 
@@ -1766,9 +1925,34 @@
     bctx.imageSmoothingEnabled = true;
     for (let at = active.length - 1; at >= 0; at--) {
       const item = active[at];
-      const highlight = highlights[item.index];
-      const sprite = coloredHighlightSprite(item.index, trackColorHex(highlight.track));
+      const sprite = coloredHighlightSprite(item.index, item.tint);
       if (sprite) bctx.drawImage(sprite, item.dx, item.dy, item.dw, item.dh);
+    }
+
+    // Effect halos: soft elliptical glow around each lit head, painted
+    // over paper and ink (mirrors the Rust sheet highlighter).
+    if (active.some((item) => item.glow)) {
+      bctx.save();
+      for (const item of active) {
+        if (!item.glow) continue;
+        const cx = item.dx + item.dw * 0.5;
+        const cy = item.dy + item.dh * 0.5;
+        const rx = item.dw * 0.5 + item.glowPad;
+        const ry = item.dh * 0.5 + item.glowPad;
+        bctx.save();
+        bctx.translate(cx, cy);
+        bctx.scale(rx, ry);
+        const gradient = bctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+        const strength = item.glowStrength;
+        gradient.addColorStop(0, cssRgba(item.glow, strength));
+        gradient.addColorStop(0.5, cssRgba(item.glow, strength * 0.5625));
+        gradient.addColorStop(0.8, cssRgba(item.glow, strength * 0.1296));
+        gradient.addColorStop(1, cssRgba(item.glow, 0));
+        bctx.fillStyle = gradient;
+        bctx.fillRect(-1, -1, 2, 2);
+        bctx.restore();
+      }
+      bctx.restore();
     }
 
     const fade = clamp(theme.edge_fade, 0, 0.45);
@@ -1842,6 +2026,81 @@
     return { r: r / 255, g: g / 255, b: b / 255, a };
   }
 
+  // Fire/sparkle overdressing on sounding note bars; mirrors
+  // `fire_dressing` / `sparkle_dressing` in crates/render/src/layout.rs.
+  function drawFireDressing(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    noteW: number,
+    top: number,
+    bottom: number,
+    alpha: number,
+    now: number,
+    seed: number,
+  ) {
+    const h = bottom - top;
+    if (!(h > 0)) return;
+    const f = flicker(now, seed + 0.7);
+    const coreW = noteW * (0.52 + 0.14 * f);
+    const coreX = x + (noteW - coreW) * 0.5 + Math.sin(now * 13 + seed) * noteW * 0.05;
+    ctx.fillStyle = cssRgba(FIRE_FLAME, alpha * 0.6);
+    ctx.fillRect(coreX, top + h * 0.06, coreW, h * 0.82);
+    const hotW = noteW * (0.28 + 0.1 * flicker(now, seed + 2.3));
+    const hotH = h * (0.42 + 0.16 * flicker(now, seed + 4.1));
+    ctx.fillStyle = cssRgba(FIRE_GOLD, alpha * 0.85);
+    ctx.fillRect(x + (noteW - hotW) * 0.5, bottom - hotH, hotW, hotH);
+    for (let i = 0; i < 4; i++) {
+      const n = flicker(now + i * 0.13, seed + i * 1.37 + 2.0);
+      const tongueH = Math.max(h * (0.16 + 0.26 * n), 3);
+      const tongueW = noteW * (0.2 + 0.12 * n);
+      const left = i % 2 === 0;
+      const jitter = Math.sin(now * 6.3 + i * 2.1 + seed) * noteW * 0.18;
+      const tx = left ? x - tongueW * 0.55 + jitter * 0.4 : x + noteW - tongueW * 0.45 - jitter * 0.4;
+      const ty = bottom - tongueH - h * 0.06 * i;
+      ctx.fillStyle = cssRgba(left ? FIRE_FLAME : FIRE_AMBER, alpha * (0.5 + 0.3 * n));
+      ctx.fillRect(tx, ty, tongueW, tongueH);
+    }
+    const ember = clamp(noteW * 0.14, 1.5, 4.0);
+    for (let i = 0; i < 5; i++) {
+      const raw = now * (0.75 + 0.11 * i) + seed * 0.37 + i * 0.23;
+      const rise = ((raw % 1) + 1) % 1;
+      const ex =
+        x + noteW * (0.1 + 0.8 * Math.abs(Math.sin(seed * 0.61 + i * 1.91 + rise * 4)));
+      const ey = bottom - rise * (h + 26);
+      const size = ember * (1 - 0.55 * rise);
+      ctx.fillStyle = cssRgba(i % 3 === 0 ? FIRE_GOLD : FIRE_AMBER, alpha * (1 - rise) * 0.9);
+      ctx.fillRect(ex - size * 0.5, ey - size * 0.5, size, size);
+    }
+  }
+
+  function drawSparkleDressing(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    noteW: number,
+    top: number,
+    bottom: number,
+    alpha: number,
+    now: number,
+    seed: number,
+  ) {
+    const h = bottom - top;
+    if (!(h > 0)) return;
+    const size = clamp(noteW * 0.16, 1.5, 4.5);
+    for (let i = 0; i < 5; i++) {
+      const tw = flicker(now + i * 0.27, seed + i * 2.17 + 1.0);
+      if (tw < 0.3) continue;
+      const raw = now * (0.35 + 0.07 * i) + seed * 0.41 + i * 0.19;
+      const drift = ((raw % 1) + 1) % 1;
+      const sx =
+        x + noteW * (0.05 + 0.9 * Math.abs(Math.sin(seed * 0.53 + i * 1.73 + drift * 3.1)));
+      const sy = bottom - drift * h;
+      const s = size * (0.55 + 0.55 * tw);
+      ctx.fillStyle = cssRgba(SPARKLE_WARM, alpha * tw);
+      ctx.fillRect(sx - s, sy - s * 0.2, s * 2, s * 0.4);
+      ctx.fillRect(sx - s * 0.2, sy - s, s * 0.4, s * 2);
+    }
+  }
+
   function drawFalling(
     ctx: CanvasRenderingContext2D,
     width: number,
@@ -1852,6 +2111,7 @@
     const overlayOpacity = clamp(opacity, 0, 1);
     const active = parseHexColor(theme.active_color);
     const grid = parseHexColor(theme.grid_color);
+    const effect = theme.highlight_effect;
     const s = canvasDpr;
     const pxPerSecond = (height * STRIKE_LINE_FRACTION) / LOOKAHEAD_SECONDS;
     const lineY = height * STRIKE_LINE_FRACTION;
@@ -1904,6 +2164,29 @@
       }
     }
     const trackRgba = (track: number) => parseHexColor(trackColorHex(track));
+    const keyTint = (track: number, pitch: number): Rgba =>
+      effect === "glow"
+        ? trackRgba(track)
+        : highlightTint(
+            effect,
+            trackRgba(track),
+            active,
+            now,
+            effectSeed(pitch, track * 13.0 + 5.0),
+            false,
+          );
+    const noteGlow = (base: Rgba, seed: number): Rgba => {
+      switch (effect) {
+        case "fire":
+          return lerpRgba(FIRE_FLAME, FIRE_GOLD, 0.35 * flicker(now, seed + 1.3));
+        case "sparkle":
+          return lerpRgba(lerpRgba(base, active, 0.35), SPARKLE_WARM, 0.5);
+        case "rainbow":
+          return rainbowColor(now + 0.12, seed);
+        default:
+          return base;
+      }
+    };
 
     if (kbHeight > 0) {
       ctx.fillStyle = cssRgba(style === "neon" ? keyGap : keyboardBack);
@@ -1922,7 +2205,7 @@
         const x = index * whiteW;
         const track = lit[pitch - MIN_PITCH];
         const litClassic = style === "classic" && track !== null;
-        ctx.fillStyle = cssRgba(litClassic ? trackRgba(track as number) : whiteKey);
+        ctx.fillStyle = cssRgba(litClassic ? keyTint(track as number, pitch) : whiteKey);
         if (style === "neon") {
           ctx.fillRect(
             x + gap,
@@ -1947,7 +2230,7 @@
         const track = lit[pitch - MIN_PITCH];
         let fill = blackKey;
         if (track !== null) {
-          const base = trackRgba(track);
+          const base = keyTint(track, pitch);
           fill = style === "minimal" ? base : lerpRgba(base, white, 0.08);
         }
         ctx.fillStyle = cssRgba(fill);
@@ -1958,7 +2241,7 @@
           const track = lit[pitch - MIN_PITCH];
           if (track === null) continue;
           const key = keyBox(pitch, whiteW, kbHeight);
-          const color = trackRgba(track);
+          const color = keyTint(track, pitch);
           if (style === "neon") {
             const pad = Math.max(whiteW * 0.2, s);
             ctx.fillStyle = cssRgba(color, 0.3);
@@ -2021,10 +2304,25 @@
       const base = parseHexColor(trackColorHex(note.track));
       const alpha = base.a * overlayOpacity;
       const sounding = note.audio_start <= now;
-      const painted = sounding ? lerpRgba(base, active, ACTIVE_GLOW) : base;
+      const seed = effectSeed(note.audio_start, note.pitch + note.track * 13.0 + 1.0);
+      const painted = sounding
+        ? effect === "glow"
+          ? lerpRgba(base, active, ACTIVE_GLOW)
+          : highlightTint(effect, base, active, now, seed, false)
+        : base;
+      const effectGlow = sounding && effect !== "glow" ? noteGlow(base, seed) : null;
       if (style === "neon") {
         const pad = Math.max(whiteW * 0.2, s);
-        ctx.fillStyle = cssRgba(base, alpha * (sounding ? 0.42 : 0.26));
+        ctx.fillStyle = cssRgba(effectGlow ?? base, alpha * (sounding ? 0.42 : 0.26));
+        ctx.fillRect(
+          x - pad,
+          top - pad * 0.5,
+          noteW + pad * 2,
+          bottom - top + pad * 0.5,
+        );
+      } else if (effectGlow) {
+        const pad = Math.max(whiteW * 0.18, s);
+        ctx.fillStyle = cssRgba(effectGlow, alpha * 0.34);
         ctx.fillRect(
           x - pad,
           top - pad * 0.5,
@@ -2034,6 +2332,17 @@
       }
       ctx.fillStyle = cssRgba(painted, alpha);
       ctx.fillRect(x, top, noteW, bottom - top);
+      if (sounding) {
+        if (effect === "fire") {
+          drawFireDressing(ctx, x, noteW, top, bottom, alpha, now, seed);
+        } else if (effect === "sparkle") {
+          drawSparkleDressing(ctx, x, noteW, top, bottom, alpha, now, seed);
+        } else if (effect === "rainbow") {
+          const coreW = Math.max(noteW * 0.3, 1);
+          ctx.fillStyle = cssRgba(white, alpha * 0.35);
+          ctx.fillRect(x + (noteW - coreW) * 0.5, top, coreW, bottom - top);
+        }
+      }
     }
     ctx.restore();
   }
@@ -2354,6 +2663,7 @@
       background: theme.background,
       note_colors: [...theme.note_colors],
       active_color: theme.active_color,
+      highlight_effect: theme.highlight_effect,
       grid_color: theme.grid_color,
       show_line: theme.show_line,
       paper_color: theme.paper_color,
@@ -2907,7 +3217,25 @@
     </div>
 
     <div class="panel-section">
-      <span class="field-label"><span>Track colors</span></span>
+      <span class="field-label"><span>Track colors & light-up</span></span>
+      <label class="inline-field compact">
+        <span>Light-up effect</span>
+        <select
+          value={theme.highlight_effect}
+          onchange={(event: Event) =>
+            (theme.highlight_effect = (event.currentTarget as HTMLSelectElement)
+              .value as HighlightEffect)}
+        >
+          <option value="glow">Glow (selected colors)</option>
+          <option value="fire">Fire</option>
+          <option value="sparkle">Sparkle</option>
+          <option value="rainbow">Rainbow</option>
+        </select>
+      </label>
+      <p class="hint">
+        Fire, Sparkle and Rainbow animate sounding notes, pressed keys, and sheet
+        highlights; Glow uses the selected colors.
+      </p>
       {#each trackIds as track (track)}
         <label class="color-field">
           <input

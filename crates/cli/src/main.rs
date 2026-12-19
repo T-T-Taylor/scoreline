@@ -20,8 +20,8 @@
 use std::path::PathBuf;
 
 use scoreline_core::{
-    Color, Rect, StyleType, Theme, TimeoutTextStyle, DEFAULT_TIMEOUT_TEXT_SCALE,
-    TIMEOUT_TEXT_SCALE_MAX, TIMEOUT_TEXT_SCALE_MIN,
+    Color, HighlightEffect, Rect, StyleType, Theme, TimeoutTextStyle,
+    DEFAULT_TIMEOUT_TEXT_SCALE, TIMEOUT_TEXT_SCALE_MAX, TIMEOUT_TEXT_SCALE_MIN,
 };
 use scoreline_export::{run_job, CancelToken, ExportJob, Progress};
 use scoreline_pdf_input::{audiveris_command, default_omr_backend, OmrBackend, TranscribeOptions};
@@ -45,6 +45,10 @@ sheet band look (sheet style):
   --highlight <c>[,c]   highlight color(s), #RRGGBB — one per hand/
                         track, cycled when there are more tracks
                         (default: mint #41D1A7 for every track)
+  --highlight-effect <e>  how sounding notes and pressed keys light up:
+                        glow (default — selected colors), fire (burning
+                        embers and flames), sparkle (twinkling sparks),
+                        or rainbow (cycling hues)
   --ink <c>             printed ink color (default: black; white ink
                         over a dark paper inverts the sheet)
   --line-color <c>      staff-line color (default: the ink color)
@@ -337,6 +341,16 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<ParseOutcome, Strin
                 theme_touched = true;
                 index += 1;
             }
+            "--highlight-effect" => {
+                let raw = value("--highlight-effect")?;
+                theme.highlight_effect = HighlightEffect::parse(&raw).ok_or_else(|| {
+                    format!(
+                        "--highlight-effect wants glow, fire, sparkle, or rainbow, got {raw}"
+                    )
+                })?;
+                theme_touched = true;
+                index += 1;
+            }
             "--ink" => {
                 theme.ink_color = hex_color("--ink", value("--ink")?)?;
                 theme.line_color = None; // lines follow the ink again
@@ -598,6 +612,19 @@ mod tests {
         assert!((theme.edge_fade - 0.2).abs() < 1e-6);
         assert!((theme.smoke - 0.5).abs() < 1e-6);
         assert_eq!(theme.line_color, Some(Color::from_hex("#88CCFF").unwrap()));
+        assert_eq!(theme.highlight_effect, HighlightEffect::Glow);
+
+        let cli = parse(&["s.pdf", "r.mp4", "--highlight-effect", "fire"]);
+        assert_eq!(
+            cli.theme.expect("effect sets a theme").highlight_effect,
+            HighlightEffect::Fire
+        );
+        let message =
+            |args: &[&str]| parse_args(args.iter().map(|arg| arg.to_string())).expect_err("errors");
+        assert_eq!(
+            message(&["s.pdf", "r.mp4", "--highlight-effect", "comet"]),
+            "--highlight-effect wants glow, fire, sparkle, or rainbow, got comet"
+        );
     }
 
     #[test]
