@@ -32,7 +32,7 @@ use scoreline_sheet::{SheetLayer, StripOptions, DEFAULT_BAND, PLAYHEAD_FRACTION}
 /// Bundle schema revision: bumped whenever the bundle's fields change
 /// meaning (new QA fields, geometry semantics) so cached bundles from
 /// an older build are rebuilt instead of served.
-pub const BUNDLE_VERSION: u32 = 39;
+pub const BUNDLE_VERSION: u32 = 40;
 
 /// One aligned note in audio time — everything the falling-notes layout
 /// needs and the sheet view's timing checks use.
@@ -411,6 +411,52 @@ pub fn build_preview_bundle(
              instant",
             attack.audio_time
         );
+    }
+    if !qa.shared_heads.is_empty() {
+        tracing::warn!(
+            count = qa.shared_head_notes,
+            "highlight QA: {} distinct notes share a printed notehead — \
+             one head is double-lit while another note's own head stays dark \
+             or is ghosted",
+            qa.shared_head_notes
+        );
+        for shared in qa.shared_heads.iter().take(8) {
+            tracing::warn!(
+                first_pitch = shared.first.pitch,
+                first_audio = shared.first.audio_time,
+                second_pitch = shared.second.pitch,
+                second_audio = shared.second.audio_time,
+                x = shared.second.x,
+                y = shared.second.y,
+                "highlight QA: shared head at ({:.1}, {:.1}) between pitch {} at {:.3}s and pitch {} at {:.3}s",
+                shared.second.x,
+                shared.second.y,
+                shared.first.pitch,
+                shared.first.audio_time,
+                shared.second.pitch,
+                shared.second.audio_time
+            );
+        }
+    }
+    if qa.overlit_notes > 0 {
+        tracing::warn!(
+            count = qa.overlit_notes,
+            "highlight QA: {} notes stay lit past their own sounding window — \
+             the previous chord lingers over the next note",
+            qa.overlit_notes
+        );
+        for sample in qa.overlit_samples.iter().take(8) {
+            tracing::warn!(
+                pitch = sample.pitch,
+                audio_time = sample.audio_time,
+                note_end = sample.note_end,
+                light_end = sample.light_end,
+                "highlight QA: over-lit note at {:.3}s ends {:.3}s but light runs to {:.3}s",
+                sample.audio_time,
+                sample.note_end,
+                sample.light_end
+            );
+        }
     }
     if qa.inkless_notes > 0 {
         tracing::warn!(

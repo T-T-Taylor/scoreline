@@ -535,11 +535,18 @@ const MATCH_GATE_Y_SPACES: f32 = 0.4;
 /// still holds for tight lead-ins.
 const HEADER_ZONE_SPACES: f32 = 7.7;
 
-/// Chord-mate pull-back, in staff spaces: two notes of one chord
-/// predict the same x (identical beat fractions — any difference is
-/// float rounding), so a next-note x this close is a chord-mate and
-/// the cursor rewinds over the matched head's equal-x neighbours.
-const CHORD_TIE_SPACES: f32 = 0.2;
+/// Printed chord-column width, in staff spaces. Chord mates predict
+/// the same x (identical beat fractions), but a printed second offsets
+/// its two noteheads side by side by about a notehead width (~1.2
+/// spaces). Heads within this anchored tolerance of a column's first
+/// head are one printed column and are ordered by pitch row for the
+/// matcher; the next beat's column sits well beyond it.
+const CHORD_TIE_SPACES: f32 = 1.35;
+/// How far a snap blob's centre may sit from the note's exact pitch
+/// row. Half a staff space is one diatonic step: a blob centred on the
+/// neighbouring row (a same-staff F3 head for an E3 note) must be
+/// refused so chord completion can recover the member's own head.
+const SNAP_ROW_TOLERANCE_SPACES: f32 = 0.4;
 
 /// Chord-completion re-detection reach, in staff spaces each way of
 /// (mate x, predicted pitch row). Tight on purpose: within it there
@@ -1583,7 +1590,7 @@ pub fn build_strip_with(
         }
         column.sort_by(|a, b| a.cy.partial_cmp(&b.cy).unwrap_or(std::cmp::Ordering::Equal));
         clustered.append(&mut column);
-        let band_heads = clustered;
+        let mut band_heads = clustered;
         note_indices.sort_by(|&a, &b| {
             let (ax, ay, _) = predictions[a].expect("band holds placed notes only");
             let (bx, by, _) = predictions[b].expect("band holds placed notes only");
@@ -1732,17 +1739,17 @@ pub fn build_strip_with(
         for &(ni, hj) in &pairs {
             note_matched[ni] = true;
             let note_index = note_indices[ni];
-            let head = &band_heads[hj];
             // The matched head is a clone (sorted/clustered) of an
-            // original in `heads_per_band`; flag the original so the
-            // layer's adoption passes can tell "matched to a note"
-            // from merely "sits inside a spot's ellipse" (fused-second
-            // chord heads ride each other's tall windows).
-            flag_head_matched(head, &mut heads_per_band[band]);
+            // original in `heads_per_band`; flag both the original
+            // (the layer's adoption passes read it) and the clone
+            // (the pitch-row rescue below hunts unclaimed clones and
+            // must not hand the same head to a second note).
+            flag_head_matched(&band_heads[hj], &mut heads_per_band[band]);
+            band_heads[hj].matched = true;
             let track = score.notes.get(note_index).map_or(0, |note| note.track);
             let (_, pitch_y, _) = predictions[note_index].expect("band holds placed notes only");
             notes[note_index] = Some(matched_head_spot(
-                head, pitch_y, space, &canvas, &placement_staff_rows[band], track,
+                &band_heads[hj], pitch_y, space, &canvas, &placement_staff_rows[band], track,
             ));
             heads_matched += 1;
         }
@@ -1782,14 +1789,15 @@ pub fn build_strip_with(
                         .partial_cmp(&(b.cx - x).abs())
                         .unwrap_or(std::cmp::Ordering::Equal)
                 });
-            let Some((hj, head)) = rescued else {
+            let Some((hj, _)) = rescued else {
                 continue;
             };
             note_matched[ni] = true;
-            flag_head_matched(head, &mut heads_per_band[band]);
+            flag_head_matched(&band_heads[hj], &mut heads_per_band[band]);
+            band_heads[hj].matched = true;
             let track = score.notes.get(note_index).map_or(0, |note| note.track);
             notes[note_index] = Some(matched_head_spot(
-                head, pitch_y, space, &canvas, &placement_staff_rows[band], track,
+                &band_heads[hj], pitch_y, space, &canvas, &placement_staff_rows[band], track,
             ));
             heads_matched += 1;
             // The clone lives in `band_heads`; the spot builder read
@@ -1862,7 +1870,37 @@ pub fn build_strip_with(
                     (tx - snapped_spot.x).abs() <= space * 0.15
                         && (ty - snapped_spot.y).abs() <= space * 0.15
                 });
-                if same_blob {
+                // The pitch row is exact to half a staff space, so for
+                // a chord member whose mates already lit, a blob centred
+                // on a neighbouring row is a mate's/stranger's head —
+                // the snap reaches a stranger when the member's own
+                // head failed detection inside the shared stem stack
+                // (the fermata chord's E3 snapped onto the F3 eighth
+                // half a space below its row). Refuse it so chord
+                // completion gathers the member's own ink at the chord
+                // column. A lone note still takes a pitch-error snap:
+                // its own head may genuinely print on the neighbour row
+                // when the transcription misread the pitch.
+                let has_lit_chord_mate = score.notes.iter().enumerate().any(|(other_index, other)| {
+                    other_index != note_index
+                        && (other.start_time - score.notes[note_index].start_time).abs() <= 1e-6
+                        && notes
+                            .get(other_index)
+                            .and_then(|spot| spot.as_ref())
+                            .is_some_and(|spot| {
+                                !spot.pixels.is_empty()
+                                    && matches!(
+                                        spot.origin,
+                                        NoteSpotOrigin::HeadInk
+                                            | NoteSpotOrigin::SnappedInk
+                                            | NoteSpotOrigin::ChordInk
+                                            | NoteSpotOrigin::ProvenInk
+                                    )
+                            })
+                });
+                let off_row = has_lit_chord_mate
+                    && (snapped_spot.y - y).abs() > space * SNAP_ROW_TOLERANCE_SPACES;
+                if same_blob || off_row {
                     effective_snapped = false;
                     spot_x = x;
                     spot_y = y;
@@ -2155,16 +2193,21 @@ pub fn build_strip_with(
                 header_zone[band],
                 CHORD_WINDOW,
             );
-            // A snap that came back on the *mate's own head* — the
-            // nearest detection-grade head *is* the anchor, usually
-            // because the member's own head printed but failed
-            // detection (a hollow ring a staff line splits, a head
-            // fused into its mate's component) — would re-ride the
-            // mate and leave the member dark. The mate's x with the
-            // member's predicted pitch row is where the member's own
-            // ink prints; force it straight off the canvas instead.
+            // A snap that came back on *any already lit member's
+            // head* — the nearest detection-grade head in the window
+            // is an anchor, usually because the member's own head
+            // printed but failed detection (a hollow ring a staff line
+            // splits, a head fused into a stack component) — would
+            // re-ride a neighbour and leave the member dark. The
+            // chord column with the member's predicted pitch row is
+            // where the member's own ink prints; force it straight off
+            // the canvas instead.
             let snap_rode_mate = snap_hit.as_ref().is_none_or(|spot| {
-                (spot.x - mate_x).abs() <= space * 0.4 && (spot.y - mate_y).abs() <= space * 0.6
+                pool.iter().any(|&(anchor_y, anchor_x, _)| {
+                    (spot.x - anchor_x).abs() <= space * 0.4
+                        && (spot.y - anchor_y).abs() <= space * 0.6
+                }) || ((spot.x - mate_x).abs() <= space * 0.4
+                    && (spot.y - mate_y).abs() <= space * 0.6)
             });
             let completed = if snap_rode_mate {
                 let forced = chord_force_ink(&canvas, mate_x, py, space);
@@ -4546,6 +4589,56 @@ mod tests {
         assert!(!low.as_ref().unwrap().pixels.is_empty());
         assert!(!high.as_ref().unwrap().pixels.is_empty());
         assert_eq!(strip.heads_matched, 2);
+    }
+
+    #[test]
+    fn side_by_side_second_heads_pair_with_their_own_beats() {
+        // Two beats, each a printed second (noteheads offset ~1.2
+        // spaces sideways). The head sorter groups one printed column
+        // by pitch row, so beat 2's upper head cannot steal beat 1's
+        // identical pitch-row head: every note keeps its own distinct
+        // head, no orphan is left for ghost adoption, and no head is
+        // claimed twice.
+        // Second measure (past the system-start clef zone); pitch rows
+        // sit in the staff spaces (rows 45 and 35; a blob centred on a
+        // staff line would be eaten by line erasure).
+        let blobs = [(170.0, 45.0), (182.0, 35.0), (205.0, 45.0), (217.0, 35.0)];
+        let metas = vec![
+            meta(1, 0.0, 4.0, 1),
+            meta(1, 0.0, 4.0, 3),
+            meta(1, 1.0, 4.0, 1),
+            meta(1, 1.0, 4.0, 3),
+        ];
+        let score = head_score(&blobs, metas);
+        let strip = build_fixed(&score);
+        let mut spots: Vec<(f32, f32)> = Vec::new();
+        for note in 0..4 {
+            let spot = strip.notes[note].as_ref().expect("note placed on ink");
+            assert_eq!(spot.origin, NoteSpotOrigin::HeadInk, "note {note}");
+            assert!(!spot.pixels.is_empty(), "note {note} carries pixels");
+            // strip x = page x + band margin (the fixture's 48 px).
+            let expected_x = blobs[note].0 + 48.0;
+            let expected_y = blobs[note].1;
+            assert!(
+                (spot.x - expected_x).abs() < 2.0,
+                "note {note} x {} vs its own head {expected_x}",
+                spot.x
+            );
+            assert!(
+                (spot.y - expected_y).abs() < 2.0,
+                "note {note} y {} vs its own head {expected_y}",
+                spot.y
+            );
+            assert!(
+                spots
+                    .iter()
+                    .all(|&(x, y)| (x - spot.x).abs() > 4.0 || (y - spot.y).abs() > 4.0),
+                "note {note} reuses an earlier note's head"
+            );
+            spots.push((spot.x, spot.y));
+        }
+        assert_eq!(strip.heads_matched, 4);
+        assert_eq!(strip.unmatched_heads, 0, "no orphan left behind");
     }
 
     #[test]

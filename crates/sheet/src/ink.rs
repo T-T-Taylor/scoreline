@@ -955,11 +955,19 @@ fn flanked_by_rising_stroke(
 /// head spans ~1.3 × 1.0 spaces, and half a space of reach keeps the
 /// whole head inside it.
 fn head_window(object: &InkObject, cx: f32, cy: f32, space: f32) -> Vec<(i32, i32)> {
-    let reach = (space * 0.75) as i32;
-    let wx0 = cx as i32 - reach;
-    let wx1 = cx as i32 + reach;
-    let wy0 = cy as i32 - reach;
-    let wy1 = cy as i32 + reach;
+    // Horizontal reach stays generous (stems and slanted tips sit a
+    // little right of the head); vertical reach is just over half a
+    // space. A diatonic second stacks noteheads half a space apart
+    // with their tips only a head-radius from each other, so a taller
+    // window swallowed the neighbouring heads' edges — a filled third
+    // stack's middle head then read "too tall" and vanished from the
+    // detected heads (D4+F4+A4 left F4 with no ink spot).
+    let reach_x = (space * 0.75) as i32;
+    let reach_y = (space * 0.55).max(2.0) as i32;
+    let wx0 = cx as i32 - reach_x;
+    let wx1 = cx as i32 + reach_x;
+    let wy0 = cy as i32 - reach_y;
+    let wy1 = cy as i32 + reach_y;
     object
         .pixels
         .iter()
@@ -1353,10 +1361,14 @@ fn merge_line_split_holes(
 ) -> Vec<Hole> {
     // Staff lines are ~0.15 space thick; allow the seal's fringe.
     let max_gap_rows = (space * 0.3).ceil() as i32;
-    // The separating run must continue this far past the pair — the
-    // ring wall itself is ~0.25 space, so only a line that leaves the
-    // head qualifies.
-    let run_margin = (space * 0.5).ceil() as i32;
+    // The separating run must continue this far past the pair. Ledger
+    // lines are short — they barely overhang the notehead they cross —
+    // so half a space rejected every hollow head printed on a ledger
+    // line (C4 on the fermata chord split into two half-heads). A
+    // small overhang still separates a line from a ring wall, while
+    // the contiguous-run test below rejects walls that don't run
+    // across the pair's full width.
+    let run_margin = (space * 0.15).ceil() as i32;
     let max_area = space * space * HOLE_MAX_AREA_SPACES2;
     let max_width = space * HOLE_MAX_WIDTH_SPACES;
     let max_height = space * HOLE_MAX_HEIGHT_SPACES;

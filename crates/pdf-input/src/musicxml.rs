@@ -84,6 +84,11 @@ struct RawNote {
     /// The measure's written length in quarter notes; stamped when the
     /// measure's walk finishes.
     measure_len_q: f32,
+    /// Printed horizontal position from MusicXML `default-x`, in
+    /// tenths. OMR emits it for every notehead; `None` on hand-written
+    /// fixtures and engines that omit layout data. Used only to detect
+    /// printed columns whose walked onsets collapsed together.
+    printed_x: Option<f32>,
 }
 
 /// One page's full parse: note events for the alignment side plus the
@@ -701,6 +706,14 @@ fn parse_raw_page(xml: &str) -> Result<RawPage, MusicXmlError> {
         max_staves = max_staves.max(walk.staves);
     }
 
+    // Printed-column repair runs even on tied scores: it only moves a
+    // whole printed column (and everything after it) inside a measure
+    // the OMR walk left short, never splitting tied notes themselves.
+    let mut raw_measures = raw_measures;
+    let mut walked_measures = walked_measures;
+    if let Some(bar_q) = majority_bar_q(&walked_measures) {
+        repair_column_order(&mut raw, &mut raw_measures, &mut walked_measures, bar_q);
+    }
     // OMR timing repair runs before the tempo map, so note and measure
     // seconds derive from the repaired quarter positions.
     let raw_measures = if has_ties {
@@ -961,8 +974,17 @@ fn handle_note(
                 .is_some_and(|open| Some(open.pitch) == pitch && open.track == track);
             if extends {
                 walk.open_tie.as_mut().expect("checked just above").dur_q += dur_q;
-                walk.abs_q += dur_q;
-                walk.last_start_q = walk.abs_q;
+                // A tied-stop note advances the cursor only when it is
+                // the head of its chord; a following `<chord/>` mate
+                // shares this note's START, not its end. Advancing
+                // `last_start_q` past the duration used to shift the
+                // chord mate a whole half note into the next measure
+                // (the "soul." measure's D3 landed on the following
+                // downbeat and stole that beat's light).
+                if !is_chord {
+                    walk.last_start_q = start_q;
+                    walk.abs_q += dur_q;
+                }
                 if tied_start {
                     return; // the merge continues
                 }
@@ -999,6 +1021,9 @@ fn handle_note(
             bottom_line,
             position_q: ((start_q - walk.measure_start_q).max(0.0) as f32).max(0.0),
             measure_len_q: 0.0, // stamped when the measure's walk ends
+            printed_x: note
+                .attribute("default-x")
+                .and_then(|text| text.trim().parse::<f32>().ok()),
         };
         if tied_start {
             walk.open_tie = Some(raw);
@@ -1010,7 +1035,7 @@ fn handle_note(
     if !is_chord {
         // The chord anchor is the start this note just used — a following
         // <chord/> note must begin exactly here.
-        walk.last_start_q = walk.abs_q;
+        walk.last_start_q = start_q;
         walk.abs_q += dur_q;
     }
 }
@@ -1238,6 +1263,162 @@ fn repair_timing(
         }
     }
     new_measures
+}
+
+/// Printed-column spacing tolerance in MusicXML tenths: chord mates
+/// (a second's side-by-side heads sit ~12 tenths apart) cluster, while
+/// the next beat's column is far wider (~50+ tenths).
+const PRINTED_COLUMN_GAP_TENTHS: f32 = 20.0;
+
+/// Repairs OMR multi-voice timing where two printed columns on one
+/// staff were given the same walked onset inside a measure the walk
+/// left short of the bar.
+///
+/// Audiveris routed the last "rit." measure's F3 eighth (voice 6) to
+/// the same beat as voice 5's quarter chord even though it prints in
+/// a later column, and the fermata chord after it started half a beat
+/// early; the whole measure walked 3.5 quarters instead of 4. The
+/// recording plays all four events in order, so the collapsed onset
+/// left the chord lit too long and the F3/fermata attacks misaligned.
+///
+/// Conservative trigger: same-staff printed columns in x order with a
+/// start time that fails to advance, at least one later printed column
+/// on that staff starting strictly later (this rejects legitimately
+/// off-set simultaneous voices that print side by side at the end of
+/// a measure), every sounding note in the measure carrying
+/// `default-x`, and shifting the collided column plus everything it
+/// precedes on the printed staff by the bar's deficit fitting inside
+/// the bar. The shift moves the affected notes and every later
+/// measure's clock, restores the measure's written length to the bar,
+/// and restamps the placement sidecar.
+fn repair_column_order(
+    raw: &mut [RawNote],
+    raw_measures: &mut Vec<RawMeasure>,
+    walked: &mut [WalkedMeasure],
+    bar_q: f64,
+) {
+    let measure_ids: Vec<u32> = raw_measures.iter().map(|m| m.measure).collect();
+    for (index, &measure_id) in measure_ids.iter().enumerate() {
+        let Some(span_index) = walked
+            .iter()
+            .position(|span| span.part == 0 && span.measure == measure_id)
+        else {
+            continue;
+        };
+        let (first_raw, last_raw, walked_q) = {
+            let span = &walked[span_index];
+            (span.first_raw, span.last_raw, span.walked_q)
+        };
+        let deficit = bar_q - walked_q;
+        if deficit <= 1e-6 || deficit > bar_q * 0.5 {
+            continue;
+        }
+        let notes = &raw[first_raw..last_raw];
+        if notes.is_empty() || notes.iter().any(|note| note.printed_x.is_none()) {
+            continue;
+        }
+        // A note tied in from an earlier measure would straddle this
+        // interval; leave its clock alone rather than risk the tie.
+        if raw.iter().any(|note| {
+            note.measure < measure_id
+                && note.start_q + note.dur_q > raw_measures[index].start_q + walked_q + 1e-6
+        }) {
+            continue;
+        }
+        let mut by_staff: std::collections::BTreeMap<u8, Vec<(f32, f64)>> =
+            std::collections::BTreeMap::new();
+        for note in notes {
+            by_staff
+                .entry(note.staff)
+                .or_default()
+                .push((note.printed_x.expect("checked above"), note.start_q));
+        }
+        let mut threshold: Option<(f32, f64)> = None;
+        for entries in by_staff.values_mut() {
+            entries.sort_by(|a, b| {
+                a.0.partial_cmp(&b.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            // Anchored printed columns: each new column is the first
+            // notehead further than the gap tolerance from the column's
+            // leftmost x.
+            let mut columns: Vec<(f32, f64)> = Vec::new();
+            for &(x, start_q) in entries.iter() {
+                if let Some((min_x, min_start)) = columns.last_mut() {
+                    if x - *min_x <= PRINTED_COLUMN_GAP_TENTHS {
+                        *min_start = min_start.min(start_q);
+                        continue;
+                    }
+                }
+                columns.push((x, start_q));
+            }
+            for ci in 1..columns.len() {
+                let (min_x, start_q) = columns[ci];
+                let prev_start = columns[ci - 1].1;
+                if start_q > prev_start + 1e-6 {
+                    continue;
+                }
+                let has_later = columns[ci + 1..]
+                    .iter()
+                    .any(|&(_, later_start)| later_start > start_q + 1e-6);
+                if !has_later {
+                    continue;
+                }
+                if threshold.is_none_or(|(best_x, _)| min_x < best_x) {
+                    threshold = Some((min_x, start_q));
+                }
+            }
+        }
+        let Some((threshold_x, threshold_start)) = threshold else {
+            continue;
+        };
+        let measure_start = raw_measures[index].start_q;
+        let measure_end = measure_start + bar_q;
+        let mut new_max_end = 0.0_f64;
+        for note in &raw[first_raw..last_raw] {
+            let moves = note.printed_x.is_some_and(|x| x >= threshold_x - 1e-6)
+                && note.start_q >= threshold_start - 1e-6;
+            let start = if moves {
+                note.start_q + deficit
+            } else {
+                note.start_q
+            };
+            new_max_end = new_max_end.max(start + note.dur_q);
+        }
+        if new_max_end > measure_end + 1e-6 {
+            continue;
+        }
+        for note in raw.iter_mut() {
+            if note.measure == measure_id {
+                let moves = note.printed_x.is_some_and(|x| x >= threshold_x - 1e-6)
+                    && note.start_q >= threshold_start - 1e-6;
+                if moves {
+                    note.start_q += deficit;
+                }
+                note.position_q = ((note.start_q - measure_start).max(0.0) as f32).max(0.0);
+                note.measure_len_q = bar_q as f32;
+            } else if note.measure > measure_id {
+                note.start_q += deficit;
+            }
+        }
+        for (j, measure) in raw_measures.iter_mut().enumerate() {
+            if j == index {
+                measure.end_q = measure_end;
+                measure.length_q = bar_q as f32;
+            } else if j > index {
+                measure.start_q += deficit;
+                measure.end_q += deficit;
+            }
+        }
+        for span in walked.iter_mut() {
+            if span.part == 0 && span.measure == measure_id {
+                span.walked_q = bar_q;
+            } else if span.measure > measure_id {
+                span.start_q += deficit;
+            }
+        }
+    }
 }
 
 /// The bar length the first part walks most often, in quarter notes
@@ -2278,6 +2459,141 @@ mod tests {
         assert_eq!(parsed.measures[4].length_q, 6.5);
         assert_eq!(parsed.measures[4].duration, 3.25);
         assert_eq!(parsed.measures[5].start_time, 9.25);
+    }
+
+    #[test]
+    fn a_tied_note_does_not_shift_its_chord_mate() {
+        // The "soul." measure: F2 is tied across two half-note chords
+        // while D3 is the second chord's mate. The tied stop advances
+        // the cursor to the end of the bar, but its <chord/> mate
+        // still belongs on the tied note's START beat.
+        let xml = score(&[(
+            "1",
+            "<attributes><divisions>2</divisions></attributes>\
+             <note><pitch><step>F</step><octave>2</octave></pitch><duration>4</duration>\
+             <tie type=\"start\"/></note>\
+             <note><pitch><step>F</step><octave>2</octave></pitch><duration>4</duration>\
+             <tie type=\"stop\"/></note>\
+             <note><chord/><pitch><step>D</step><octave>3</octave></pitch>\
+             <duration>4</duration></note>",
+        )]);
+        let parsed = parse_musicxml(&xml).expect("parses");
+        let f2 = parsed.notes.iter().find(|n| n.pitch == 41).expect("F2");
+        let d3 = parsed.notes.iter().find(|n| n.pitch == 50).expect("D3");
+        assert_eq!(f2.start_time, 0.0);
+        assert_eq!(f2.end_time, 2.0, "tied half notes merge into a whole");
+        assert_eq!(d3.start_time, 1.0, "D3 enters on beat 3, not next bar");
+        assert_eq!(d3.end_time, 2.0);
+    }
+
+    fn positioned_note(
+        step: &str,
+        octave: i32,
+        duration: u32,
+        x: f32,
+        extra: &str,
+    ) -> String {
+        format!(
+            "<note default-x=\"{x}\">{extra}<pitch><step>{step}</step>\
+             <octave>{octave}</octave></pitch><duration>{duration}</duration></note>"
+        )
+    }
+
+    fn positioned_score(tail: &str) -> String {
+        let bar = |step: &str, octave: i32| positioned_note(step, octave, 8, 10.0, "");
+        let first = format!(
+            "<attributes><divisions>2</divisions></attributes>{}",
+            bar("C", 5)
+        );
+        score(&[
+            ("1", first.as_str()),
+            ("2", bar("C", 5).as_str()),
+            ("3", bar("C", 5).as_str()),
+            ("4", tail),
+            ("5", bar("D", 5).as_str()),
+        ])
+    }
+
+    #[test]
+    fn an_underfull_measure_collision_moves_to_the_printed_column() {
+        // The new song's "rit." bar: voice 5's quarter chord and voice
+        // 6's eighth F3 share beat 2 in the OMR walk although they
+        // print in different columns (x 103 vs 157), and the fermata
+        // chord starts half a beat early; the bar walks 3.5 quarters.
+        // The printed column (and the fermata chord after it) must
+        // shift by the deficit, restoring 4/4, and later measures must
+        // keep their absolute clock.
+        let bad = format!(
+            "<note><rest measure=\"yes\"/><duration>7</duration></note>\
+             <backup><duration>7</duration></backup>\
+             {g1}{c4a}{g2}{c4b}\
+             <backup><duration>4</duration></backup>\
+             {c3a}{f3a}{f3e}{c3b}{e3b}\
+             <backup><duration>7</duration></backup><forward><duration>3</duration></forward>\
+             {g3}{c4c}",
+            g1 = positioned_note("G", 3, 2, 17.0, ""),
+            c4a = positioned_note("C", 4, 2, 17.0, "<chord/>"),
+            g2 = positioned_note("G", 3, 2, 103.0, ""),
+            c4b = positioned_note("C", 4, 2, 103.0, "<chord/>"),
+            c3a = positioned_note("C", 3, 2, 29.0, ""),
+            f3a = positioned_note("F", 3, 2, 29.0, "<chord/>"),
+            f3e = positioned_note("F", 3, 1, 157.0, ""),
+            c3b = positioned_note("C", 3, 4, 211.0, ""),
+            e3b = positioned_note("E", 3, 4, 211.0, "<chord/>"),
+            g3 = positioned_note("G", 3, 4, 211.0, ""),
+            c4c = positioned_note("C", 4, 4, 211.0, "<chord/>"),
+        );
+        let xml = positioned_score(&bad);
+        let parsed = parse_musicxml(&xml).expect("parses");
+        assert_eq!(parsed.measures.len(), 5);
+        assert_eq!(parsed.measures[3].start_time, 6.0);
+        assert_eq!(parsed.measures[3].length_q, 4.0);
+        assert_eq!(parsed.measures[3].duration, 2.0);
+        assert_eq!(parsed.measures[4].start_time, 8.0);
+        let f3 = parsed
+            .notes
+            .iter()
+            .find(|n| n.pitch == 53 && (n.start_time - 6.75).abs() < 1e-9)
+            .expect("F3 eighth sits on the printed column at beat 2.5");
+        assert!((f3.end_time - 7.0).abs() < 1e-9);
+        let e3 = parsed
+            .notes
+            .iter()
+            .find(|n| n.pitch == 52)
+            .expect("fermata E3");
+        assert!((e3.start_time - 7.0).abs() < 1e-9);
+        assert!((e3.end_time - 8.0).abs() < 1e-9);
+        let last = parsed.notes.iter().find(|n| n.pitch == 74).expect("closing D5");
+        assert_eq!(last.start_time, 8.0, "later bars shift with the repaired clock");
+        assert_eq!(last.end_time, 10.0);
+    }
+
+    #[test]
+    fn a_collided_last_printed_column_stays_simultaneous() {
+        // A second voice printed off to the right of the final beat's
+        // chord (an engraving offset, not a timing error): there is no
+        // later printed column after it, so the collided column must
+        // NOT be shifted. The underfull bar keeps its walked clock.
+        let tail = format!(
+            "{c5a}{c5b}{f5}{c6}\
+             <backup><duration>6</duration></backup><forward><duration>4</duration></forward>\
+             {c5c}{a5}",
+            c5a = positioned_note("C", 5, 2, 15.0, ""),
+            c5b = positioned_note("C", 5, 2, 92.0, ""),
+            f5 = positioned_note("F", 5, 2, 155.0, ""),
+            c6 = positioned_note("C", 6, 2, 155.0, "<chord/>"),
+            c5c = positioned_note("C", 5, 2, 219.0, ""),
+            a5 = positioned_note("A", 5, 2, 219.0, "<chord/>"),
+        );
+        let xml = positioned_score(&tail);
+        let parsed = parse_musicxml(&xml).expect("parses");
+        assert_eq!(parsed.measures[3].start_time, 6.0);
+        assert_eq!(parsed.measures[3].length_q, 3.0, "underfull bar untouched");
+        assert_eq!(parsed.measures[4].start_time, 7.5);
+        let a5 = parsed.notes.iter().find(|n| n.pitch == 81).expect("A5");
+        assert_eq!(a5.start_time, 7.0, "side-by-side voice stays on beat 3");
+        let d5 = parsed.notes.iter().find(|n| n.pitch == 74).expect("closing D5");
+        assert_eq!(d5.start_time, 7.5);
     }
 
     #[test]

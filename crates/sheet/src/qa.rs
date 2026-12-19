@@ -80,6 +80,21 @@ pub struct QaReport {
     /// below its neighbours' glyph size) — the "this measure looks
     /// squished" inconsistency. Capped, worst first.
     pub squished_measures: Vec<QaSquishedMeasure>,
+    /// Distinct proven notes assigned to the same printed notehead.
+    /// Capped, earliest first.
+    #[serde(default)]
+    pub shared_heads: Vec<QaSharedHead>,
+    /// Total distinct notes sharing a printed head (the cap only
+    /// limits the samples).
+    #[serde(default)]
+    pub shared_head_notes: usize,
+    /// Proven notes whose light at their own printed head runs past
+    /// the note's audio window.
+    #[serde(default)]
+    pub overlit_notes: usize,
+    /// Capped samples for [`Self::overlit_notes`], earliest first.
+    #[serde(default)]
+    pub overlit_samples: Vec<QaOverlitNote>,
 }
 
 /// One band whose left edge carries sliced ink (see
@@ -130,6 +145,42 @@ pub struct QaSquishedMeasure {
     pub head_width: f32,
     /// The book's median lit-notehead width, strip px.
     pub book_width: f32,
+}
+
+/// One note's use of a printed notehead, for the shared-head audit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QaHeadUse {
+    pub pitch: u8,
+    pub score_time: f64,
+    pub audio_time: f64,
+    pub x: f32,
+    pub y: f32,
+    pub origin: String,
+}
+
+/// Two distinct aligned notes claiming the same printed notehead.
+/// Causes the "previous chord stays lit while the new note misses its
+/// head" defect: one head gets two lights while its neighbour's head
+/// is left dark (or adopted as an untimed ghost).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QaSharedHead {
+    pub first: QaHeadUse,
+    pub second: QaHeadUse,
+}
+
+/// A note whose light at the same printed head outlives the note's own
+/// sounding window by more than the tolerance (the "previous chord
+/// stays lit too long" defect).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QaOverlitNote {
+    pub pitch: u8,
+    pub score_time: f64,
+    pub audio_time: f64,
+    pub note_end: f64,
+    pub light_start: f64,
+    pub light_end: f64,
+    pub x: f32,
+    pub y: f32,
 }
 
 /// How far from a lit sibling a dark member may sit and still be
@@ -202,10 +253,39 @@ pub(crate) fn verify_lighting(
             &events[index..=end]
         {
             report.proven_notes += 1;
-            let is_lit = lit.iter().any(|h| {
+            let same_head = |h: &Highlight| {
                 (h.spot.x - spot.x).abs() <= SAME_HEAD_PX
                     && (h.spot.y - spot.y).abs() <= SAME_HEAD_PX
-            });
+            };
+            let own_light = lit
+                .iter()
+                .copied()
+                .filter(|h| same_head(h) && h.audio_start <= audio_start + 0.05)
+                .min_by(|a, b| {
+                    (a.audio_end - audio_end)
+                        .partial_cmp(&(b.audio_end - audio_end))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            if let Some(highlight) = own_light {
+                let excess = highlight.audio_end - audio_end;
+                const OVERLIT_TOLERANCE_S: f64 = 0.25;
+                if excess > OVERLIT_TOLERANCE_S {
+                    report.overlit_notes += 1;
+                    if report.overlit_samples.len() < 16 {
+                        report.overlit_samples.push(QaOverlitNote {
+                            pitch,
+                            score_time,
+                            audio_time: audio_start,
+                            note_end: audio_end,
+                            light_start: highlight.audio_start,
+                            light_end: highlight.audio_end,
+                            x: spot.x,
+                            y: spot.y,
+                        });
+                    }
+                }
+            }
+            let is_lit = lit.iter().copied().any(same_head);
             if is_lit {
                 report.lit_notes += 1;
                 continue;
@@ -257,6 +337,60 @@ pub(crate) fn verify_lighting(
             }
         }
         index = end + 1;
+    }
+    // Shared-head audit: two distinct notes (a different pitch or a
+    // different score/audio onset) must never claim the same printed
+    // notehead. When they do, one head takes both lights while the
+    // other note's own head stays dark (or gets ghosted), which the
+    // viewer reports as "a note didn't highlight while the previous
+    // chord stayed lit". Compared on the exact spot centres the lights
+    // use, so an OMR pitch mistake that snaps a member onto a
+    // neighbour's head is caught even when every note counts as lit.
+    {
+        let mut seen: Vec<(f32, f32, u8, u16, f64, f64, String)> = Vec::new();
+        for &(spot, audio_start, _audio_end, score_time, pitch, track) in events {
+            let clash = seen.iter().find(|(x, y, p, tr, sc, au, _)| {
+                (x - spot.x).abs() <= SAME_HEAD_PX
+                    && (y - spot.y).abs() <= SAME_HEAD_PX
+                    && (*p != pitch
+                        || *tr != track
+                        || (*sc - score_time).abs() > 1e-3
+                        || (*au - audio_start).abs() > 0.01)
+            });
+            if let Some((x, y, p, _tr, sc, au, origin)) = clash {
+                report.shared_head_notes += 1;
+                if report.shared_heads.len() < 16 {
+                    report.shared_heads.push(QaSharedHead {
+                        first: QaHeadUse {
+                            pitch: *p,
+                            score_time: *sc,
+                            audio_time: *au,
+                            x: *x,
+                            y: *y,
+                            origin: origin.clone(),
+                        },
+                        second: QaHeadUse {
+                            pitch,
+                            score_time,
+                            audio_time: audio_start,
+                            x: spot.x,
+                            y: spot.y,
+                            origin: spot.origin.origin_name().to_string(),
+                        },
+                    });
+                }
+            } else {
+                seen.push((
+                    spot.x,
+                    spot.y,
+                    pitch,
+                    track,
+                    score_time,
+                    audio_start,
+                    spot.origin.origin_name().to_string(),
+                ));
+            }
+        }
     }
     // Isolated recording strikes with no light starting near them.
     // The repair pass above saves *transcribed* notes; this audits
@@ -404,4 +538,70 @@ pub(crate) fn verify_lighting(
             report.lit_notes as f64 / report.proven_notes as f64;
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::strip::NoteSpotOrigin;
+
+    fn spot(x: f32, y: f32) -> NoteSpot {
+        NoteSpot {
+            x,
+            y,
+            half_w: 6.0,
+            half_h: 5.0,
+            pixels: vec![(x as i32, y as i32)],
+            origin: NoteSpotOrigin::HeadInk,
+            track: 0,
+        }
+    }
+
+    #[test]
+    fn shared_heads_and_overlit_lights_are_reported() {
+        let head = spot(100.0, 100.0);
+        // Two different notes claim the same printed head; the light
+        // at that head runs far past both notes' sounding windows.
+        let events = vec![
+            (&head, 1.0_f64, 1.5_f64, 5.0_f64, 60_u8, 0_u16),
+            (&head, 2.0_f64, 2.5_f64, 5.5_f64, 62_u8, 0_u16),
+        ];
+        let mut highlights = vec![Highlight {
+            audio_start: 1.0,
+            audio_end: 3.0,
+            spot: head.clone(),
+        }];
+        let report = verify_lighting(&events, &mut highlights, &[], &[]);
+        assert_eq!(report.proven_notes, 2);
+        assert_eq!(report.lit_notes, 2);
+        assert!(report.shared_head_notes >= 1, "shared head must be flagged");
+        let shared = report.shared_heads.first().expect("shared sample");
+        assert_eq!(shared.first.pitch, 60);
+        assert_eq!(shared.second.pitch, 62);
+        assert_eq!(report.overlit_notes, 2, "both notes outlive their windows");
+
+        // Clean control: distinct heads, exact windows.
+        let left = spot(200.0, 100.0);
+        let right = spot(230.0, 100.0);
+        let events = vec![
+            (&left, 1.0_f64, 1.5_f64, 5.0_f64, 60_u8, 0_u16),
+            (&right, 1.2_f64, 1.7_f64, 6.0_f64, 64_u8, 0_u16),
+        ];
+        let mut highlights = vec![
+            Highlight {
+                audio_start: 1.0,
+                audio_end: 1.5,
+                spot: left.clone(),
+            },
+            Highlight {
+                audio_start: 1.2,
+                audio_end: 1.7,
+                spot: right.clone(),
+            },
+        ];
+        let report = verify_lighting(&events, &mut highlights, &[], &[]);
+        assert_eq!(report.lit_notes, 2);
+        assert_eq!(report.shared_head_notes, 0);
+        assert_eq!(report.overlit_notes, 0);
+    }
 }
