@@ -32,7 +32,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
 use scoreline_core::{
-    Color, FallingStyle, Theme, TimeoutTextStyle, DEFAULT_TIMEOUT_TEXT_SCALE,
+    Color, CropKeyframe, FallingStyle, Theme, TimeoutTextStyle, DEFAULT_TIMEOUT_TEXT_SCALE,
     DEFAULT_TIMEOUT_TEXT_X, DEFAULT_TIMEOUT_TEXT_Y, TIMEOUT_TEXT_SCALE_MAX,
     TIMEOUT_TEXT_SCALE_MIN,
 };
@@ -49,6 +49,8 @@ use scoreline_service::AppState;
 
 /// Generous cap for one uploaded file (recording videos are large).
 const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+/// Upper bound on moving crop-frame keyframes in one render request.
+const MAX_CROP_KEYFRAMES: usize = 500;
 
 /// Builds the API router. Accepts session cookies or `X-Api-Key`;
 /// optionally serves the built frontend from `SCORELINE_STATIC_DIR`.
@@ -683,17 +685,7 @@ async fn create_render(
         Some(value) => {
             let rect: scoreline_core::Rect = serde_json::from_value(value)
                 .map_err(|error| ApiError::BadRequest(format!("crop: {error}")))?;
-            let valid = rect.x.is_finite()
-                && rect.y.is_finite()
-                && rect.width.is_finite()
-                && rect.height.is_finite()
-                && rect.x >= -1e-5
-                && rect.y >= -1e-5
-                && rect.width > 0.0
-                && rect.height > 0.0
-                && rect.x + rect.width <= 1.0 + 1e-4
-                && rect.y + rect.height <= 1.0 + 1e-4;
-            if !valid {
+            if !rect.is_valid_crop() {
                 return Err(ApiError::BadRequest(
                     "crop must be a normalized rectangle inside 0..1 with positive width and height"
                         .into(),
@@ -705,6 +697,7 @@ async fn create_render(
             )
         }
     };
+    let crop_keyframes_json = validate_crop_keyframes(body.crop_keyframes)?;
 
     // Previews default to the first 15 s when the caller gave no window —
     // the point is a fast look-check, not the whole song.
@@ -719,10 +712,11 @@ async fn create_render(
         "INSERT INTO renders
             (id, tenant_id, project_id, score_asset_id, recording_asset_id, style,
              theme_json, band_json, start_sec, end_sec, opacity, output_width,
-             output_height, crop_json, background_asset_id, falling_style,
-             timeout_sec, timeout_text, timeout_text_scale, timeout_text_style,
-             timeout_text_color, timeout_text_x, timeout_text_y, preview)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+             output_height, crop_json, crop_keyframes_json, background_asset_id,
+             falling_style, timeout_sec, timeout_text, timeout_text_scale,
+             timeout_text_style, timeout_text_color, timeout_text_x, timeout_text_y,
+             preview)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
          RETURNING *",
     )
     .bind(uuid::Uuid::new_v4().to_string())
@@ -739,6 +733,7 @@ async fn create_render(
     .bind(body.output_width.map(|value| value as i32))
     .bind(body.output_height.map(|value| value as i32))
     .bind(crop_json)
+    .bind(crop_keyframes_json)
     .bind(&body.background_asset_id)
     .bind(&falling_style)
     .bind(body.timeout_sec)
@@ -1797,6 +1792,49 @@ fn internal(error: impl std::fmt::Display) -> ApiError {
 /// Serializes an optional validated JSON override back to its string
 /// (overrides are stored as raw JSON strings the worker reparses).
 /// Rejects values that don't deserialize to the typed model.
+/// Validates moving output-frame keyframes and canonicalizes them to the
+/// JSON string stored on the render row: finite non-negative times in
+/// strictly increasing order, each rectangle normalized inside 0..1.
+fn validate_crop_keyframes(
+    value: Option<serde_json::Value>,
+) -> Result<Option<String>, ApiError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let keyframes: Vec<CropKeyframe> = serde_json::from_value(value)
+        .map_err(|error| ApiError::BadRequest(format!("crop_keyframes: {error}")))?;
+    if keyframes.len() > MAX_CROP_KEYFRAMES {
+        return Err(ApiError::BadRequest(format!(
+            "crop_keyframes must contain at most {MAX_CROP_KEYFRAMES} keyframes"
+        )));
+    }
+    let mut previous: Option<f64> = None;
+    for (index, keyframe) in keyframes.iter().enumerate() {
+        if !keyframe.time.is_finite() || keyframe.time < 0.0 {
+            return Err(ApiError::BadRequest(format!(
+                "crop_keyframes[{index}].time must be a finite number >= 0"
+            )));
+        }
+        if previous.is_some_and(|previous| keyframe.time <= previous) {
+            return Err(ApiError::BadRequest(
+                "crop_keyframes must be sorted by strictly increasing time".into(),
+            ));
+        }
+        previous = Some(keyframe.time);
+        if !keyframe.rect().is_valid_crop() {
+            return Err(ApiError::BadRequest(format!(
+                "crop_keyframes[{index}] must be a normalized rectangle inside 0..1 with positive width and height"
+            )));
+        }
+    }
+    if keyframes.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_string(&keyframes)
+        .map(Some)
+        .map_err(|error| ApiError::Internal(format!("serializing crop_keyframes: {error}")))
+}
+
 fn validate_override<T: serde::de::DeserializeOwned + serde::Serialize>(
     value: Option<serde_json::Value>,
     label: &str,
@@ -1856,5 +1894,67 @@ mod tests {
     fn percent_encoded_escapes_header_breakers() {
         assert_eq!(percent_encoded("My Score.pdf"), "My%20Score.pdf");
         assert_eq!(percent_encoded("a\"b\\c%d"), "a%22b%5Cc%25d");
+    }
+
+    fn keyframe_error(value: serde_json::Value) -> String {
+        match validate_crop_keyframes(Some(value)) {
+            Err(ApiError::BadRequest(message)) => message,
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn crop_keyframes_validate_order_times_and_bounds() {
+        assert!(validate_crop_keyframes(None).unwrap().is_none());
+        assert!(validate_crop_keyframes(Some(serde_json::json!([])))
+            .unwrap()
+            .is_none());
+
+        let stored = validate_crop_keyframes(Some(serde_json::json!([
+            {"time": 0.5, "x": 0.0, "y": 0.0, "width": 0.5, "height": 1.0},
+            {"time": 2.5, "x": 0.5, "y": 0.0, "width": 0.5, "height": 1.0}
+        ])))
+        .unwrap()
+        .expect("two keyframes persist");
+        let round_trip: Vec<CropKeyframe> = serde_json::from_str(&stored).unwrap();
+        assert_eq!(round_trip.len(), 2);
+        assert_eq!(round_trip[0].time, 0.5);
+        assert_eq!(round_trip[1].time, 2.5);
+        assert_eq!(round_trip[0].rect().width, 0.5);
+
+        // Unsorted or duplicate times are rejected: the compositor and
+        // preview both rely on a strictly increasing timeline.
+        assert_eq!(
+            keyframe_error(serde_json::json!([
+                {"time": 2.5, "x": 0.0, "y": 0.0, "width": 0.5, "height": 1.0},
+                {"time": 0.5, "x": 0.5, "y": 0.0, "width": 0.5, "height": 1.0}
+            ])),
+            "crop_keyframes must be sorted by strictly increasing time"
+        );
+        assert_eq!(
+            keyframe_error(serde_json::json!([
+                {"time": 0.5, "x": 0.0, "y": 0.0, "width": 0.5, "height": 1.0},
+                {"time": 0.5, "x": 0.5, "y": 0.0, "width": 0.5, "height": 1.0}
+            ])),
+            "crop_keyframes must be sorted by strictly increasing time"
+        );
+        assert_eq!(
+            keyframe_error(serde_json::json!([
+                {"time": -0.1, "x": 0.0, "y": 0.0, "width": 0.5, "height": 1.0}
+            ])),
+            "crop_keyframes[0].time must be a finite number >= 0"
+        );
+        assert_eq!(
+            keyframe_error(serde_json::json!([
+                {"time": 0.5, "x": 0.8, "y": 0.0, "width": 0.5, "height": 1.0}
+            ])),
+            "crop_keyframes[0] must be a normalized rectangle inside 0..1 with positive width and height"
+        );
+        // Malformed entries name the field instead of failing later in
+        // the worker.
+        assert!(keyframe_error(serde_json::json!([
+            {"time": 0.5, "x": 0.0, "y": 0.0, "width": 0.5}
+        ]))
+        .starts_with("crop_keyframes:"));
     }
 }

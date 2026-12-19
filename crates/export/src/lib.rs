@@ -19,7 +19,7 @@ use scoreline_alignment::AlignmentError;
 use scoreline_audio_features::AudioError;
 use scoreline_compositing::{compose_video, ComposeParams, ComposeStats, CompositingError};
 use scoreline_core::{
-    Color, FallingStyle, Rect, RenderConfig, StyleType, Theme, TimeoutTextStyle,
+    Color, CropKeyframe, FallingStyle, Rect, RenderConfig, StyleType, Theme, TimeoutTextStyle,
     DEFAULT_TIMEOUT_TEXT_SCALE, DEFAULT_TIMEOUT_TEXT_X, DEFAULT_TIMEOUT_TEXT_Y,
 };
 use scoreline_pdf_input::{
@@ -68,6 +68,10 @@ pub struct ExportJob {
     pub output_size: Option<(u32, u32)>,
     /// Region of the source video to export, normalized 0.0–1.0.
     pub crop: Option<Rect>,
+    /// Moving output-frame keyframes (recording seconds). Non-empty
+    /// keyframes take precedence over `crop` and glide the crop frame
+    /// between keyed positions.
+    pub crop_keyframes: Vec<CropKeyframe>,
     /// Falling-notes visual variant (keyboard + note styling).
     pub falling_style: FallingStyle,
     /// Optional replacement background layer (image or video) drawn
@@ -110,6 +114,7 @@ impl Default for ExportJob {
             preview: None,
             output_size: None,
             crop: None,
+            crop_keyframes: Vec::new(),
             falling_style: FallingStyle::Classic,
             background: None,
             timeout_sec: None,
@@ -412,6 +417,7 @@ pub fn run_job(
         decode_size: job.preview,
         output_size: job.output_size,
         crop: job.crop,
+        crop_keyframes: job.crop_keyframes.clone(),
         background: job.background.clone(),
     };
     let stats = compose_video(&job.recording, &job.output, &aligned.timeline, params)?;

@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use sqlx::PgPool;
 
-use scoreline_core::{Color, FallingStyle, Rect, StyleType, Theme, TimeoutTextStyle};
+use scoreline_core::{
+    Color, CropKeyframe, FallingStyle, Rect, StyleType, Theme, TimeoutTextStyle,
+};
 use scoreline_export::{run_job, CancelToken, ExportError, ExportJob, Progress};
 use scoreline_pdf_input::{default_omr_backend, TranscribeOptions};
 
@@ -71,6 +73,8 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
     let theme = parse_optional::<Theme>(render.theme_json.as_deref())?;
     let band = parse_optional::<Rect>(render.band_json.as_deref())?;
     let crop = parse_optional::<Rect>(render.crop_json.as_deref())?;
+    let crop_keyframes = parse_optional::<Vec<CropKeyframe>>(render.crop_keyframes_json.as_deref())?
+        .unwrap_or_default();
     let output_size = match (render.output_width, render.output_height) {
         (Some(width), Some(height)) if width >= 2 && height >= 2 => {
             Some((width as u32, height as u32))
@@ -122,6 +126,7 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
         preview: render.preview.then_some((854, 480)),
         output_size,
         crop,
+        crop_keyframes,
         falling_style: FallingStyle::parse(&render.falling_style)
             .unwrap_or(FallingStyle::Classic),
         background: background_path,

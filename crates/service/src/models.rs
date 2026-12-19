@@ -96,6 +96,8 @@ pub struct Render {
     pub output_height: Option<i32>,
     /// Normalized source-video crop rectangle as raw JSON (`Rect`).
     pub crop_json: Option<String>,
+    /// Animated crop-frame keyframes as raw JSON (`Vec<CropKeyframe>`).
+    pub crop_keyframes_json: Option<String>,
     /// Optional background asset replacing the recording's picture.
     pub background_asset_id: Option<String>,
     /// Falling-notes visual variant (`classic` | `neon` | `minimal`).
@@ -149,6 +151,10 @@ pub struct RenderInput {
     /// Normalized region of the source video to export (x/y/width/height
     /// in 0..=1). `None` keeps the whole source frame.
     pub crop: Option<serde_json::Value>,
+    /// Moving crop-frame keyframes: `[{time, x, y, width, height}, …]`
+    /// sorted by increasing time (recording seconds). Non-empty keyframes
+    /// take precedence over `crop`.
+    pub crop_keyframes: Option<serde_json::Value>,
     /// Optional background asset (image or video) replacing the
     /// recording's video picture in the export and preview.
     pub background_asset_id: Option<String>,

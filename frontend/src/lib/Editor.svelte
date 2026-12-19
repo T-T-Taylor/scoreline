@@ -13,6 +13,7 @@
     previewVersion,
     requestPreviewBundle,
     type Asset,
+    type CropKeyframe,
     type FeedbackActiveNote,
     type FeedbackReport,
     type FeedbackScreenshot,
@@ -154,6 +155,8 @@
   ];
   const BAND_HANDLES: BandHandle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
   const CROP_HANDLES: CropHandle[] = ["nw", "ne", "sw", "se"];
+  const KEYFRAME_MATCH_SECONDS = 0.02;
+  const MAX_CROP_KEYFRAMES = 500;
   const OUTPUT_PRESETS: { value: OutputPreset; label: string }[] = [
     { value: "original", label: "Original (source size)" },
     { value: "16:9", label: "16:9 — 1920×1080 (landscape)" },
@@ -222,6 +225,7 @@
   let customWidth = $state(1920);
   let customHeight = $state(1080);
   let crop = $state<Band>({ x: 0, y: 0, width: 1, height: 1 });
+  let cropKeyframes = $state<CropKeyframe[]>([]);
   let startSec = $state("");
   let endSec = $state("");
   let clipTrackEl = $state<HTMLDivElement | null>(null);
@@ -283,7 +287,8 @@
     return size ? size[0] / size[1] : videoAspect;
   });
   const cropActive = $derived(outputSize !== null);
-  const cropView = $derived(effectiveCrop());
+  const cropView = $derived(effectiveCropAt(currentTime));
+  const currentCropKeyframeIndex = $derived(findCropKeyframeIndex(currentTime));
   const cropOverlayView = $derived(
     cropActive ? cropView : { x: 0, y: 0, width: 1, height: 1 },
   );
@@ -372,6 +377,17 @@
     const minutes = Math.floor(total / 60);
     const sec = total % 60;
     return `${minutes}:${sec.toString().padStart(2, "0")}.${tenths % 10}`;
+  }
+
+  function formatKeyframeTime(seconds: number): string {
+    if (!Number.isFinite(seconds) || seconds < 0) return "0:00.00";
+    const hundredths = Math.round(seconds * 100);
+    const total = Math.floor(hundredths / 100);
+    const minutes = Math.floor(total / 60);
+    const sec = total % 60;
+    return `${minutes}:${sec.toString().padStart(2, "0")}.${(hundredths % 100)
+      .toString()
+      .padStart(2, "0")}`;
   }
 
   function smoothstep(t: number): number {
@@ -785,14 +801,104 @@
     return { x, y, width, height };
   }
 
-  function effectiveCrop(): Band {
-    const rawWidth = Number.isFinite(crop.width) ? crop.width : 1;
-    const rawHeight = Number.isFinite(crop.height) ? crop.height : 1;
+  function sanitizeCropRect(rect: Band): Band {
+    const rawWidth = Number.isFinite(rect.width) ? rect.width : 1;
+    const rawHeight = Number.isFinite(rect.height) ? rect.height : 1;
     const width = clamp(rawWidth, 0.02, 1);
     const height = clamp(rawHeight, 0.02, 1);
-    const x = clamp(Number.isFinite(crop.x) ? crop.x : 0, 0, 1 - width);
-    const y = clamp(Number.isFinite(crop.y) ? crop.y : 0, 0, 1 - height);
+    const x = clamp(Number.isFinite(rect.x) ? rect.x : 0, 0, 1 - width);
+    const y = clamp(Number.isFinite(rect.y) ? rect.y : 0, 0, 1 - height);
     return { x, y, width, height };
+  }
+
+  function roundCropRect(rect: Band): Band {
+    return {
+      x: round4(rect.x),
+      y: round4(rect.y),
+      width: round4(rect.width),
+      height: round4(rect.height),
+    };
+  }
+
+  function effectiveCrop(): Band {
+    return effectiveCropAt(currentTime);
+  }
+
+  /** Nearest keyframe within a slider tick of `time`. */
+  function findCropKeyframeIndex(time: number): number {
+    let bestIndex = -1;
+    let bestDiff = KEYFRAME_MATCH_SECONDS + 1e-6;
+    for (let index = 0; index < cropKeyframes.length; index++) {
+      const diff = Math.abs(cropKeyframes[index].time - time);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIndex = index;
+      }
+    }
+    return bestIndex;
+  }
+
+  /**
+   * The output frame at `time` (recording source seconds). Mirrors
+   * `scoreline_core::crop_at`: hold the first/last keyframe outside the
+   * keyed span, glide linearly between neighbours, or fall back to the
+   * static crop when no keyframes exist.
+   */
+  function effectiveCropAt(time: number): Band {
+    const keyframes = cropKeyframes;
+    if (keyframes.length === 0) return sanitizeCropRect(crop);
+    const t = Number.isFinite(time) ? time : 0;
+    const first = keyframes[0];
+    if (t <= first.time) return sanitizeCropRect(first);
+    const last = keyframes[keyframes.length - 1];
+    if (t >= last.time) return sanitizeCropRect(last);
+    for (let index = 0; index < keyframes.length - 1; index++) {
+      const a = keyframes[index];
+      const b = keyframes[index + 1];
+      if (t >= a.time && t <= b.time) {
+        const span = b.time - a.time;
+        const u = span > 0 ? (t - a.time) / span : 1;
+        return sanitizeCropRect({
+          x: a.x + (b.x - a.x) * u,
+          y: a.y + (b.y - a.y) * u,
+          width: a.width + (b.width - a.width) * u,
+          height: a.height + (b.height - a.height) * u,
+        });
+      }
+    }
+    return sanitizeCropRect(last);
+  }
+
+  function roundKeyframeTime(value: number): number {
+    const seconds = Number.isFinite(value) ? Math.max(0, value) : 0;
+    // Four decimals keep the keyframe under the playhead effectively
+    // exact in preview while still serializing cleanly for the export.
+    return Math.round(seconds * 10000) / 10000;
+  }
+
+  /**
+   * Applies a manual frame move/resize. Without keyframes this edits the
+   * static crop as before; once keyframing is active it updates the
+   * keyframe at `atTime` or inserts one there automatically, so scrubbing
+   * and dragging the box is all it takes to build a camera move.
+   */
+  function applyCropEdit(next: Band, atTime = currentTime) {
+    const rect = roundCropRect(sanitizeCropRect(next));
+    if (cropKeyframes.length === 0) {
+      crop = rect;
+      return;
+    }
+    const keyTime = roundKeyframeTime(atTime);
+    const index = findCropKeyframeIndex(keyTime);
+    const updated = [...cropKeyframes];
+    if (index >= 0) {
+      updated[index] = { ...rect, time: cropKeyframes[index].time };
+    } else {
+      if (updated.length >= MAX_CROP_KEYFRAMES) return;
+      updated.push({ ...rect, time: keyTime });
+      updated.sort((a, b) => a.time - b.time);
+    }
+    cropKeyframes = updated;
   }
 
   function cropNormRatio(): number {
@@ -815,6 +921,9 @@
     if (key === lastCropAspectKey) return;
     lastCropAspectKey = key;
     crop = size ? defaultCropFor(outputAspect) : { x: 0, y: 0, width: 1, height: 1 };
+    // Keyed rectangles are aspect-specific: changing the delivery shape
+    // starts from a fresh centered frame instead of skewed old keys.
+    cropKeyframes = [];
   });
 
   function selectOutputPreset(event: Event) {
@@ -836,17 +945,62 @@
 
   function resetCrop() {
     crop = defaultCropFor(outputAspect);
+    cropKeyframes = [];
+  }
+
+  function addCropKeyframe() {
+    if (!cropActive || !(duration > 0) || cropKeyframes.length >= MAX_CROP_KEYFRAMES) return;
+    const time = roundKeyframeTime(clamp(currentTime, 0, duration));
+    if (findCropKeyframeIndex(time) >= 0) return;
+    const rect = roundCropRect(effectiveCropAt(time));
+    cropKeyframes = [...cropKeyframes, { ...rect, time }].sort((a, b) => a.time - b.time);
+  }
+
+  function removeCropKeyframe(index: number) {
+    if (index < 0 || index >= cropKeyframes.length) return;
+    if (cropKeyframes.length === 1) {
+      crop = roundCropRect(effectiveCropAt(currentTime));
+      cropKeyframes = [];
+      return;
+    }
+    cropKeyframes = cropKeyframes.filter((_, item) => item !== index);
+  }
+
+  function clearCropKeyframes() {
+    if (cropKeyframes.length === 0) return;
+    // Keep the frame where it currently sits so clearing keys doesn't
+    // make the picture jump.
+    crop = roundCropRect(effectiveCropAt(currentTime));
+    cropKeyframes = [];
+  }
+
+  function seekToCropKeyframe(keyframe: CropKeyframe) {
+    seekTo(keyframe.time);
+  }
+
+  function handleCropKeyframeTrackClick(event: PointerEvent) {
+    if (event.target !== event.currentTarget) return;
+    const track = event.currentTarget as HTMLElement;
+    if (!(duration > 0)) return;
+    const rect = track.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const fraction = clamp((event.clientX - rect.left) / rect.width, 0, 1);
+    seekTo(fraction * duration);
   }
 
   function commitCropField(field: keyof Band, event: Event) {
     const input = event.currentTarget as HTMLInputElement;
     const value = Number(input.value);
+    let now = currentTime;
+    const matched = findCropKeyframeIndex(now);
+    if (matched >= 0) now = cropKeyframes[matched].time;
+    const current = effectiveCropAt(now);
     if (!Number.isFinite(value)) {
-      input.value = String(round4(effectiveCrop()[field]));
+      input.value = String(round4(current[field]));
       return;
     }
     const ratio = cropNormRatio();
-    const next = { ...effectiveCrop() };
+    const next = { ...current };
     if (field === "x") {
       next.x = clamp(value, 0, 1 - next.width);
     } else if (field === "y") {
@@ -875,13 +1029,8 @@
     }
     next.x = clamp(next.x, 0, Math.max(0, 1 - next.width));
     next.y = clamp(next.y, 0, Math.max(0, 1 - next.height));
-    crop = {
-      x: round4(next.x),
-      y: round4(next.y),
-      width: round4(next.width),
-      height: round4(next.height),
-    };
-    input.value = String(round4(effectiveCrop()[field]));
+    applyCropEdit(next, now);
+    input.value = String(round4(effectiveCropAt(now)[field]));
   }
 
   function commitBandField(field: keyof Band, event: Event) {
@@ -1573,6 +1722,13 @@
       crop.y,
       crop.width,
       crop.height,
+      ...cropKeyframes.flatMap((keyframe) => [
+        keyframe.time,
+        keyframe.x,
+        keyframe.y,
+        keyframe.width,
+        keyframe.height,
+      ]),
       outputPreset,
       customWidth,
       customHeight,
@@ -1779,13 +1935,12 @@
     ctx.restore();
   }
 
-  function outputView(width: number, height: number): ViewRect {
+  function outputView(width: number, height: number, cropRect: Band): ViewRect {
     if (!cropActive) return { x: 0, y: 0, width, height };
-    const c = effectiveCrop();
-    const x = Math.max(0, Math.min(width - 1, Math.round(c.x * width)));
-    const y = Math.max(0, Math.min(height - 1, Math.round(c.y * height)));
-    const w = Math.max(1, Math.min(width - x, Math.round(c.width * width)));
-    const h = Math.max(1, Math.min(height - y, Math.round(c.height * height)));
+    const x = Math.max(0, Math.min(width - 1, Math.round(cropRect.x * width)));
+    const y = Math.max(0, Math.min(height - 1, Math.round(cropRect.y * height)));
+    const w = Math.max(1, Math.min(width - x, Math.round(cropRect.width * width)));
+    const h = Math.max(1, Math.min(height - y, Math.round(cropRect.height * height)));
     return { x, y, width: w, height: h };
   }
 
@@ -1809,7 +1964,9 @@
     const video = videoEl;
     const now =
       video && Number.isFinite(video.currentTime) ? video.currentTime : currentTime;
-    const view = outputView(width, height);
+    // Evaluate the moving output frame on the same recording clock the
+    // export compositor uses, so preview and export follow identical keys.
+    const view = outputView(width, height, effectiveCropAt(now));
     // The export rebases a clip window so its start is output time 0.
     // The teaser timeout counts from when the music actually starts
     // (rebased into the clip), not from the start of the video; a spoken
@@ -2667,6 +2824,37 @@
 
   // ---- crop frame dragging --------------------------------------------
 
+  /**
+   * Frame edits happen on a still playhead: pausing here also freezes the
+   * keyframe time so a drag can't smear keyframes across moving seconds.
+   */
+  function pauseForCropEdit(): number {
+    pauseVideo();
+    const live =
+      videoEl && Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : currentTime;
+    let time = duration > 0 ? clamp(live, 0, duration) : live;
+    // If the playhead landed within a tick of an existing key, edit that
+    // key at its exact timestamp (and snap the picture there too) rather
+    // than leaving the box a sliver ahead on the interpolation segment.
+    const matched = findCropKeyframeIndex(time);
+    if (matched >= 0) {
+      const keyTime = cropKeyframes[matched].time;
+      if (Math.abs(keyTime - time) > 1e-6) {
+        time = keyTime;
+        if (videoEl) {
+          try {
+            videoEl.currentTime = keyTime;
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+    currentTime = time;
+    syncBackgroundVideo(true);
+    return time;
+  }
+
   function startCropMove(event: PointerEvent) {
     event.preventDefault();
     event.stopPropagation();
@@ -2678,7 +2866,8 @@
     const pointerId = event.pointerId;
     const startX = event.clientX;
     const startY = event.clientY;
-    const startCrop = { ...effectiveCrop() };
+    const editTime = pauseForCropEdit();
+    const startCrop = { ...effectiveCropAt(editTime) };
     try {
       target.setPointerCapture(pointerId);
     } catch {
@@ -2688,12 +2877,15 @@
       if (moveEvent.pointerId !== pointerId) return;
       const dx = (moveEvent.clientX - startX) / rect.width;
       const dy = (moveEvent.clientY - startY) / rect.height;
-      crop = {
-        x: round4(clamp(startCrop.x + dx, 0, 1 - startCrop.width)),
-        y: round4(clamp(startCrop.y + dy, 0, 1 - startCrop.height)),
-        width: startCrop.width,
-        height: startCrop.height,
-      };
+      applyCropEdit(
+        {
+          x: clamp(startCrop.x + dx, 0, 1 - startCrop.width),
+          y: clamp(startCrop.y + dy, 0, 1 - startCrop.height),
+          width: startCrop.width,
+          height: startCrop.height,
+        },
+        editTime,
+      );
     };
     const onUp = (upEvent: PointerEvent) => {
       if (upEvent.pointerId !== pointerId) return;
@@ -2723,7 +2915,8 @@
     const pointerId = event.pointerId;
     const startX = event.clientX;
     const startY = event.clientY;
-    const startCrop = { ...effectiveCrop() };
+    const editTime = pauseForCropEdit();
+    const startCrop = { ...effectiveCropAt(editTime) };
     try {
       target.setPointerCapture(pointerId);
     } catch {
@@ -2755,12 +2948,7 @@
       let y = handle.includes("n") ? bottom - height : startCrop.y;
       x = clamp(x, 0, Math.max(0, 1 - width));
       y = clamp(y, 0, Math.max(0, 1 - height));
-      crop = {
-        x: round4(x),
-        y: round4(y),
-        width: round4(width),
-        height: round4(height),
-      };
+      applyCropEdit({ x, y, width, height }, editTime);
     };
     const onUp = (upEvent: PointerEvent) => {
       if (upEvent.pointerId !== pointerId) return;
@@ -2993,7 +3181,18 @@
         ? {
             output_width: outputSize[0],
             output_height: outputSize[1],
-            crop: effectiveCrop(),
+            crop: roundCropRect(effectiveCropAt(currentTime)),
+            ...(cropKeyframes.length > 0
+              ? {
+                  crop_keyframes: cropKeyframes.map((keyframe) => ({
+                    time: roundKeyframeTime(keyframe.time),
+                    x: round4(keyframe.x),
+                    y: round4(keyframe.y),
+                    width: round4(keyframe.width),
+                    height: round4(keyframe.height),
+                  })),
+                }
+              : {}),
           }
         : {}),
       ...(mode === "preview" ? { preview: true } : {}),
@@ -3445,7 +3644,13 @@
       {#if outputSize}
         <div class="field-label">
           <span>Crop frame</span>
-          <button class="ghost tiny" onclick={resetCrop}>Reset frame</button>
+          <button
+            class="ghost tiny"
+            onclick={resetCrop}
+            title="Reset the frame and remove all keyframes"
+          >
+            Reset frame
+          </button>
         </div>
         <div class="band-inputs">
           <label>
@@ -3498,6 +3703,104 @@
           recording to choose what fills the export. The sheet band and notes sit
           inside this frame.
         </p>
+        <div class="crop-keyframes">
+          <div class="field-label">
+            <span>Frame keyframes</span>
+            <span class="muted">
+              {cropKeyframes.length === 0
+                ? "Static frame"
+                : `${cropKeyframes.length} keyframe${cropKeyframes.length === 1 ? "" : "s"}`}
+            </span>
+          </div>
+          <div
+            class="crop-keyframe-track"
+            onpointerdown={handleCropKeyframeTrackClick}
+            role="group"
+            aria-label="Frame keyframes timeline"
+          >
+            <div
+              class="crop-keyframe-playhead"
+              style={`left:${duration > 0 ? (clamp(currentTime, 0, duration) / duration) * 100 : 0}%;`}
+            ></div>
+            {#each cropKeyframes as keyframe, index (keyframe.time)}
+              <button
+                type="button"
+                class="crop-keyframe-marker"
+                class:active={index === currentCropKeyframeIndex}
+                style={`left:${duration > 0 ? (clamp(keyframe.time, 0, duration) / duration) * 100 : 0}%;`}
+                onpointerdown={(event: PointerEvent) => event.stopPropagation()}
+                onclick={() => seekToCropKeyframe(keyframe)}
+                title={`Jump to keyframe at ${formatKeyframeTime(keyframe.time)}`}
+                aria-label={`Jump to keyframe at ${formatKeyframeTime(keyframe.time)}`}
+              ></button>
+            {/each}
+          </div>
+          <div class="crop-keyframe-actions">
+            <button
+              type="button"
+              class="ghost tiny"
+              onclick={addCropKeyframe}
+              disabled={duration <= 0 ||
+                cropKeyframes.length >= MAX_CROP_KEYFRAMES ||
+                currentCropKeyframeIndex >= 0}
+            >
+              {currentCropKeyframeIndex >= 0
+                ? `Keyframe at ${formatKeyframeTime(currentTime)}`
+                : `Add keyframe at ${formatKeyframeTime(currentTime)}`}
+            </button>
+            <button
+              type="button"
+              class="ghost tiny"
+              onclick={clearCropKeyframes}
+              disabled={cropKeyframes.length === 0}
+            >
+              Clear keyframes
+            </button>
+          </div>
+          {#if cropKeyframes.length > 0}
+            <div class="crop-keyframe-list" role="list">
+              {#each cropKeyframes as keyframe, index (keyframe.time)}
+                <div
+                  class="crop-keyframe-row"
+                  class:active={index === currentCropKeyframeIndex}
+                  role="listitem"
+                >
+                  <button
+                    type="button"
+                    class="crop-keyframe-jump"
+                    onclick={() => seekToCropKeyframe(keyframe)}
+                    title="Jump to this keyframe"
+                  >
+                    <span class="crop-keyframe-diamond" aria-hidden="true">◆</span>
+                    <span>{formatKeyframeTime(keyframe.time)}</span>
+                    {#if index === currentCropKeyframeIndex}
+                      <span class="crop-keyframe-tag">here</span>
+                    {/if}
+                  </button>
+                  <button
+                    type="button"
+                    class="crop-keyframe-remove"
+                    onclick={() => removeCropKeyframe(index)}
+                    title="Remove this keyframe"
+                    aria-label={`Remove keyframe at ${formatKeyframeTime(keyframe.time)}`}
+                  >
+                    ×
+                  </button>
+                </div>
+              {/each}
+            </div>
+          {/if}
+          <p class="hint">
+            {#if cropKeyframes.length === 0}
+              Add a keyframe where the action starts, then scrub and drag or resize the
+              frame to add more. Between keyframes the frame glides smoothly to follow
+              the action.
+            {:else}
+              Moving or resizing the frame creates or updates a keyframe at the playhead.
+              Click a keyframe to jump to it.
+            {/if}
+          </p>
+        </div>
       {/if}
     </div>
 

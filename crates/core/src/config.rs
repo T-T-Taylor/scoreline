@@ -158,12 +158,104 @@ impl Rect {
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
         Self { x, y, width, height }
     }
+
+    /// True when this is a finite, non-empty normalized rectangle inside
+    /// 0.0–1.0 (the tiny slack absorbs decimal rounding at the edges).
+    pub fn is_valid_crop(&self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.x >= -1e-5
+            && self.y >= -1e-5
+            && self.width > 0.0
+            && self.height > 0.0
+            && self.x + self.width <= 1.0 + 1e-4
+            && self.y + self.height <= 1.0 + 1e-4
+    }
 }
 
 impl Default for Rect {
     fn default() -> Self {
         Self::new(0.0, 0.0, 1.0, 1.0)
     }
+}
+
+/// One crop/output-frame position at a point on the recording's source
+/// timeline. Between neighbouring keyframes the frame glides linearly;
+/// before the first and after the last it holds that endpoint's rectangle.
+///
+/// `time` is in recording seconds, not clip-window output seconds, so a
+/// keyframe stays pinned to the same action when the clip range changes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CropKeyframe {
+    pub time: f64,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl CropKeyframe {
+    /// Builds a keyframe from a normalized rectangle.
+    pub const fn new(time: f64, rect: Rect) -> Self {
+        Self {
+            time,
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        }
+    }
+
+    /// The normalized rectangle captured by this keyframe.
+    pub const fn rect(self) -> Rect {
+        Rect::new(self.x, self.y, self.width, self.height)
+    }
+
+    /// True when the timestamp is finite and non-negative and the
+    /// rectangle is a valid normalized crop.
+    pub fn is_valid(&self) -> bool {
+        self.time.is_finite() && self.time >= 0.0 && self.rect().is_valid_crop()
+    }
+}
+
+/// Resolves the output-frame crop at `time` (recording seconds).
+///
+/// `keyframes` must be sorted by ascending [`CropKeyframe::time`]. An
+/// empty list falls back to the static `base` rectangle (or the full
+/// frame when that is absent too). With keyframes, `base` is ignored:
+/// the first/last keyframe is held outside the keyframed span and each
+/// pair in between is linearly interpolated.
+pub fn crop_at(base: Option<Rect>, keyframes: &[CropKeyframe], time: f64) -> Rect {
+    let Some(first) = keyframes.first() else {
+        return base.unwrap_or_default();
+    };
+    let last = keyframes[keyframes.len() - 1];
+    if !time.is_finite() || time <= first.time {
+        return first.rect();
+    }
+    if time >= last.time {
+        return last.rect();
+    }
+    for pair in keyframes.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if time >= a.time && time <= b.time {
+            let span = b.time - a.time;
+            let t = if span > 0.0 {
+                ((time - a.time) / span) as f32
+            } else {
+                1.0
+            };
+            return Rect::new(
+                a.x + (b.x - a.x) * t,
+                a.y + (b.y - a.y) * t,
+                a.width + (b.width - a.width) * t,
+                a.height + (b.height - a.height) * t,
+            );
+        }
+    }
+    last.rect()
 }
 
 /// Visual variant for the falling-notes style: how the keyboard and note
@@ -684,6 +776,49 @@ mod tests {
         assert!(TimeoutTextStyle::Bold.is_bold() && !TimeoutTextStyle::Bold.is_italic());
         assert!(TimeoutTextStyle::Italic.is_italic() && !TimeoutTextStyle::Italic.is_bold());
         assert!(TimeoutTextStyle::BoldItalic.is_bold() && TimeoutTextStyle::BoldItalic.is_italic());
+    }
+
+    #[test]
+    fn crop_keyframes_round_trip_and_interpolate() {
+        let base = Rect::new(0.1, 0.2, 0.3, 0.4);
+        assert_eq!(crop_at(Some(base), &[], 12.0), base);
+        assert_eq!(crop_at(None, &[], 12.0), Rect::default());
+
+        let start = CropKeyframe::new(2.0, Rect::new(0.0, 0.0, 0.5, 1.0));
+        let end = CropKeyframe::new(6.0, Rect::new(0.5, 0.0, 0.5, 1.0));
+        let keyframes = [start, end];
+
+        // Serialized shape stays flat and matches the web client.
+        let json = serde_json::to_value(start).unwrap();
+        assert_eq!(json["time"], 2.0);
+        assert_eq!(json["x"], 0.0);
+        assert_eq!(json["y"], 0.0);
+        assert_eq!(json["width"], 0.5);
+        assert_eq!(json["height"], 1.0);
+        assert_eq!(serde_json::from_value::<CropKeyframe>(json).unwrap(), start);
+        assert!(start.is_valid());
+
+        // Hold the endpoints outside the keyframed span.
+        assert_eq!(crop_at(Some(base), &keyframes, 0.0), start.rect());
+        assert_eq!(crop_at(Some(base), &keyframes, 2.0), start.rect());
+        assert_eq!(crop_at(Some(base), &keyframes, 6.0), end.rect());
+        assert_eq!(crop_at(Some(base), &keyframes, 99.0), end.rect());
+
+        // Linear glide through the middle.
+        let mid = crop_at(Some(base), &keyframes, 4.0);
+        assert!((mid.x - 0.25).abs() < EPS, "got {mid:?}");
+        assert!((mid.y - 0.0).abs() < EPS, "got {mid:?}");
+        assert!((mid.width - 0.5).abs() < EPS, "got {mid:?}");
+        assert!((mid.height - 1.0).abs() < EPS, "got {mid:?}");
+
+        let quarter = crop_at(Some(base), &keyframes, 3.0);
+        assert!((quarter.x - 0.125).abs() < EPS, "got {quarter:?}");
+
+        // Invalid timestamps or rectangles are rejected by validation.
+        assert!(!CropKeyframe::new(-0.1, Rect::default()).is_valid());
+        assert!(!CropKeyframe::new(f64::NAN, Rect::default()).is_valid());
+        assert!(!CropKeyframe::new(1.0, Rect::new(0.8, 0.0, 0.5, 1.0)).is_valid());
+        assert!(!CropKeyframe::new(1.0, Rect::new(0.0, 0.0, 0.0, 1.0)).is_valid());
     }
 
     #[test]

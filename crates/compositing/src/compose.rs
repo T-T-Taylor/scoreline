@@ -20,7 +20,9 @@
 
 use std::path::{Path, PathBuf};
 
-use scoreline_core::{AlignedTimeline, Color, Rect, RenderConfig, StyleType};
+use scoreline_core::{
+    crop_at, AlignedTimeline, Color, CropKeyframe, Rect, RenderConfig, StyleType,
+};
 use scoreline_render::{falling_quads, Renderer, StyleContext};
 use scoreline_sheet::SheetLayer;
 use scoreline_video_io::{probe, VideoDecoder, VideoEncoder, VideoEncoderOptions};
@@ -62,7 +64,15 @@ pub struct ComposeParams {
     /// (x, y, width, height). The crop is scaled to fill the output
     /// frame; the overlay is laid out in output-frame coordinates, so
     /// sheet band regions are relative to the cropped/exports frame.
+    /// When `crop_keyframes` is non-empty it is only the static fallback
+    /// (and unused).
     pub crop: Option<Rect>,
+    /// Moving crop-frame keyframes on the source recording's clock
+    /// (`time` in seconds before clip-window rebasing). Between
+    /// keyframes the crop glides linearly; outside them it holds the
+    /// first/last rectangle. Non-empty keyframes take precedence over
+    /// `crop`.
+    pub crop_keyframes: Vec<CropKeyframe>,
     /// Optional replacement video/image layer. When set, its frames (or
     /// still image) replace the source recording's video picture — the
     /// source still supplies timing and audio. Images and videos are
@@ -126,17 +136,7 @@ pub fn compose_video(
     let crop = match params.crop {
         None => None,
         Some(rect) => {
-            let valid = rect.x.is_finite()
-                && rect.y.is_finite()
-                && rect.width.is_finite()
-                && rect.height.is_finite()
-                && rect.x >= -1e-5
-                && rect.y >= -1e-5
-                && rect.width > 0.0
-                && rect.height > 0.0
-                && rect.x + rect.width <= 1.0 + 1e-4
-                && rect.y + rect.height <= 1.0 + 1e-4;
-            if !valid {
+            if !rect.is_valid_crop() {
                 return Err(CompositingError::InvalidCrop {
                     x: rect.x,
                     y: rect.y,
@@ -151,6 +151,21 @@ pub fn compose_video(
             Some(Rect { x, y, width, height })
         }
     };
+    let mut crop_keyframes = params.crop_keyframes;
+    for (index, keyframe) in crop_keyframes.iter().enumerate() {
+        if !keyframe.is_valid() {
+            return Err(CompositingError::InvalidCropKeyframe {
+                index,
+                time: keyframe.time,
+                x: keyframe.x,
+                y: keyframe.y,
+                width: keyframe.width,
+                height: keyframe.height,
+            });
+        }
+    }
+    crop_keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
+    let has_crop = crop.is_some() || !crop_keyframes.is_empty();
     let config = params.config;
     let sheet = match config.style {
         StyleType::Horizontal => Some(params.sheet.ok_or(CompositingError::SheetLayerMissing)?),
@@ -259,23 +274,22 @@ pub fn compose_video(
             }
         }
 
-        let needs_resample = crop.is_some()
-            || frame.width != width
-            || frame.height != height;
+        // Keyframes are pinned to source-recording seconds; clip windows
+        // only rebase output timestamps, so the frame follows the same
+        // action wherever the clip starts.
+        let frame_crop = crop_at(crop, &crop_keyframes, frame.time);
+        let needs_resample = has_crop || frame.width != width || frame.height != height;
         let mut base = if let Some(bg) = background.as_mut() {
             match bg {
                 BackgroundSource::Image(pixels) => {
-                    if crop.is_none()
-                        && decoder_width == width
-                        && decoder_height == height
-                    {
+                    if !has_crop && decoder_width == width && decoder_height == height {
                         pixels.clone()
                     } else {
                         crop_and_scale(
                             pixels,
                             decoder_width,
                             decoder_height,
-                            crop.unwrap_or(Rect::default()),
+                            frame_crop,
                             width,
                             height,
                         )
@@ -284,17 +298,14 @@ pub fn compose_video(
                 BackgroundSource::Video(video) => {
                     video.advance(frame.time)?;
                     let pixels = video.pixels();
-                    if crop.is_none()
-                        && decoder_width == width
-                        && decoder_height == height
-                    {
+                    if !has_crop && decoder_width == width && decoder_height == height {
                         pixels.to_vec()
                     } else {
                         crop_and_scale(
                             pixels,
                             decoder_width,
                             decoder_height,
-                            crop.unwrap_or(Rect::default()),
+                            frame_crop,
                             width,
                             height,
                         )
@@ -306,7 +317,7 @@ pub fn compose_video(
                 &frame.pixels,
                 frame.width,
                 frame.height,
-                crop.unwrap_or(Rect::default()),
+                frame_crop,
                 width,
                 height,
             )
@@ -785,6 +796,27 @@ mod tests {
             assert!(
                 matches!(result, Err(CompositingError::InvalidCrop { .. })),
                 "{crop:?} must be rejected"
+            );
+        }
+        for keyframe in [
+            CropKeyframe::new(-0.5, Rect::default()),
+            CropKeyframe::new(f64::NAN, Rect::default()),
+            CropKeyframe::new(1.0, Rect::new(0.8, 0.0, 0.5, 0.5)),
+            CropKeyframe::new(1.0, Rect::new(0.0, 0.0, 0.0, 0.5)),
+        ] {
+            let params = ComposeParams {
+                crop_keyframes: vec![keyframe],
+                ..ComposeParams::default()
+            };
+            let result = compose_video(
+                "definitely-missing.mp4",
+                "also-missing.mp4",
+                &timeline,
+                params,
+            );
+            assert!(
+                matches!(result, Err(CompositingError::InvalidCropKeyframe { .. })),
+                "{keyframe:?} must be rejected"
             );
         }
     }

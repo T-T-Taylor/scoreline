@@ -59,6 +59,7 @@ export interface Render {
   output_width: number | null;
   output_height: number | null;
   crop_json: string | null;
+  crop_keyframes_json: string | null;
   background_asset_id: string | null;
   falling_style: string;
   timeout_sec: number | null;
@@ -77,6 +78,15 @@ export interface Render {
   updated_at: string;
 }
 
+export interface CropKeyframe {
+  /** Recording source time in seconds (not clip-relative). */
+  time: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface RenderInput {
   score_asset_id: string;
   recording_asset_id: string;
@@ -90,8 +100,12 @@ export interface RenderInput {
   /** Delivery frame dimensions in pixels; both go together. */
   output_width?: number;
   output_height?: number;
-  /** Normalized crop rectangle of the source video (0..1). */
+  /** Normalized crop rectangle of the source video (0..1). Used as the
+   * static frame, or the fallback when `crop_keyframes` is empty. */
   crop?: { x: number; y: number; width: number; height: number };
+  /** Moving crop-frame keyframes, sorted by ascending recording time.
+   * Non-empty keyframes take precedence over `crop`. */
+  crop_keyframes?: CropKeyframe[];
   /** Optional background asset replacing the recording's video picture. */
   background_asset_id?: string;
   /** Seconds from the start of the rendered video after which the

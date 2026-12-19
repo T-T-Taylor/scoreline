@@ -55,6 +55,18 @@ pub enum CompositingError {
     InvalidCrop { x: f32, y: f32, width: f32, height: f32 },
 
     #[error(
+        "invalid crop keyframe #{index} at t={time}s (x={x} y={y} w={width} h={height}): time must be finite and ≥ 0 and the region finite, inside 0–1, with positive size"
+    )]
+    InvalidCropKeyframe {
+        index: usize,
+        time: f64,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    },
+
+    #[error(
         "style `horizontal` needs a sheet layer — build one from the transcribed score and alignment (SheetLayer::build) and pass it in ComposeParams::sheet"
     )]
     SheetLayerMissing,

@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use scoreline_compositing::{ComposeParams, CompositingError, compose_video};
 use scoreline_core::{
-    AlignedNoteEvent, AlignedTimeline, Color, HighlightEffect, RenderConfig, Theme,
+    AlignedNoteEvent, AlignedTimeline, Color, CropKeyframe, HighlightEffect, Rect, RenderConfig,
+    Theme,
 };
 use scoreline_render::RenderError;
 use scoreline_video_io::{
@@ -627,7 +628,7 @@ fn winter_composes_with_audio_passthrough() {
 
 // ---- Sheet-scroll mode: pure CPU, no GPU adapter anywhere in the path ----
 
-use scoreline_core::{MeasureSpan, NoteEvent, Rect, SheetNoteMeta, StyleType};
+use scoreline_core::{MeasureSpan, NoteEvent, SheetNoteMeta, StyleType};
 use scoreline_pdf_input::{PageImage, PageTranscription, TranscribedScore};
 use scoreline_sheet::{DEFAULT_BAND, SheetLayer};
 
@@ -1075,4 +1076,91 @@ fn timeout_promo_text_disappears_when_the_music_ends() {
 
     let _ = std::fs::remove_file(&composed);
     let _ = std::fs::remove_file(&clip);
+}
+
+/// 192×108, 10 fps split-screen clip: left half red, right half green.
+fn build_split_clip(path: &Path, frames: u64) {
+    let options = VideoEncoderOptions {
+        preset: Some("veryfast".to_string()),
+        crf: Some(18),
+        fps: Some(10.0),
+        ..VideoEncoderOptions::default()
+    };
+    let mut encoder = VideoEncoder::create(path, (192, 108), options).expect("create split clip");
+    for index in 0..frames {
+        let mut rgba = vec![0u8; 192 * 108 * 4];
+        for y in 0..108usize {
+            for x in 0..192usize {
+                let i = (y * 192 + x) * 4;
+                let color = if x < 96 {
+                    [220, 30, 30, 255]
+                } else {
+                    [30, 200, 60, 255]
+                };
+                rgba[i..i + 4].copy_from_slice(&color);
+            }
+        }
+        encoder.write_frame(&rgba, index as f64 / 10.0).expect("split frame");
+    }
+    encoder.finish().expect("split finish");
+}
+
+#[test]
+fn crop_keyframes_glide_the_output_frame_across_the_recording() {
+    let clip = temp_path("crop-keyframes-clip");
+    let composed = temp_path("crop-keyframes-composed");
+    build_split_clip(&clip, 16);
+    let timeline = AlignedTimeline::new(vec![], 2.0, 44_100, vec![]);
+    let params = ComposeParams {
+        output_size: Some((96, 108)),
+        // The clip starts at 0.5 s on the source clock. Keyframe times
+        // stay pinned to the recording's clock (0.6 s, 1.2 s), so the
+        // rendered output timeline is 0.0–1.0 s and must still glide at
+        // source 0.9 s (output 0.4 s). Evaluating keyframes on rebased
+        // output time would leave the midpoint stuck on the left half.
+        window: Some((0.5, 1.5)),
+        crop: Some(Rect::new(0.0, 0.0, 0.5, 1.0)),
+        crop_keyframes: vec![
+            // Intentionally out of order: the compositor must sort them.
+            CropKeyframe::new(1.2, Rect::new(0.5, 0.0, 0.5, 1.0)),
+            CropKeyframe::new(0.6, Rect::new(0.0, 0.0, 0.5, 1.0)),
+        ],
+        ..ComposeParams::default()
+    };
+    let stats = match compose_or_skip(&clip, &composed, &timeline, params) {
+        Ok(stats) => stats,
+        Err(CompositingError::Render(RenderError::NoAdapter(_))) => {
+            let _ = std::fs::remove_file(&clip);
+            return;
+        }
+        Err(error) => panic!("compose failed: {error}"),
+    };
+    assert_eq!(stats.size, (96, 108));
+
+    let mut decoder = VideoDecoder::open(&composed).expect("re-open keyframed composition");
+    let mut frames = Vec::new();
+    for frame in decoder.by_ref() {
+        frames.push(frame.expect("composed frame"));
+    }
+
+    // Output 0.1 s = source 0.6 s, the first keyframe: held left (red).
+    let early = frame_near(&frames, 0.1);
+    assert_pixel_close(early, 48, 54, [220, 30, 30, 255], 32, "left half at first keyframe");
+    // Output 0.4 s = source 0.9 s, halfway between keys (0.6, 1.2):
+    // the crop spans 0.25..0.75, so the output is split red | green.
+    let middle = frame_near(&frames, 0.4);
+    assert!(
+        (middle.time - 0.4).abs() < 1e-6,
+        "mid frame output time {}",
+        middle.time
+    );
+    assert_pixel_close(middle, 12, 54, [220, 30, 30, 255], 32, "mid keyframe left side");
+    assert_pixel_close(middle, 84, 54, [30, 200, 60, 255], 32, "mid keyframe right side");
+    // Output 0.7 s = source 1.2 s, the last keyframe: held right (green).
+    let late = frame_near(&frames, 0.7);
+    assert_pixel_close(late, 48, 54, [30, 200, 60, 255], 32, "right half at last keyframe");
+
+    drop(decoder);
+    let _ = std::fs::remove_file(&clip);
+    let _ = std::fs::remove_file(&composed);
 }

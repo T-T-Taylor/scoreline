@@ -122,6 +122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         preview: None,
         output_size: None,
         crop: None,
+        crop_keyframes: Vec::new(),
         falling_style: Default::default(),
         background: None,
         timeout_sec: cli.timeout_sec,
