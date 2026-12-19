@@ -11,6 +11,7 @@
 //! the notes disappear). The recording's video and audio keep playing.
 
 use ab_glyph::{point, Font, FontRef, Glyph, PxScale, ScaleFont};
+use scoreline_core::{Color, TimeoutTextStyle, TIMEOUT_TEXT_SCALE_MAX, TIMEOUT_TEXT_SCALE_MIN};
 
 /// Seconds the visualization takes to fade out after the timeout starts.
 pub const TIMEOUT_FADE_SECONDS: f32 = 1.5;
@@ -19,9 +20,22 @@ pub const TIMEOUT_FADE_SECONDS: f32 = 1.5;
 /// fading in.
 const TEXT_START_FRACTION: f32 = 0.35;
 
-/// Embedded bold sans font: DejaVu Sans Bold, Bitstream Vera license
-/// (see `assets/DejaVuSans-Bold.LICENSE.txt`).
-const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans-Bold.ttf");
+/// Embedded sans fonts: DejaVu Sans Bold and DejaVu Sans, Bitstream
+/// Vera license (see `assets/DejaVuSans-Bold.LICENSE.txt` and
+/// `assets/DejaVuSans.LICENSE.txt`).
+const FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans-Bold.ttf");
+const FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
+
+/// Synthetic oblique slant: horizontal shift per pixel above the baseline.
+const ITALIC_SLANT: f32 = 0.2;
+
+fn font_bytes(style: TimeoutTextStyle) -> &'static [u8] {
+    if style.is_bold() {
+        FONT_BOLD_BYTES
+    } else {
+        FONT_REGULAR_BYTES
+    }
+}
 
 // Layout constants — mirrored in `frontend/src/lib/Editor.svelte`.
 const FONT_HEIGHT_FRACTION: f32 = 0.058;
@@ -165,7 +179,13 @@ fn wrap_lines(
     lines
 }
 
-fn layout_timeout_text(text: &str, canvas_w: f32, canvas_h: f32) -> Option<TextLayout> {
+fn layout_timeout_text(
+    text: &str,
+    canvas_w: f32,
+    canvas_h: f32,
+    scale: f32,
+    style: TimeoutTextStyle,
+) -> Option<TextLayout> {
     if canvas_w <= 0.0 || canvas_h <= 0.0 {
         return None;
     }
@@ -173,11 +193,17 @@ fn layout_timeout_text(text: &str, canvas_w: f32, canvas_h: f32) -> Option<TextL
     if paragraphs.is_empty() {
         return None;
     }
-    let font = FontRef::try_from_slice(FONT_BYTES).ok()?;
+    let font = FontRef::try_from_slice(font_bytes(style)).ok()?;
     let max_text_width = canvas_w * MAX_TEXT_WIDTH_FRACTION;
     let max_card_width = canvas_w * MAX_CARD_WIDTH_FRACTION;
     let max_card_height = canvas_h * MAX_CARD_HEIGHT_FRACTION;
-    let mut font_size = (canvas_h * FONT_HEIGHT_FRACTION).clamp(FONT_MIN_INITIAL, FONT_MAX);
+    let scale = if scale.is_finite() {
+        scale.clamp(TIMEOUT_TEXT_SCALE_MIN, TIMEOUT_TEXT_SCALE_MAX)
+    } else {
+        1.0
+    };
+    let base_size = (canvas_h * FONT_HEIGHT_FRACTION).clamp(FONT_MIN_INITIAL, FONT_MAX);
+    let mut font_size = (base_size * scale).max(1.0);
 
     for _ in 0..48 {
         let lines = wrap_lines(&font, &paragraphs, font_size, max_text_width);
@@ -230,12 +256,23 @@ pub struct TimeoutOverlay {
 impl TimeoutOverlay {
     /// Lays out and rasterizes `text` for a `canvas`-sized frame. Returns
     /// `None` for empty text or a zero-sized canvas.
-    pub fn new(text: &str, canvas: (u32, u32)) -> Option<Self> {
+    ///
+    /// `scale` multiplies the default font size (clamped to the
+    /// supported 0.25–4.0 range); `style` picks bold/regular plus a
+    /// synthetic oblique for italics; `color` tints the glyphs (default
+    /// white).
+    pub fn new(
+        text: &str,
+        canvas: (u32, u32),
+        scale: f32,
+        style: TimeoutTextStyle,
+        color: Color,
+    ) -> Option<Self> {
         let (canvas_w, canvas_h) = canvas;
         if canvas_w == 0 || canvas_h == 0 {
             return None;
         }
-        let layout = layout_timeout_text(text, canvas_w as f32, canvas_h as f32)?;
+        let layout = layout_timeout_text(text, canvas_w as f32, canvas_h as f32, scale, style)?;
         let (cx, cy, cw, ch) = layout.card;
         // A 2 px margin covers the rounded-corner anti-aliasing.
         let min_x = (cx.floor() as i32 - 2).clamp(0, canvas_w as i32) as u32;
@@ -268,12 +305,16 @@ impl TimeoutOverlay {
             }
         }
 
-        // White text, one line at a time, centered in the card.
-        let font = FontRef::try_from_slice(FONT_BYTES).ok()?;
+        // Glyph ink, one line at a time, centered in the card.
+        let font = FontRef::try_from_slice(font_bytes(style)).ok()?;
         let scale = PxScale::from(layout.font_size);
         let scaled = font.as_scaled(scale);
         let ascent = scaled.ascent();
         let descent = scaled.descent();
+        let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let (text_r, text_g, text_b) = (to_u8(color.r), to_u8(color.g), to_u8(color.b));
+        let text_opacity = color.a.clamp(0.0, 1.0);
+        let italic = style.is_italic();
         let center_x = cx + cw * 0.5;
         for (line_index, line) in layout.lines.iter().enumerate() {
             if line.text.is_empty() {
@@ -293,8 +334,14 @@ impl TimeoutOverlay {
                 if let Some(outlined) = font.outline_glyph(glyph) {
                     let bounds = outlined.px_bounds();
                     outlined.draw(|gx, gy, coverage| {
-                        let x = bounds.min.x.floor() as i32 + gx as i32;
+                        let raw_x = bounds.min.x.floor() as i32 + gx as i32;
                         let y = bounds.min.y.floor() as i32 + gy as i32;
+                        // Synthetic oblique: shear right above the baseline.
+                        let x = if italic {
+                            raw_x + ((baseline - (y as f32 + 0.5)) * ITALIC_SLANT).round() as i32
+                        } else {
+                            raw_x
+                        };
                         if x < min_x as i32
                             || y < min_y as i32
                             || x >= max_x as i32
@@ -311,10 +358,10 @@ impl TimeoutOverlay {
                         let offset = (row * bw as usize + col) * 4;
                         blend_premultiplied(
                             &mut pixels[offset..offset + 4],
-                            255,
-                            255,
-                            255,
-                            a,
+                            text_r,
+                            text_g,
+                            text_b,
+                            a * text_opacity,
                         );
                     });
                 }
@@ -381,8 +428,16 @@ impl TimeoutOverlay {
 }
 
 /// Convenience: build and draw the timeout overlay in one call.
-pub fn draw_timeout_text(frame: &mut [u8], canvas: (u32, u32), text: &str, alpha: f32) {
-    if let Some(overlay) = TimeoutOverlay::new(text, canvas) {
+pub fn draw_timeout_text(
+    frame: &mut [u8],
+    canvas: (u32, u32),
+    text: &str,
+    alpha: f32,
+    scale: f32,
+    style: TimeoutTextStyle,
+    color: Color,
+) {
+    if let Some(overlay) = TimeoutOverlay::new(text, canvas, scale, style, color) {
         overlay.draw(frame, canvas, alpha);
     }
 }
@@ -515,6 +570,8 @@ mod tests {
             "The rest of the sheet music is available at tonioli.com",
             1920.0,
             1080.0,
+            1.0,
+            TimeoutTextStyle::Bold,
         )
         .expect("layout");
         assert!(!layout.lines.is_empty());
@@ -534,9 +591,17 @@ mod tests {
 
     #[test]
     fn text_layout_keeps_explicit_lines_and_skips_empty_text() {
-        assert!(layout_timeout_text("   \n  ", 640.0, 360.0).is_none());
-        let layout = layout_timeout_text("First line\nSecond line", 1280.0, 720.0)
-            .expect("layout");
+        assert!(
+            layout_timeout_text("   \n  ", 640.0, 360.0, 1.0, TimeoutTextStyle::Bold).is_none()
+        );
+        let layout = layout_timeout_text(
+            "First line\nSecond line",
+            1280.0,
+            720.0,
+            1.0,
+            TimeoutTextStyle::Bold,
+        )
+        .expect("layout");
         let texts: Vec<&str> = layout.lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, vec!["First line", "Second line"]);
     }
@@ -548,7 +613,14 @@ mod tests {
         for pixel in frame.as_chunks_mut::<4>().0 {
             *pixel = [20, 50, 90, 255];
         }
-        let overlay = TimeoutOverlay::new("More at example.com", canvas).expect("overlay");
+        let overlay = TimeoutOverlay::new(
+            "More at example.com",
+            canvas,
+            1.0,
+            TimeoutTextStyle::Bold,
+            Color::WHITE,
+        )
+        .expect("overlay");
         overlay.draw(&mut frame, canvas, 1.0);
 
         // Corners stay untouched video.
@@ -581,6 +653,78 @@ mod tests {
         }
         overlay.draw(&mut untouched, canvas, 0.0);
         assert!(untouched.chunks_exact(4).all(|p| p == [20, 50, 90, 255]));
+    }
+
+    #[test]
+    fn text_scale_style_and_color_are_applied() {
+        let normal = layout_timeout_text(
+            "Promo",
+            1920.0,
+            1080.0,
+            1.0,
+            TimeoutTextStyle::Bold,
+        )
+        .expect("normal layout");
+        let big = layout_timeout_text(
+            "Promo",
+            1920.0,
+            1080.0,
+            2.0,
+            TimeoutTextStyle::Regular,
+        )
+        .expect("big layout");
+        assert!(
+            (big.font_size - normal.font_size * 2.0).abs() < 1e-3,
+            "2x scale doubles the base font size: {} vs {}",
+            normal.font_size,
+            big.font_size
+        );
+        assert!(big.card.2 <= 1920.0 && big.card.3 <= 1080.0);
+
+        let canvas = (320, 180);
+        let mut red_frame = vec![0_u8; 320 * 180 * 4];
+        for pixel in red_frame.as_chunks_mut::<4>().0 {
+            *pixel = [20, 50, 90, 255];
+        }
+        let red_overlay = TimeoutOverlay::new(
+            "Promo",
+            canvas,
+            1.5,
+            TimeoutTextStyle::Italic,
+            Color::from_hex("#FF0000").unwrap(),
+        )
+        .expect("red italic overlay");
+        red_overlay.draw(&mut red_frame, canvas, 1.0);
+        let mut red_pixels = 0;
+        for pixel in red_frame.chunks_exact(4) {
+            if pixel[0] > 180 && pixel[1] < 80 && pixel[2] < 80 {
+                red_pixels += 1;
+            }
+        }
+        assert!(red_pixels > 20, "expected red italic text pixels, got {red_pixels}");
+
+        // Every style renders non-empty ink; italic output differs from
+        // its upright counterpart.
+        let render = |style: TimeoutTextStyle| {
+            let mut frame = vec![15_u8; 320 * 180 * 4];
+            for pixel in frame.as_chunks_mut::<4>().0 {
+                *pixel = [20, 50, 90, 255];
+            }
+            let overlay =
+                TimeoutOverlay::new("Slanted", canvas, 1.0, style, Color::WHITE).unwrap();
+            overlay.draw(&mut frame, canvas, 1.0);
+            frame
+        };
+        let upright = render(TimeoutTextStyle::Bold);
+        let italic = render(TimeoutTextStyle::BoldItalic);
+        let regular = render(TimeoutTextStyle::Regular);
+        let differing = upright
+            .chunks_exact(4)
+            .zip(italic.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(differing > 20, "italic should slant the text, differs at {differing} pixels");
+        assert_ne!(upright, regular);
     }
 
     #[test]

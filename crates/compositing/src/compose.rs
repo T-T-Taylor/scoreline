@@ -211,7 +211,15 @@ pub fn compose_video(
     let timeout_overlay = config
         .timeout_sec
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-        .and_then(|_| TimeoutOverlay::new(&config.timeout_text, (width, height)));
+        .and_then(|_| {
+            TimeoutOverlay::new(
+                &config.timeout_text,
+                (width, height),
+                config.timeout_text_scale,
+                config.timeout_text_style,
+                config.timeout_text_color,
+            )
+        });
 
     let mut encoder_options = params.encoder;
     if encoder_options.fps.is_none() && source_fps > 0.0 {

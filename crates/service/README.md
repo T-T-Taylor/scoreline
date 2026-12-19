@@ -100,6 +100,8 @@ POST  /api/projects/{p}/renders             { score_asset_id, recording_asset_id
                                               theme?, band?, start_sec?, end_sec?,
                                               opacity?, background_asset_id?,
                                               timeout_sec?, timeout_text?,
+                                              timeout_text_scale?, timeout_text_style?,
+                                              timeout_text_color?,
                                               output_width?, output_height?, crop?,
                                               preview? } → render
 GET   /api/projects/{p}/renders             → [render]
@@ -135,6 +137,11 @@ still drives timing and audio. `timeout_sec` (0–86400, optional) fades the
 visualization out after that many seconds of the rendered output and shows
 `timeout_text` (≤2000 characters) in its place while the recording keeps
 playing; both columns are nullable and unset preserves the old behavior.
+The promo text is customizable with `timeout_text_scale` (0.25–4.0,
+default 1.0), `timeout_text_style` (`bold` default, `regular`, `italic`,
+or `bold-italic`) and `timeout_text_color` (`#RRGGBB`, default `#FFFFFF`);
+their columns have matching NOT NULL defaults so existing renders keep
+the original white bold look.
 
 Every project/asset/render query is scoped by the authenticated tenant —
 foreign rows read as 404, never as a leak. Uploads stream to a temp file

@@ -18,7 +18,10 @@ use serde::Serialize;
 use scoreline_alignment::AlignmentError;
 use scoreline_audio_features::AudioError;
 use scoreline_compositing::{compose_video, ComposeParams, ComposeStats, CompositingError};
-use scoreline_core::{FallingStyle, Rect, RenderConfig, StyleType, Theme};
+use scoreline_core::{
+    Color, FallingStyle, Rect, RenderConfig, StyleType, Theme, TimeoutTextStyle,
+    DEFAULT_TIMEOUT_TEXT_SCALE,
+};
 use scoreline_pdf_input::{default_omr_backend, transcribe_score, PdfInputError, TranscribeOptions};
 use scoreline_sheet::{
     notes_with_printed_durations_with, SheetError, SheetLayer, StripOptions, DEFAULT_BAND,
@@ -73,6 +76,12 @@ pub struct ExportJob {
     pub timeout_sec: Option<f32>,
     /// Promo text shown after the timeout (newlines separate paragraphs).
     pub timeout_text: String,
+    /// Size multiplier for the timeout promo text (`1.0` = default).
+    pub timeout_text_scale: f32,
+    /// Font treatment for the timeout promo text.
+    pub timeout_text_style: TimeoutTextStyle,
+    /// Color of the timeout promo text.
+    pub timeout_text_color: Color,
 }
 
 impl Default for ExportJob {
@@ -98,6 +107,9 @@ impl Default for ExportJob {
             background: None,
             timeout_sec: None,
             timeout_text: String::new(),
+            timeout_text_scale: DEFAULT_TIMEOUT_TEXT_SCALE,
+            timeout_text_style: TimeoutTextStyle::Bold,
+            timeout_text_color: Color::WHITE,
         }
     }
 }
@@ -248,6 +260,9 @@ pub fn run_job(
                 opacity: job.opacity.unwrap_or(1.0),
                 timeout_sec: job.timeout_sec,
                 timeout_text: job.timeout_text.clone(),
+                timeout_text_scale: job.timeout_text_scale,
+                timeout_text_style: job.timeout_text_style,
+                timeout_text_color: job.timeout_text_color,
                 ..RenderConfig::default()
             },
             Some(layer),
@@ -262,6 +277,9 @@ pub fn run_job(
                 falling_style: job.falling_style,
                 timeout_sec: job.timeout_sec,
                 timeout_text: job.timeout_text.clone(),
+                timeout_text_scale: job.timeout_text_scale,
+                timeout_text_style: job.timeout_text_style,
+                timeout_text_color: job.timeout_text_color,
                 ..RenderConfig::default()
             },
             None,

@@ -49,6 +49,7 @@
 
   type Style = "sheet" | "falling";
   type FallingStyle = "classic" | "neon" | "minimal";
+  type TimeoutTextStyle = "bold" | "regular" | "italic" | "bold-italic";
   type BandHandle = "nw" | "ne" | "sw" | "se" | "n" | "e" | "s" | "w";
   type CropHandle = "nw" | "ne" | "sw" | "se";
   type OutputPreset = "original" | "16:9" | "9:16" | "1:1" | "4:5" | "custom";
@@ -114,7 +115,17 @@
   const TIMEOUT_SHRINK_STEP = 0.86;
   const TIMEOUT_CARD_RADIUS_MULT = 0.35;
   const TIMEOUT_CARD_ALPHA = 0.62;
-  const TIMEOUT_FONT_FAMILY = '"DejaVu Sans", "Segoe UI", Arial, sans-serif';
+  const TIMEOUT_TEXT_SCALE_MIN = 0.25;
+  const TIMEOUT_TEXT_SCALE_MAX = 4;
+  const TIMEOUT_ITALIC_SLANT = 0.2;
+  const TIMEOUT_FONT_FAMILY =
+    '"Scoreline DejaVu Sans", "DejaVu Sans", "Segoe UI", Arial, sans-serif';
+  const TIMEOUT_TEXT_STYLES: { value: TimeoutTextStyle; label: string }[] = [
+    { value: "bold", label: "Bold" },
+    { value: "regular", label: "Regular" },
+    { value: "italic", label: "Italic" },
+    { value: "bold-italic", label: "Bold italic" },
+  ];
   const FALLING_STYLES: { value: FallingStyle; label: string; title: string }[] = [
     { value: "classic", label: "Classic", title: "Ivory white keys, dark sharps, solid note bars" },
     { value: "neon", label: "Neon", title: "Dark glowing keybed, haloed notes and lane guides" },
@@ -171,6 +182,9 @@
   let timeoutEnabled = $state(false);
   let timeoutSec = $state("30");
   let timeoutText = $state("");
+  let timeoutTextScale = $state(1);
+  let timeoutTextStyle = $state<TimeoutTextStyle>("bold");
+  let timeoutTextColor = $state("#FFFFFF");
   let theme = $state<ThemeState>(defaultTheme());
   let lineOverride = $state(false);
   let lineColor = $state("#55555F");
@@ -417,28 +431,40 @@
     ctx.closePath();
   }
 
-  /// Draws the promo card + centered white text inside `view`,
-  /// mirroring `crates/compositing/src/timeout.rs`.
+  /// Draws the promo card + centered text inside `view`, mirroring
+  /// `crates/compositing/src/timeout.rs` (including the synthetic
+  /// oblique used for italic styles).
   function drawTimeoutOverlay(
     ctx: CanvasRenderingContext2D,
     view: ViewRect,
     rawText: string,
     alpha: number,
+    rawScale: number,
+    style: TimeoutTextStyle,
+    rawColor: string,
   ) {
     if (!(alpha > 0) || view.width <= 0 || view.height <= 0) return;
     const normalized = rawText.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
     if (!normalized) return;
+    const scale = Number.isFinite(rawScale)
+      ? clamp(rawScale, TIMEOUT_TEXT_SCALE_MIN, TIMEOUT_TEXT_SCALE_MAX)
+      : 1;
+    const bold = style === "bold" || style === "bold-italic";
+    const italic = style === "italic" || style === "bold-italic";
+    const font = (size: number) =>
+      `${bold ? 700 : 400} ${size}px ${TIMEOUT_FONT_FAMILY}`;
     const paragraphs = normalized
       .split("\n")
       .map((line) => line.split(/\s+/).filter(Boolean).join(" "));
     const maxTextWidth = view.width * TIMEOUT_MAX_TEXT_WIDTH_FRACTION;
     const maxCardWidth = view.width * TIMEOUT_MAX_CARD_WIDTH_FRACTION;
     const maxCardHeight = view.height * TIMEOUT_MAX_CARD_HEIGHT_FRACTION;
-    let fontSize = clamp(
+    const baseSize = clamp(
       view.height * TIMEOUT_FONT_HEIGHT_FRACTION,
       TIMEOUT_FONT_MIN_INITIAL,
       TIMEOUT_FONT_MAX,
     );
+    let fontSize = Math.max(1, baseSize * scale);
     let lines: { text: string; width: number }[] = [];
     let lineHeight = 0;
     let padY = 0;
@@ -447,7 +473,7 @@
 
     ctx.save();
     for (let iteration = 0; iteration < 48; iteration++) {
-      ctx.font = `700 ${fontSize}px ${TIMEOUT_FONT_FAMILY}`;
+      ctx.font = font(fontSize);
       lines = [];
       for (const paragraph of paragraphs) {
         if (!paragraph) {
@@ -498,20 +524,30 @@
     ctx.fillStyle = `rgba(10, 10, 14, ${TIMEOUT_CARD_ALPHA * alpha})`;
     ctx.fill();
 
+    ctx.font = font(fontSize);
     const metrics = ctx.measureText("Mg");
     const ascent = metrics.fontBoundingBoxAscent ?? fontSize * 0.93;
     const descent = metrics.fontBoundingBoxDescent ?? fontSize * 0.24;
     const centerX = view.x + view.width * 0.5;
-    ctx.font = `700 ${fontSize}px ${TIMEOUT_FONT_FAMILY}`;
+    const textColor = parseHexColor(rawColor);
     ctx.textAlign = "center";
     ctx.textBaseline = "alphabetic";
-    ctx.fillStyle = `rgba(255, 255, 255, ${alpha})`;
+    ctx.fillStyle = cssRgba(textColor, alpha * textColor.a);
     for (let index = 0; index < lines.length; index++) {
       const line = lines[index];
       if (!line.text) continue;
       const lineCenterY = cardY + padY + lineHeight * (index + 0.5);
       const baseline = lineCenterY + (ascent - descent) * 0.5;
-      ctx.fillText(line.text, centerX, baseline);
+      if (italic) {
+        ctx.save();
+        ctx.translate(centerX, baseline);
+        // Synthetic oblique: shear right above the baseline.
+        ctx.transform(1, 0, -TIMEOUT_ITALIC_SLANT, 1, 0, 0);
+        ctx.fillText(line.text, 0, 0);
+        ctx.restore();
+      } else {
+        ctx.fillText(line.text, centerX, baseline);
+      }
     }
     ctx.restore();
   }
@@ -1282,6 +1318,19 @@
   }
 
   $effect(() => {
+    // Canvas previews use the same bundled DejaVu faces as the exporter;
+    // repaint once the webfonts finish loading.
+    if (typeof document === "undefined" || !document.fonts) return;
+    void Promise.all([
+      document.fonts.load('400 32px "Scoreline DejaVu Sans"'),
+      document.fonts.load('700 32px "Scoreline DejaVu Sans"'),
+    ]).then(
+      () => scheduleDraw(),
+      () => {},
+    );
+  });
+
+  $effect(() => {
     const container = frameEl;
     const canvas = canvasEl;
     if (!container || !canvas) return;
@@ -1334,6 +1383,9 @@
       timeoutEnabled,
       timeoutSec,
       timeoutText,
+      timeoutTextScale,
+      timeoutTextStyle,
+      timeoutTextColor,
       startSec,
       endSec,
       videoAspect,
@@ -1577,7 +1629,15 @@
     }
     ctx.restore();
     if (phase.textAlpha > 0) {
-      drawTimeoutOverlay(ctx, view, timeoutText, phase.textAlpha);
+      drawTimeoutOverlay(
+        ctx,
+        view,
+        timeoutText,
+        phase.textAlpha,
+        timeoutTextScale,
+        timeoutTextStyle,
+        timeoutTextColor,
+      );
     }
   }
 
@@ -2340,6 +2400,22 @@
         editorError = "Timeout must be between 0 and 86400 seconds.";
         return;
       }
+      if (
+        !Number.isFinite(timeoutTextScale) ||
+        timeoutTextScale < TIMEOUT_TEXT_SCALE_MIN ||
+        timeoutTextScale > TIMEOUT_TEXT_SCALE_MAX
+      ) {
+        editorError = "Message size must be between 25% and 400%.";
+        return;
+      }
+      if (!TIMEOUT_TEXT_STYLES.some((item) => item.value === timeoutTextStyle)) {
+        editorError = "Message style must be bold, regular, italic, or bold italic.";
+        return;
+      }
+      if (!/^#[0-9a-fA-F]{6}$/.test(timeoutTextColor.trim())) {
+        editorError = "Message color must be a hex color like #FFFFFF.";
+        return;
+      }
       timeoutValue = parsedTimeout;
     }
     const input: RenderInput = {
@@ -2351,7 +2427,13 @@
       opacity: clamp(opacity, 0, 1),
       ...(backgroundAssetId ? { background_asset_id: backgroundAssetId } : {}),
       ...(timeoutValue !== undefined
-        ? { timeout_sec: timeoutValue, timeout_text: timeoutText }
+        ? {
+            timeout_sec: timeoutValue,
+            timeout_text: timeoutText,
+            timeout_text_scale: timeoutTextScale,
+            timeout_text_style: timeoutTextStyle,
+            timeout_text_color: timeoutTextColor.trim().toUpperCase(),
+          }
         : {}),
       ...(start !== undefined && end !== undefined ? { start_sec: start, end_sec: end } : {}),
       ...(style === "sheet" ? { band: effectiveBand() } : {}),
@@ -2931,6 +3013,44 @@
             bind:value={timeoutText}
             placeholder="The rest of the sheet music is available at tonioli.com"
           ></textarea>
+        </label>
+        <div class="timeout-style-row">
+          <label class="export-field timeout-style-field">
+            <span>Text style</span>
+            <select
+              value={timeoutTextStyle}
+              onchange={(event: Event) =>
+                (timeoutTextStyle = (event.currentTarget as HTMLSelectElement)
+                  .value as TimeoutTextStyle)}
+            >
+              {#each TIMEOUT_TEXT_STYLES as item (item.value)}
+                <option value={item.value}>{item.label}</option>
+              {/each}
+            </select>
+          </label>
+          <label class="color-field timeout-color-field">
+            <input
+              type="color"
+              value={timeoutTextColor}
+              oninput={(event: Event) =>
+                (timeoutTextColor = (event.currentTarget as HTMLInputElement).value)}
+            />
+            <span>Text color</span>
+            <code class="color-code">{timeoutTextColor}</code>
+          </label>
+        </div>
+        <label class="timeout-scale-field">
+          <span>Text size</span>
+          <input
+            type="range"
+            min="0.5"
+            max="2.5"
+            step="0.05"
+            value={timeoutTextScale}
+            oninput={(event: Event) =>
+              (timeoutTextScale = Number((event.currentTarget as HTMLInputElement).value))}
+          />
+          <output>{Math.round(timeoutTextScale * 100)}%</output>
         </label>
         <p class="hint">
           The recording keeps playing while the visualization fades over

@@ -321,6 +321,67 @@ impl Default for Theme {
 /// switched on).
 pub const DEFAULT_TIMEOUT_SEC: f32 = 30.0;
 
+/// Default size multiplier for the timeout promo text.
+pub const DEFAULT_TIMEOUT_TEXT_SCALE: f32 = 1.0;
+/// Smallest accepted timeout promo text size multiplier.
+pub const TIMEOUT_TEXT_SCALE_MIN: f32 = 0.25;
+/// Largest accepted timeout promo text size multiplier.
+pub const TIMEOUT_TEXT_SCALE_MAX: f32 = 4.0;
+
+/// Font treatment for the teaser timeout's promo text. Serialized
+/// kebab-case (`bold`, `regular`, `italic`, `bold-italic`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum TimeoutTextStyle {
+    #[default]
+    Bold,
+    Regular,
+    Italic,
+    BoldItalic,
+}
+
+impl TimeoutTextStyle {
+    /// Every variant, in the order the UI derives them.
+    pub const ALL: [TimeoutTextStyle; 4] = [
+        TimeoutTextStyle::Bold,
+        TimeoutTextStyle::Regular,
+        TimeoutTextStyle::Italic,
+        TimeoutTextStyle::BoldItalic,
+    ];
+
+    /// Parses a request/CLI/DB value (`bold`, `regular`, `italic`,
+    /// `bold-italic`).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().replace('_', "-").as_str() {
+            "bold" => Some(TimeoutTextStyle::Bold),
+            "regular" | "normal" => Some(TimeoutTextStyle::Regular),
+            "italic" => Some(TimeoutTextStyle::Italic),
+            "bold-italic" | "bolditalic" => Some(TimeoutTextStyle::BoldItalic),
+            _ => None,
+        }
+    }
+
+    /// Wire/CLI/DB name (`bold`, `regular`, `italic`, `bold-italic`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TimeoutTextStyle::Bold => "bold",
+            TimeoutTextStyle::Regular => "regular",
+            TimeoutTextStyle::Italic => "italic",
+            TimeoutTextStyle::BoldItalic => "bold-italic",
+        }
+    }
+
+    /// Whether glyphs use the bold font face.
+    pub fn is_bold(self) -> bool {
+        matches!(self, TimeoutTextStyle::Bold | TimeoutTextStyle::BoldItalic)
+    }
+
+    /// Whether glyphs are slanted.
+    pub fn is_italic(self) -> bool {
+        matches!(self, TimeoutTextStyle::Italic | TimeoutTextStyle::BoldItalic)
+    }
+}
+
 /// Complete configuration for one rendered variant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -341,6 +402,12 @@ pub struct RenderConfig {
     pub timeout_sec: Option<f32>,
     /// Text shown after the timeout (newlines separate paragraphs).
     pub timeout_text: String,
+    /// Size multiplier for the timeout promo text (`1.0` = default).
+    pub timeout_text_scale: f32,
+    /// Font treatment for the timeout promo text.
+    pub timeout_text_style: TimeoutTextStyle,
+    /// Color of the timeout promo text.
+    pub timeout_text_color: Color,
 }
 
 impl Default for RenderConfig {
@@ -354,6 +421,9 @@ impl Default for RenderConfig {
             falling_style: FallingStyle::Classic,
             timeout_sec: None,
             timeout_text: String::new(),
+            timeout_text_scale: DEFAULT_TIMEOUT_TEXT_SCALE,
+            timeout_text_style: TimeoutTextStyle::Bold,
+            timeout_text_color: Color::WHITE,
         }
     }
 }
@@ -489,9 +559,13 @@ mod tests {
         let cfg: RenderConfig = serde_json::from_str(json).unwrap();
         assert_eq!(cfg.style, StyleType::Pulse);
         assert_eq!(cfg.position, Rect::new(0.5, 0.5, 0.5, 0.25));
-        // Older configs without timeout fields keep the feature off.
+        // Older configs without timeout fields keep the feature off
+        // and use the default text styling.
         assert_eq!(cfg.timeout_sec, None);
         assert!(cfg.timeout_text.is_empty());
+        assert_eq!(cfg.timeout_text_scale, 1.0);
+        assert_eq!(cfg.timeout_text_style, TimeoutTextStyle::Bold);
+        assert_eq!(cfg.timeout_text_color, Color::WHITE);
 
         let json2 = serde_json::to_string(&cfg).unwrap();
         assert_eq!(cfg, serde_json::from_str::<RenderConfig>(&json2).unwrap());
@@ -499,6 +573,9 @@ mod tests {
         let with_timeout = RenderConfig {
             timeout_sec: Some(30.0),
             timeout_text: "More at example.com".into(),
+            timeout_text_scale: 1.5,
+            timeout_text_style: TimeoutTextStyle::BoldItalic,
+            timeout_text_color: Color::from_hex("#FFD166").unwrap(),
             ..cfg
         };
         let json3 = serde_json::to_string(&with_timeout).unwrap();
@@ -507,6 +584,17 @@ mod tests {
             serde_json::from_str::<RenderConfig>(&json3).unwrap()
         );
         assert_eq!(DEFAULT_TIMEOUT_SEC, 30.0);
+        for style in TimeoutTextStyle::ALL {
+            assert_eq!(TimeoutTextStyle::parse(style.as_str()), Some(style));
+            let json = serde_json::to_string(&style).unwrap();
+            assert_eq!(json, format!("\"{}\"", style.as_str()));
+            assert_eq!(serde_json::from_str::<TimeoutTextStyle>(&json).unwrap(), style);
+        }
+        assert_eq!(TimeoutTextStyle::parse("NORMAL"), Some(TimeoutTextStyle::Regular));
+        assert_eq!(TimeoutTextStyle::parse("sparkle"), None);
+        assert!(TimeoutTextStyle::Bold.is_bold() && !TimeoutTextStyle::Bold.is_italic());
+        assert!(TimeoutTextStyle::Italic.is_italic() && !TimeoutTextStyle::Italic.is_bold());
+        assert!(TimeoutTextStyle::BoldItalic.is_bold() && TimeoutTextStyle::BoldItalic.is_italic());
     }
 
     #[test]

@@ -63,6 +63,9 @@ export interface Render {
   falling_style: string;
   timeout_sec: number | null;
   timeout_text: string | null;
+  timeout_text_scale: number;
+  timeout_text_style: string;
+  timeout_text_color: string;
   preview: boolean;
   status: RenderStatus;
   progress_json: string | null;
@@ -94,6 +97,12 @@ export interface RenderInput {
   timeout_sec?: number;
   /** Custom promo text shown after the timeout (newlines separate paragraphs). */
   timeout_text?: string;
+  /** Size multiplier for the promo text (0.25–4.0, default 1.0). */
+  timeout_text_scale?: number;
+  /** Promo text style: bold (default), regular, italic, or bold-italic. */
+  timeout_text_style?: "bold" | "regular" | "italic" | "bold-italic";
+  /** Promo text color as `#RRGGBB` (default `#FFFFFF`). */
+  timeout_text_color?: string;
   /** Quick low-res draft for look-checking; the server defaults a
    * windowless preview to the first 15 s. */
   preview?: boolean;

@@ -19,7 +19,10 @@
 
 use std::path::PathBuf;
 
-use scoreline_core::{Color, Rect, StyleType, Theme};
+use scoreline_core::{
+    Color, Rect, StyleType, Theme, TimeoutTextStyle, DEFAULT_TIMEOUT_TEXT_SCALE,
+    TIMEOUT_TEXT_SCALE_MAX, TIMEOUT_TEXT_SCALE_MIN,
+};
 use scoreline_export::{run_job, CancelToken, ExportJob, Progress};
 use scoreline_pdf_input::{audiveris_command, default_omr_backend, OmrBackend, TranscribeOptions};
 use scoreline_sheet::DEFAULT_BAND;
@@ -63,6 +66,11 @@ teaser timeout (both styles):
   --timeout <sec>       fade the visualization out after this many
                         seconds and show --timeout-text instead
   --timeout-text <t>    promo text shown after the timeout (default: none)
+  --timeout-text-scale <f>  size multiplier for the promo text, 0.25–4.0
+                        (default: 1.0)
+  --timeout-text-style <s>  bold (default), regular, italic, or
+                        bold-italic
+  --timeout-text-color <c>  promo text color, #RRGGBB (default: #FFFFFF)
 
 input:
   --dpi <n>         PDF rasterization DPI (default: 300)
@@ -109,6 +117,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         background: None,
         timeout_sec: cli.timeout_sec,
         timeout_text: cli.timeout_text.clone(),
+        timeout_text_scale: cli.timeout_text_scale,
+        timeout_text_style: cli.timeout_text_style,
+        timeout_text_color: cli.timeout_text_color,
     };
     let stats = run_job(
         &job,
@@ -182,6 +193,12 @@ struct Cli {
     timeout_sec: Option<f32>,
     /// Promo text shown after the timeout.
     timeout_text: String,
+    /// Size multiplier for the promo text.
+    timeout_text_scale: f32,
+    /// Font treatment for the promo text.
+    timeout_text_style: TimeoutTextStyle,
+    /// Color of the promo text.
+    timeout_text_color: Color,
 }
 
 /// `--help` short-circuits; everything else parses into a [`Cli`].
@@ -219,6 +236,9 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<ParseOutcome, Strin
         uniform_measures: true,
         timeout_sec: None,
         timeout_text: String::new(),
+        timeout_text_scale: DEFAULT_TIMEOUT_TEXT_SCALE,
+        timeout_text_style: TimeoutTextStyle::Bold,
+        timeout_text_color: Color::WHITE,
     };
     let mut start: Option<f64> = None;
     let mut end: Option<f64> = None;
@@ -374,6 +394,40 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<ParseOutcome, Strin
             }
             "--timeout-text" => {
                 cli.timeout_text = value("--timeout-text")?;
+                index += 1;
+            }
+            "--timeout-text-scale" => {
+                let raw = value("--timeout-text-scale")?;
+                let scale = raw
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| {
+                        v.is_finite()
+                            && (TIMEOUT_TEXT_SCALE_MIN..=TIMEOUT_TEXT_SCALE_MAX).contains(v)
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "--timeout-text-scale wants a number between {TIMEOUT_TEXT_SCALE_MIN} and {TIMEOUT_TEXT_SCALE_MAX}, got {raw}"
+                        )
+                    })?;
+                cli.timeout_text_scale = scale;
+                index += 1;
+            }
+            "--timeout-text-style" => {
+                let raw = value("--timeout-text-style")?;
+                cli.timeout_text_style = TimeoutTextStyle::parse(&raw).ok_or_else(|| {
+                    format!(
+                        "--timeout-text-style wants bold, regular, italic, or bold-italic, got {raw}"
+                    )
+                })?;
+                index += 1;
+            }
+            "--timeout-text-color" => {
+                let raw = value("--timeout-text-color")?;
+                cli.timeout_text_color = Color::from_hex(&raw).ok_or_else(|| {
+                    format!("--timeout-text-color wants a hex color like #RRGGBB, got {raw}")
+                })?;
                 index += 1;
             }
             "-h" | "--help" => return Ok(ParseOutcome::Help),
@@ -610,9 +664,18 @@ mod tests {
             "30",
             "--timeout-text",
             "More at example.com",
+            "--timeout-text-scale",
+            "1.5",
+            "--timeout-text-style",
+            "italic",
+            "--timeout-text-color",
+            "#FFD166",
         ]);
         assert_eq!(cli.timeout_sec, Some(30.0));
         assert_eq!(cli.timeout_text, "More at example.com");
+        assert_eq!(cli.timeout_text_scale, 1.5);
+        assert_eq!(cli.timeout_text_style, TimeoutTextStyle::Italic);
+        assert_eq!(cli.timeout_text_color, Color::from_hex("#FFD166").unwrap());
         let message =
             |args: &[&str]| parse_args(args.iter().map(|arg| arg.to_string())).expect_err("errors");
         assert_eq!(message(&["s.pdf", "r.mp4", "--timeout"]), "--timeout needs a value");
@@ -623,6 +686,22 @@ mod tests {
         assert_eq!(
             message(&["s.pdf", "r.mp4", "--timeout", "soon"]),
             "--timeout wants seconds >= 0, got soon"
+        );
+        assert_eq!(
+            message(&["s.pdf", "r.mp4", "--timeout-text-scale", "9"]),
+            "--timeout-text-scale wants a number between 0.25 and 4, got 9"
+        );
+        assert_eq!(
+            message(&["s.pdf", "r.mp4", "--timeout-text-scale", "big"]),
+            "--timeout-text-scale wants a number between 0.25 and 4, got big"
+        );
+        assert_eq!(
+            message(&["s.pdf", "r.mp4", "--timeout-text-style", "comic"]),
+            "--timeout-text-style wants bold, regular, italic, or bold-italic, got comic"
+        );
+        assert_eq!(
+            message(&["s.pdf", "r.mp4", "--timeout-text-color", "red"]),
+            "--timeout-text-color wants a hex color like #RRGGBB, got red"
         );
     }
 

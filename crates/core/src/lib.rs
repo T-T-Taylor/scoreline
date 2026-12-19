@@ -8,7 +8,9 @@ pub mod config;
 pub mod types;
 
 pub use config::{
-    Color, FallingStyle, Rect, RenderConfig, SplitLayout, StyleType, Theme, VariantSet,
+    Color, DEFAULT_TIMEOUT_SEC, DEFAULT_TIMEOUT_TEXT_SCALE, FallingStyle, Rect, RenderConfig,
+    SplitLayout, StyleType, Theme, TIMEOUT_TEXT_SCALE_MAX, TIMEOUT_TEXT_SCALE_MIN,
+    TimeoutTextStyle, VariantSet,
 };
 pub use types::{
     AlignedNoteEvent, AlignedTimeline, MeasureSpan, NoteEvent, SheetNoteMeta, pitch_name,

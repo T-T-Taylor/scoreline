@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use sqlx::PgPool;
 
-use scoreline_core::{FallingStyle, Rect, StyleType, Theme};
+use scoreline_core::{Color, FallingStyle, Rect, StyleType, Theme, TimeoutTextStyle};
 use scoreline_export::{run_job, CancelToken, ExportError, ExportJob, Progress};
 use scoreline_pdf_input::{default_omr_backend, TranscribeOptions};
 
@@ -127,6 +127,11 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
         background: background_path,
         timeout_sec: render.timeout_sec.map(|seconds| seconds as f32),
         timeout_text: render.timeout_text.clone().unwrap_or_default(),
+        timeout_text_scale: render.timeout_text_scale as f32,
+        timeout_text_style: TimeoutTextStyle::parse(&render.timeout_text_style)
+            .unwrap_or(TimeoutTextStyle::Bold),
+        timeout_text_color: Color::from_hex(&render.timeout_text_color)
+            .unwrap_or(Color::WHITE),
     };
 
     // Stream progress events into a drainer task that persists them and

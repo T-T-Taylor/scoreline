@@ -31,7 +31,10 @@ use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
-use scoreline_core::{FallingStyle, Theme};
+use scoreline_core::{
+    Color, FallingStyle, Theme, TimeoutTextStyle, DEFAULT_TIMEOUT_TEXT_SCALE,
+    TIMEOUT_TEXT_SCALE_MAX, TIMEOUT_TEXT_SCALE_MIN,
+};
 use scoreline_feedback::{FeedbackReport, SCHEMA_VERSION};
 
 use scoreline_service::auth::{self, AuthContext};
@@ -286,6 +289,10 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
         Some("png") => "image/png",
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("ico") => "image/x-icon",
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
         Some("wasm") => "application/wasm",
         _ => "application/octet-stream",
     }
@@ -584,6 +591,38 @@ async fn create_render(
             "timeout_text must be at most 2000 characters".into(),
         ));
     }
+    if let Some(scale) = body.timeout_text_scale {
+        if !scale.is_finite()
+            || !(f64::from(TIMEOUT_TEXT_SCALE_MIN)..=f64::from(TIMEOUT_TEXT_SCALE_MAX))
+                .contains(&scale)
+        {
+            return Err(ApiError::BadRequest(format!(
+                "timeout_text_scale must be between {TIMEOUT_TEXT_SCALE_MIN} and {TIMEOUT_TEXT_SCALE_MAX}"
+            )));
+        }
+    }
+    let timeout_text_style = match body.timeout_text_style.as_deref() {
+        None => TimeoutTextStyle::Bold,
+        Some(value) => TimeoutTextStyle::parse(value).ok_or_else(|| {
+            ApiError::BadRequest(format!(
+                "timeout_text_style must be 'bold', 'regular', 'italic', or 'bold-italic', got {value}"
+            ))
+        })?,
+    };
+    let timeout_text_style = timeout_text_style.as_str().to_owned();
+    let timeout_text_color = match body.timeout_text_color.as_deref() {
+        None => "#FFFFFF".to_owned(),
+        Some(value) => Color::from_hex(value)
+            .ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "timeout_text_color must be a hex color like #RRGGBB, got {value}"
+                ))
+            })?
+            .to_hex(),
+    };
+    let timeout_text_scale = body
+        .timeout_text_scale
+        .unwrap_or(f64::from(DEFAULT_TIMEOUT_TEXT_SCALE));
 
     let style = body.style.unwrap_or_else(|| "sheet".into());
     let style = style.to_ascii_lowercase();
@@ -662,8 +701,9 @@ async fn create_render(
             (id, tenant_id, project_id, score_asset_id, recording_asset_id, style,
              theme_json, band_json, start_sec, end_sec, opacity, output_width,
              output_height, crop_json, background_asset_id, falling_style,
-             timeout_sec, timeout_text, preview)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+             timeout_sec, timeout_text, timeout_text_scale, timeout_text_style,
+             timeout_text_color, preview)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
          RETURNING *",
     )
     .bind(uuid::Uuid::new_v4().to_string())
@@ -684,6 +724,9 @@ async fn create_render(
     .bind(&falling_style)
     .bind(body.timeout_sec)
     .bind(body.timeout_text.as_deref())
+    .bind(timeout_text_scale)
+    .bind(&timeout_text_style)
+    .bind(&timeout_text_color)
     .bind(body.preview)
     .fetch_one(&state.db)
     .await?;

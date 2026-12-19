@@ -1,3 +1,19 @@
+@font-face {
+  font-family: "Scoreline DejaVu Sans";
+  src: url("./assets/fonts/DejaVuSans.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: block;
+}
+
+@font-face {
+  font-family: "Scoreline DejaVu Sans";
+  src: url("./assets/fonts/DejaVuSans-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: block;
+}
+
 :root {
   /* Scoreline palette: paper-white sheet over dark stage, mint/sky
      accents matching the render themes. */
@@ -771,6 +787,43 @@ textarea {
 
 .timeout-seconds {
   max-width: 10rem;
+}
+
+.timeout-style-row {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.9rem;
+}
+
+.timeout-style-field {
+  flex: 1 1 9rem;
+  width: auto;
+}
+
+.timeout-color-field {
+  flex: 1 1 11rem;
+}
+
+.timeout-scale-field {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.timeout-scale-field input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--accent-mint);
+}
+
+.timeout-scale-field output {
+  min-width: 3.5ch;
+  text-align: right;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
 }
 
 .timeout-text-field {

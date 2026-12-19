@@ -104,6 +104,12 @@ pub struct Render {
     pub timeout_sec: Option<f64>,
     /// Promo text shown after the timeout fade.
     pub timeout_text: Option<String>,
+    /// Size multiplier for the timeout promo text (`1.0` default).
+    pub timeout_text_scale: f64,
+    /// Timeout promo font style (`bold` | `regular` | `italic` | `bold-italic`).
+    pub timeout_text_style: String,
+    /// Timeout promo text color as `#RRGGBB`.
+    pub timeout_text_color: String,
     /// Quick low-res draft (`ultrafast` + downscaled source) for the
     /// settings loop — cheap to iterate on, not for delivery.
     pub preview: bool,
@@ -151,6 +157,12 @@ pub struct RenderInput {
     /// Custom promo text shown after the timeout (newlines separate
     /// paragraphs). Ignored when `timeout_sec` is `None`.
     pub timeout_text: Option<String>,
+    /// Size multiplier for the timeout promo text (0.25–4.0, default 1.0).
+    pub timeout_text_scale: Option<f64>,
+    /// Timeout promo font style: `bold`, `regular`, `italic`, or `bold-italic`.
+    pub timeout_text_style: Option<String>,
+    /// Timeout promo text color as a hex string (`#RRGGBB`).
+    pub timeout_text_color: Option<String>,
     /// Quick low-res draft for the settings loop; default full quality.
     #[serde(default)]
     pub preview: bool,
