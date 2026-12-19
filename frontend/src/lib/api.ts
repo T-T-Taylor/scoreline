@@ -61,6 +61,8 @@ export interface Render {
   crop_json: string | null;
   background_asset_id: string | null;
   falling_style: string;
+  timeout_sec: number | null;
+  timeout_text: string | null;
   preview: boolean;
   status: RenderStatus;
   progress_json: string | null;
@@ -87,6 +89,11 @@ export interface RenderInput {
   crop?: { x: number; y: number; width: number; height: number };
   /** Optional background asset replacing the recording's video picture. */
   background_asset_id?: string;
+  /** Seconds from the start of the rendered video after which the
+   * visualization fades out and `timeout_text` appears. Omit to disable. */
+  timeout_sec?: number;
+  /** Custom promo text shown after the timeout (newlines separate paragraphs). */
+  timeout_text?: string;
   /** Quick low-res draft for look-checking; the server defaults a
    * windowless preview to the first 15 s. */
   preview?: boolean;

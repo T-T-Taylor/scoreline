@@ -98,6 +98,23 @@
   const ACTIVE_GLOW = 0.35;
   const BLACK_KEY_WIDTH_FRACTION = 0.6;
   const BLACK_KEY_HEIGHT_FRACTION = 0.62;
+  // Teaser timeout constants mirror `crates/compositing/src/timeout.rs`.
+  const TIMEOUT_FADE_SECONDS = 1.5;
+  const TIMEOUT_TEXT_START_FRACTION = 0.35;
+  const TIMEOUT_FONT_HEIGHT_FRACTION = 0.058;
+  const TIMEOUT_FONT_MAX = 88;
+  const TIMEOUT_FONT_MIN_INITIAL = 16;
+  const TIMEOUT_FONT_MIN_SHRUNK = 10;
+  const TIMEOUT_LINE_HEIGHT_MULT = 1.25;
+  const TIMEOUT_PAD_X_MULT = 0.7;
+  const TIMEOUT_PAD_Y_MULT = 0.55;
+  const TIMEOUT_MAX_TEXT_WIDTH_FRACTION = 0.8;
+  const TIMEOUT_MAX_CARD_WIDTH_FRACTION = 0.94;
+  const TIMEOUT_MAX_CARD_HEIGHT_FRACTION = 0.86;
+  const TIMEOUT_SHRINK_STEP = 0.86;
+  const TIMEOUT_CARD_RADIUS_MULT = 0.35;
+  const TIMEOUT_CARD_ALPHA = 0.62;
+  const TIMEOUT_FONT_FAMILY = '"DejaVu Sans", "Segoe UI", Arial, sans-serif';
   const FALLING_STYLES: { value: FallingStyle; label: string; title: string }[] = [
     { value: "classic", label: "Classic", title: "Ivory white keys, dark sharps, solid note bars" },
     { value: "neon", label: "Neon", title: "Dark glowing keybed, haloed notes and lane guides" },
@@ -151,6 +168,9 @@
   let backgroundAssetId = $state("");
   let backgroundImgEl = $state<HTMLImageElement | null>(null);
   let backgroundVideoEl = $state<HTMLVideoElement | null>(null);
+  let timeoutEnabled = $state(false);
+  let timeoutSec = $state("30");
+  let timeoutText = $state("");
   let theme = $state<ThemeState>(defaultTheme());
   let lineOverride = $state(false);
   let lineColor = $state("#55555F");
@@ -232,6 +252,11 @@
   });
   const parsedStart = $derived(parseOptionalSeconds(startSec));
   const parsedEnd = $derived(parseOptionalSeconds(endSec));
+  const previewTimeoutSec = $derived.by(() => {
+    if (!timeoutEnabled) return null;
+    const value = parseOptionalSeconds(timeoutSec);
+    return typeof value === "number" && value >= 0 && value <= 86400 ? value : null;
+  });
   const clipRange = $derived.by(() => {
     const d = duration;
     if (!(d > 0)) return { start: 0, end: 0, duration: 0, active: false };
@@ -344,6 +369,151 @@
       b: from.b + (to.b - from.b) * amount,
       a: from.a + (to.a - from.a) * amount,
     };
+  }
+
+  function timeoutPhase(
+    now: number,
+    timeout: number | null,
+  ): { overlayAlpha: number; textAlpha: number } {
+    if (
+      timeout === null ||
+      !Number.isFinite(timeout) ||
+      timeout < 0 ||
+      !Number.isFinite(now)
+    ) {
+      return { overlayAlpha: 1, textAlpha: 0 };
+    }
+    const elapsed = now - timeout;
+    if (elapsed <= 0) return { overlayAlpha: 1, textAlpha: 0 };
+    const p = clamp(elapsed / TIMEOUT_FADE_SECONDS, 0, 1);
+    const overlayAlpha = 1 - smoothstep(p);
+    const textP = clamp(
+      (p - TIMEOUT_TEXT_START_FRACTION) / (1 - TIMEOUT_TEXT_START_FRACTION),
+      0,
+      1,
+    );
+    return { overlayAlpha, textAlpha: smoothstep(textP) };
+  }
+
+  function roundedRectPath(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    r: number,
+  ) {
+    const radius = Math.max(0, Math.min(r, w * 0.5, h * 0.5));
+    ctx.beginPath();
+    ctx.moveTo(x + radius, y);
+    ctx.lineTo(x + w - radius, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+    ctx.lineTo(x + w, y + h - radius);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+    ctx.lineTo(x + radius, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+    ctx.lineTo(x, y + radius);
+    ctx.quadraticCurveTo(x, y, x + radius, y);
+    ctx.closePath();
+  }
+
+  /// Draws the promo card + centered white text inside `view`,
+  /// mirroring `crates/compositing/src/timeout.rs`.
+  function drawTimeoutOverlay(
+    ctx: CanvasRenderingContext2D,
+    view: ViewRect,
+    rawText: string,
+    alpha: number,
+  ) {
+    if (!(alpha > 0) || view.width <= 0 || view.height <= 0) return;
+    const normalized = rawText.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+    if (!normalized) return;
+    const paragraphs = normalized
+      .split("\n")
+      .map((line) => line.split(/\s+/).filter(Boolean).join(" "));
+    const maxTextWidth = view.width * TIMEOUT_MAX_TEXT_WIDTH_FRACTION;
+    const maxCardWidth = view.width * TIMEOUT_MAX_CARD_WIDTH_FRACTION;
+    const maxCardHeight = view.height * TIMEOUT_MAX_CARD_HEIGHT_FRACTION;
+    let fontSize = clamp(
+      view.height * TIMEOUT_FONT_HEIGHT_FRACTION,
+      TIMEOUT_FONT_MIN_INITIAL,
+      TIMEOUT_FONT_MAX,
+    );
+    let lines: { text: string; width: number }[] = [];
+    let lineHeight = 0;
+    let padY = 0;
+    let cardW = 0;
+    let cardH = 0;
+
+    ctx.save();
+    for (let iteration = 0; iteration < 48; iteration++) {
+      ctx.font = `700 ${fontSize}px ${TIMEOUT_FONT_FAMILY}`;
+      lines = [];
+      for (const paragraph of paragraphs) {
+        if (!paragraph) {
+          lines.push({ text: "", width: 0 });
+          continue;
+        }
+        let current = "";
+        for (const word of paragraph.split(" ")) {
+          if (!current) {
+            current = word;
+            continue;
+          }
+          const candidate = `${current} ${word}`;
+          if (ctx.measureText(candidate).width > maxTextWidth) {
+            lines.push({ text: current, width: ctx.measureText(current).width });
+            current = word;
+          } else {
+            current = candidate;
+          }
+        }
+        if (current) {
+          lines.push({ text: current, width: ctx.measureText(current).width });
+        }
+      }
+      lineHeight = fontSize * TIMEOUT_LINE_HEIGHT_MULT;
+      const padX = fontSize * TIMEOUT_PAD_X_MULT;
+      padY = fontSize * TIMEOUT_PAD_Y_MULT;
+      const widest = lines.reduce((widestLine, line) => Math.max(widestLine, line.width), 0);
+      cardW = widest + padX * 2;
+      cardH = lines.length * lineHeight + padY * 2;
+      if (
+        (cardW <= maxCardWidth && cardH <= maxCardHeight) ||
+        fontSize <= TIMEOUT_FONT_MIN_SHRUNK
+      ) {
+        break;
+      }
+      fontSize = Math.max(TIMEOUT_FONT_MIN_SHRUNK, fontSize * TIMEOUT_SHRINK_STEP);
+    }
+
+    const cardX = view.x + (view.width - cardW) * 0.5;
+    const cardY = view.y + (view.height - cardH) * 0.5;
+    const radius = Math.min(
+      fontSize * TIMEOUT_CARD_RADIUS_MULT,
+      cardW * 0.5,
+      cardH * 0.5,
+    );
+    roundedRectPath(ctx, cardX, cardY, cardW, cardH, radius);
+    ctx.fillStyle = `rgba(10, 10, 14, ${TIMEOUT_CARD_ALPHA * alpha})`;
+    ctx.fill();
+
+    const metrics = ctx.measureText("Mg");
+    const ascent = metrics.fontBoundingBoxAscent ?? fontSize * 0.93;
+    const descent = metrics.fontBoundingBoxDescent ?? fontSize * 0.24;
+    const centerX = view.x + view.width * 0.5;
+    ctx.font = `700 ${fontSize}px ${TIMEOUT_FONT_FAMILY}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillStyle = `rgba(255, 255, 255, ${alpha})`;
+    for (let index = 0; index < lines.length; index++) {
+      const line = lines[index];
+      if (!line.text) continue;
+      const lineCenterY = cardY + padY + lineHeight * (index + 0.5);
+      const baseline = lineCenterY + (ascent - descent) * 0.5;
+      ctx.fillText(line.text, centerX, baseline);
+    }
+    ctx.restore();
   }
 
   function trackColorHex(track: number): string {
@@ -1161,6 +1331,11 @@
       theme.smoke,
       lineOverride,
       lineColor,
+      timeoutEnabled,
+      timeoutSec,
+      timeoutText,
+      startSec,
+      endSec,
       videoAspect,
       theme.note_colors.length,
       ...theme.note_colors,
@@ -1369,21 +1544,41 @@
     const now =
       video && Number.isFinite(video.currentTime) ? video.currentTime : currentTime;
     const view = outputView(width, height);
+    // The export rebases a clip window so its start is output time 0;
+    // the teaser timeout counts from the same output origin.
+    const outputNow = Math.max(0, now - (clipRange.active ? clipRange.start : 0));
+    const phase = timeoutPhase(outputNow, previewTimeoutSec);
     ctx.save();
     ctx.beginPath();
     ctx.rect(view.x, view.y, view.width, view.height);
     ctx.clip();
-    if (style === "sheet") {
-      if (!inkImage || !lineImage) {
-        ctx.restore();
-        return;
+    if (phase.overlayAlpha > 0) {
+      if (style === "sheet") {
+        if (!inkImage || !lineImage) {
+          ctx.restore();
+          return;
+        }
+        drawSheet(ctx, width, height, now, current.sheet, inkImage, lineImage, view);
+      } else {
+        ctx.translate(view.x, view.y);
+        drawFalling(ctx, view.width, view.height, now, current);
       }
-      drawSheet(ctx, width, height, now, current.sheet, inkImage, lineImage, view);
-    } else {
-      ctx.translate(view.x, view.y);
-      drawFalling(ctx, view.width, view.height, now, current);
+      if (phase.overlayAlpha < 1) {
+        // Fade the whole visualization layer (sheet band or falling
+        // notes/keyboard), leaving the recording/background beneath.
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = "destination-in";
+        ctx.fillStyle = `rgba(0, 0, 0, ${phase.overlayAlpha})`;
+        ctx.fillRect(view.x, view.y, view.width, view.height);
+        ctx.restore();
+      }
     }
     ctx.restore();
+    if (phase.textAlpha > 0) {
+      drawTimeoutOverlay(ctx, view, timeoutText, phase.textAlpha);
+    }
   }
 
   function drawSheet(
@@ -2134,6 +2329,19 @@
         return;
       }
     }
+    let timeoutValue: number | undefined;
+    if (timeoutEnabled) {
+      const parsedTimeout = parseOptionalSeconds(timeoutSec);
+      if (typeof parsedTimeout !== "number") {
+        editorError = "Timeout must be a number of seconds (0 or more).";
+        return;
+      }
+      if (parsedTimeout < 0 || parsedTimeout > 86400) {
+        editorError = "Timeout must be between 0 and 86400 seconds.";
+        return;
+      }
+      timeoutValue = parsedTimeout;
+    }
     const input: RenderInput = {
       score_asset_id: scoreAssetId,
       recording_asset_id: recordingAssetId,
@@ -2142,6 +2350,9 @@
       theme: buildThemePayload(),
       opacity: clamp(opacity, 0, 1),
       ...(backgroundAssetId ? { background_asset_id: backgroundAssetId } : {}),
+      ...(timeoutValue !== undefined
+        ? { timeout_sec: timeoutValue, timeout_text: timeoutText }
+        : {}),
       ...(start !== undefined && end !== undefined ? { start_sec: start, end_sec: end } : {}),
       ...(style === "sheet" ? { band: effectiveBand() } : {}),
       ...(outputSize
@@ -2682,6 +2893,51 @@
         Optional image or video shown instead of the recording's picture. Your recording
         still supplies timing and audio. Upload one under Assets above.
       </p>
+    </div>
+
+    <div class="panel-section">
+      <div class="field-label">
+        <span>Teaser timeout</span>
+        {#if timeoutEnabled && previewTimeoutSec !== null}
+          <span>fades after {previewTimeoutSec}s</span>
+        {/if}
+      </div>
+      <label class="check-field">
+        <input
+          type="checkbox"
+          checked={timeoutEnabled}
+          onchange={(event: Event) =>
+            (timeoutEnabled = (event.currentTarget as HTMLInputElement).checked)}
+        />
+        <span>Fade out the notes after a set time and show a message</span>
+      </label>
+      {#if timeoutEnabled}
+        <label class="export-field timeout-seconds">
+          <span>Fade after (seconds)</span>
+          <input
+            type="number"
+            min="0"
+            max="86400"
+            step="1"
+            value={timeoutSec}
+            oninput={(event: Event) =>
+              (timeoutSec = (event.currentTarget as HTMLInputElement).value)}
+          />
+        </label>
+        <label class="timeout-text-field">
+          <span>Message shown after the fade</span>
+          <textarea
+            rows="2"
+            bind:value={timeoutText}
+            placeholder="The rest of the sheet music is available at tonioli.com"
+          ></textarea>
+        </label>
+        <p class="hint">
+          The recording keeps playing while the visualization fades over
+          {TIMEOUT_FADE_SECONDS.toFixed(1)}s and the message appears centered. New lines start
+          new paragraphs; leave the message empty to just fade the notes.
+        </p>
+      {/if}
     </div>
 
     {#if style === "sheet"}

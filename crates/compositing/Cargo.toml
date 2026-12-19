@@ -12,6 +12,7 @@ scoreline-render = { workspace = true }
 scoreline-sheet = { workspace = true }
 scoreline-video-io = { workspace = true }
 image = { workspace = true }
+ab_glyph = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

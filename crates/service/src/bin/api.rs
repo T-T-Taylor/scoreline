@@ -568,6 +568,22 @@ async fn create_render(
         })?,
     };
     let falling_style = falling_style.as_str().to_owned();
+    if let Some(seconds) = body.timeout_sec {
+        if !seconds.is_finite() || !(0.0..=86_400.0).contains(&seconds) {
+            return Err(ApiError::BadRequest(
+                "timeout_sec must be between 0 and 86400 seconds".into(),
+            ));
+        }
+    }
+    if body
+        .timeout_text
+        .as_deref()
+        .is_some_and(|text| text.chars().count() > 2000)
+    {
+        return Err(ApiError::BadRequest(
+            "timeout_text must be at most 2000 characters".into(),
+        ));
+    }
 
     let style = body.style.unwrap_or_else(|| "sheet".into());
     let style = style.to_ascii_lowercase();
@@ -645,8 +661,9 @@ async fn create_render(
         "INSERT INTO renders
             (id, tenant_id, project_id, score_asset_id, recording_asset_id, style,
              theme_json, band_json, start_sec, end_sec, opacity, output_width,
-             output_height, crop_json, background_asset_id, falling_style, preview)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+             output_height, crop_json, background_asset_id, falling_style,
+             timeout_sec, timeout_text, preview)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
          RETURNING *",
     )
     .bind(uuid::Uuid::new_v4().to_string())
@@ -665,6 +682,8 @@ async fn create_render(
     .bind(crop_json)
     .bind(&body.background_asset_id)
     .bind(&falling_style)
+    .bind(body.timeout_sec)
+    .bind(body.timeout_text.as_deref())
     .bind(body.preview)
     .fetch_one(&state.db)
     .await?;

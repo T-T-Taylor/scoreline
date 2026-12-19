@@ -316,6 +316,11 @@ impl Default for Theme {
     }
 }
 
+/// Default number of seconds after which the teaser timeout starts
+/// fading the visualization (used by the editor when the feature is
+/// switched on).
+pub const DEFAULT_TIMEOUT_SEC: f32 = 30.0;
+
 /// Complete configuration for one rendered variant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -330,6 +335,12 @@ pub struct RenderConfig {
     pub speed_multiplier: f32,
     /// Falling-notes visual variant (keyboard + note styling).
     pub falling_style: FallingStyle,
+    /// Seconds from the start of the rendered video after which the
+    /// visualization fades out and `timeout_text` takes its place.
+    /// `None` disables the timeout.
+    pub timeout_sec: Option<f32>,
+    /// Text shown after the timeout (newlines separate paragraphs).
+    pub timeout_text: String,
 }
 
 impl Default for RenderConfig {
@@ -341,6 +352,8 @@ impl Default for RenderConfig {
             opacity: 1.0,
             speed_multiplier: 1.0,
             falling_style: FallingStyle::Classic,
+            timeout_sec: None,
+            timeout_text: String::new(),
         }
     }
 }
@@ -476,9 +489,24 @@ mod tests {
         let cfg: RenderConfig = serde_json::from_str(json).unwrap();
         assert_eq!(cfg.style, StyleType::Pulse);
         assert_eq!(cfg.position, Rect::new(0.5, 0.5, 0.5, 0.25));
+        // Older configs without timeout fields keep the feature off.
+        assert_eq!(cfg.timeout_sec, None);
+        assert!(cfg.timeout_text.is_empty());
 
         let json2 = serde_json::to_string(&cfg).unwrap();
         assert_eq!(cfg, serde_json::from_str::<RenderConfig>(&json2).unwrap());
+
+        let with_timeout = RenderConfig {
+            timeout_sec: Some(30.0),
+            timeout_text: "More at example.com".into(),
+            ..cfg
+        };
+        let json3 = serde_json::to_string(&with_timeout).unwrap();
+        assert_eq!(
+            with_timeout,
+            serde_json::from_str::<RenderConfig>(&json3).unwrap()
+        );
+        assert_eq!(DEFAULT_TIMEOUT_SEC, 30.0);
     }
 
     #[test]

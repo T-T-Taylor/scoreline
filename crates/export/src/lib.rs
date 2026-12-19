@@ -67,6 +67,12 @@ pub struct ExportJob {
     /// Optional replacement background layer (image or video) drawn
     /// instead of the recording's video picture.
     pub background: Option<PathBuf>,
+    /// Seconds from the start of the rendered video after which the
+    /// visualization fades out and `timeout_text` takes its place.
+    /// `None` disables the timeout.
+    pub timeout_sec: Option<f32>,
+    /// Promo text shown after the timeout (newlines separate paragraphs).
+    pub timeout_text: String,
 }
 
 impl Default for ExportJob {
@@ -90,6 +96,8 @@ impl Default for ExportJob {
             crop: None,
             falling_style: FallingStyle::Classic,
             background: None,
+            timeout_sec: None,
+            timeout_text: String::new(),
         }
     }
 }
@@ -238,6 +246,8 @@ pub fn run_job(
                 position: job.band.unwrap_or(DEFAULT_BAND),
                 theme: job.theme.clone().unwrap_or_default(),
                 opacity: job.opacity.unwrap_or(1.0),
+                timeout_sec: job.timeout_sec,
+                timeout_text: job.timeout_text.clone(),
                 ..RenderConfig::default()
             },
             Some(layer),
@@ -250,6 +260,8 @@ pub fn run_job(
                 theme: job.theme.clone().unwrap_or_default(),
                 opacity: job.opacity.unwrap_or(1.0),
                 falling_style: job.falling_style,
+                timeout_sec: job.timeout_sec,
+                timeout_text: job.timeout_text.clone(),
                 ..RenderConfig::default()
             },
             None,

@@ -100,6 +100,10 @@ pub struct Render {
     pub background_asset_id: Option<String>,
     /// Falling-notes visual variant (`classic` | `neon` | `minimal`).
     pub falling_style: String,
+    /// Seconds after which the visualization fades out for a teaser.
+    pub timeout_sec: Option<f64>,
+    /// Promo text shown after the timeout fade.
+    pub timeout_text: Option<String>,
     /// Quick low-res draft (`ultrafast` + downscaled source) for the
     /// settings loop — cheap to iterate on, not for delivery.
     pub preview: bool,
@@ -140,6 +144,13 @@ pub struct RenderInput {
     pub background_asset_id: Option<String>,
     /// Falling-notes visual variant: `classic`, `neon`, or `minimal`.
     pub falling_style: Option<String>,
+    /// Seconds from the start of the rendered video after which the
+    /// visualization fades out and `timeout_text` appears. `None` keeps
+    /// the visualization for the whole video.
+    pub timeout_sec: Option<f64>,
+    /// Custom promo text shown after the timeout (newlines separate
+    /// paragraphs). Ignored when `timeout_sec` is `None`.
+    pub timeout_text: Option<String>,
     /// Quick low-res draft for the settings loop; default full quality.
     #[serde(default)]
     pub preview: bool,

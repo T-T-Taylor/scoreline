@@ -453,6 +453,19 @@ locally.
   source frame before crop/output scaling. Invalid windows and a missing
   sheet layer are rejected before any I/O, and the GPU painter is created
   before the output file, so failures never leave a half-written export.
+* **Teaser timeout fades the visualization, not the recording:**
+  `RenderConfig.timeout_sec` + `timeout_text` (and `ExportJob`, CLI
+  `--timeout`/`--timeout-text`, API `timeout_sec`/`timeout_text`) fade the
+  whole sheet band or falling-notes overlay (keyboard, notes, strike line)
+  uniformly over 1.5 s starting at `timeout_sec` on the output timeline
+  (clip exports rebase their window, so the timeout counts from the clip's
+  start). The recording — video or replacement background, plus audio —
+  keeps playing; once the visualization has faded, a centered rounded card
+  fades in with the wrapped white promo text. Newlines separate
+  paragraphs, long lines wrap, oversized text shrinks to fit, and empty
+  text simply leaves the faded visualization. Export text is rasterized in
+  Rust with an embedded DejaVu Sans Bold (`ab_glyph`), matching the canvas
+  preview's timing/layout constants. Unset `timeout_sec` disables it.
 * **The overlay blend is premultiplied-over with integer rounding:** per
   channel `out = src + (base × (255 − a) + 127) / 255` — exact copy at
   `a = 255`, skip at `a = 0`, and idempotent (re-blending a result over

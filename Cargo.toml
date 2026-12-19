@@ -27,6 +27,7 @@ pdfium-render = "0.8"
 roxmltree = "0.20"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+ab_glyph = "0.2"
 base64 = "0.22"
 scoreline-core = { path = "crates/core" }
 scoreline-audio-features = { path = "crates/audio-features" }

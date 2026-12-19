@@ -61,6 +61,8 @@ const SCHEMA: &[&str] = &[
         crop_json TEXT,
         background_asset_id TEXT,
         falling_style TEXT NOT NULL DEFAULT 'classic',
+        timeout_sec DOUBLE PRECISION,
+        timeout_text TEXT,
         preview BOOLEAN NOT NULL DEFAULT FALSE,
         status TEXT NOT NULL DEFAULT 'queued',
         progress_json TEXT,
@@ -79,6 +81,8 @@ const SCHEMA: &[&str] = &[
     "ALTER TABLE renders ADD COLUMN IF NOT EXISTS crop_json TEXT",
     "ALTER TABLE renders ADD COLUMN IF NOT EXISTS background_asset_id TEXT",
     "ALTER TABLE renders ADD COLUMN IF NOT EXISTS falling_style TEXT NOT NULL DEFAULT 'classic'",
+    "ALTER TABLE renders ADD COLUMN IF NOT EXISTS timeout_sec DOUBLE PRECISION",
+    "ALTER TABLE renders ADD COLUMN IF NOT EXISTS timeout_text TEXT",
     "CREATE TABLE IF NOT EXISTS render_events (
         id BIGSERIAL PRIMARY KEY,
         render_id TEXT NOT NULL REFERENCES renders(id) ON DELETE CASCADE,

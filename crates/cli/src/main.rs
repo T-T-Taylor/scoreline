@@ -59,6 +59,11 @@ sheet band look (sheet style):
   --no-uniform-measures keep each measure's engraved width instead of
                         re-laying measures to equal sizes
 
+teaser timeout (both styles):
+  --timeout <sec>       fade the visualization out after this many
+                        seconds and show --timeout-text instead
+  --timeout-text <t>    promo text shown after the timeout (default: none)
+
 input:
   --dpi <n>         PDF rasterization DPI (default: 300)
   --omr <engine>    auto (default), oemer, or audiveris. auto uses
@@ -102,6 +107,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         crop: None,
         falling_style: Default::default(),
         background: None,
+        timeout_sec: cli.timeout_sec,
+        timeout_text: cli.timeout_text.clone(),
     };
     let stats = run_job(
         &job,
@@ -171,6 +178,10 @@ struct Cli {
     opacity: Option<f32>,
     /// Uniform-measure re-layout (on unless --no-uniform-measures).
     uniform_measures: bool,
+    /// Teaser timeout seconds after which the visualization fades out.
+    timeout_sec: Option<f32>,
+    /// Promo text shown after the timeout.
+    timeout_text: String,
 }
 
 /// `--help` short-circuits; everything else parses into a [`Cli`].
@@ -206,6 +217,8 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<ParseOutcome, Strin
         band: None,
         opacity: None,
         uniform_measures: true,
+        timeout_sec: None,
+        timeout_text: String::new(),
     };
     let mut start: Option<f64> = None;
     let mut end: Option<f64> = None;
@@ -348,6 +361,21 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<ParseOutcome, Strin
                 index += 1;
             }
             "--no-uniform-measures" => cli.uniform_measures = false,
+            "--timeout" => {
+                let raw = value("--timeout")?;
+                let seconds = raw
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .ok_or_else(|| format!("--timeout wants seconds >= 0, got {raw}"))?;
+                cli.timeout_sec = Some(seconds);
+                index += 1;
+            }
+            "--timeout-text" => {
+                cli.timeout_text = value("--timeout-text")?;
+                index += 1;
+            }
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             other => return Err(format!("unknown flag: {other}")),
         }
@@ -571,6 +599,31 @@ mod tests {
         ]);
         assert_eq!(cli.band, Some(Rect::new(0.0, 0.0, 1.0, 0.6)));
         assert!((cli.opacity.expect("opacity") - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn timeout_flags_parse_and_validate() {
+        let cli = parse(&[
+            "s.pdf",
+            "r.mp4",
+            "--timeout",
+            "30",
+            "--timeout-text",
+            "More at example.com",
+        ]);
+        assert_eq!(cli.timeout_sec, Some(30.0));
+        assert_eq!(cli.timeout_text, "More at example.com");
+        let message =
+            |args: &[&str]| parse_args(args.iter().map(|arg| arg.to_string())).expect_err("errors");
+        assert_eq!(message(&["s.pdf", "r.mp4", "--timeout"]), "--timeout needs a value");
+        assert_eq!(
+            message(&["s.pdf", "r.mp4", "--timeout", "-1"]),
+            "--timeout wants seconds >= 0, got -1"
+        );
+        assert_eq!(
+            message(&["s.pdf", "r.mp4", "--timeout", "soon"]),
+            "--timeout wants seconds >= 0, got soon"
+        );
     }
 
     #[test]

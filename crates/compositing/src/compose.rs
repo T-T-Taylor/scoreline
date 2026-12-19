@@ -26,6 +26,7 @@ use scoreline_sheet::SheetLayer;
 use scoreline_video_io::{probe, VideoDecoder, VideoEncoder, VideoEncoderOptions};
 
 use crate::blend::overlay_onto;
+use crate::timeout::{fade_premultiplied, fade_toward, timeout_phase, TimeoutOverlay};
 use crate::CompositingError;
 
 /// Everything one compositing run needs beyond sources and outputs.
@@ -204,6 +205,14 @@ pub fn compose_video(
         None
     };
 
+    // Teaser timeout text, rasterized once for this output size. The
+    // fade itself is evaluated per frame against output-timeline seconds
+    // (so a clipped export counts from the clip's start).
+    let timeout_overlay = config
+        .timeout_sec
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .and_then(|_| TimeoutOverlay::new(&config.timeout_text, (width, height)));
+
     let mut encoder_options = params.encoder;
     if encoder_options.fps.is_none() && source_fps > 0.0 {
         encoder_options.fps = Some(source_fps);
@@ -295,17 +304,35 @@ pub fn compose_video(
         } else {
             frame.pixels
         };
+        let output_time = if window_start.is_some() {
+            (frame.time - window_origin).max(0.0)
+        } else {
+            frame.time
+        };
+        let phase = timeout_phase(output_time, config.timeout_sec);
         if let Some(sheet) = &sheet {
             // Sheet-scroll: the band draws over the frame on the CPU —
             // paper over the video, ink highlighted as notes sound.
-            sheet.draw(
-                &mut base,
-                (width, height),
-                config.position,
-                frame.time,
-                &config,
-            );
-        } else {
+            if phase.overlay_alpha >= 1.0 {
+                sheet.draw(
+                    &mut base,
+                    (width, height),
+                    config.position,
+                    frame.time,
+                    &config,
+                );
+            } else if phase.overlay_alpha > 0.0 {
+                let before = base.clone();
+                sheet.draw(
+                    &mut base,
+                    (width, height),
+                    config.position,
+                    frame.time,
+                    &config,
+                );
+                fade_toward(&mut base, &before, phase.overlay_alpha);
+            }
+        } else if phase.overlay_alpha > 0.0 {
             // Falling: GPU-painted overlay blended onto the frame.
             let context = StyleContext {
                 timeline,
@@ -314,17 +341,20 @@ pub fn compose_video(
                 now: frame.time,
             };
             let quads = falling_quads(&context);
-            let overlay = renderer
+            let mut overlay = renderer
                 .as_ref()
                 .expect("falling style implies a renderer")
                 .paint_rgba(Color::TRANSPARENT, &quads, (width, height))?;
+            if phase.overlay_alpha < 1.0 {
+                fade_premultiplied(&mut overlay.pixels, phase.overlay_alpha);
+            }
             overlay_onto(&mut base, &overlay.pixels)?;
         }
-        let output_time = if window_start.is_some() {
-            (frame.time - window_origin).max(0.0)
-        } else {
-            frame.time
-        };
+        if let Some(overlay) = &timeout_overlay {
+            if phase.text_alpha > 0.0 {
+                overlay.draw(&mut base, (width, height), phase.text_alpha);
+            }
+        }
         encoder.write_frame(&base, output_time)?;
 
         let first = *first_time.get_or_insert(frame.time);

@@ -125,6 +125,8 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
         falling_style: FallingStyle::parse(&render.falling_style)
             .unwrap_or(FallingStyle::Classic),
         background: background_path,
+        timeout_sec: render.timeout_sec.map(|seconds| seconds as f32),
+        timeout_text: render.timeout_text.clone().unwrap_or_default(),
     };
 
     // Stream progress events into a drainer task that persists them and

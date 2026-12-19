@@ -99,6 +99,7 @@ POST  /api/projects/{p}/renders             { score_asset_id, recording_asset_id
                                               falling_style?: "classic"|"neon"|"minimal",
                                               theme?, band?, start_sec?, end_sec?,
                                               opacity?, background_asset_id?,
+                                              timeout_sec?, timeout_text?,
                                               output_width?, output_height?, crop?,
                                               preview? } → render
 GET   /api/projects/{p}/renders             → [render]
@@ -130,7 +131,10 @@ inferred from the extension (PDF → score, common image formats →
 background, everything else → recording). Background assets accept images
 (PNG/JPEG/WebP/GIF/BMP) or videos (MP4/MOV/MKV/WebM/M4V) and replace the
 recording's video picture in both preview and export while the recording
-still drives timing and audio.
+still drives timing and audio. `timeout_sec` (0–86400, optional) fades the
+visualization out after that many seconds of the rendered output and shows
+`timeout_text` (≤2000 characters) in its place while the recording keeps
+playing; both columns are nullable and unset preserves the old behavior.
 
 Every project/asset/render query is scoped by the authenticated tenant —
 foreign rows read as 404, never as a leak. Uploads stream to a temp file

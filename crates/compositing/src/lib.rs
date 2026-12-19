@@ -17,9 +17,14 @@
 
 pub mod blend;
 pub mod compose;
+pub mod timeout;
 
 pub use blend::overlay_onto;
 pub use compose::{ComposeParams, ComposeStats, compose_video};
+pub use timeout::{
+    TIMEOUT_FADE_SECONDS, TimeoutOverlay, TimeoutPhase, fade_premultiplied, fade_toward,
+    timeout_phase,
+};
 
 use scoreline_render::RenderError;
 use scoreline_video_io::VideoError;

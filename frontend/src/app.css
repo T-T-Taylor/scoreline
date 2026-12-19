@@ -769,6 +769,25 @@ textarea {
   color: var(--accent-mint);
 }
 
+.timeout-seconds {
+  max-width: 10rem;
+}
+
+.timeout-text-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.timeout-text-field textarea {
+  width: 100%;
+  font: inherit;
+  font-size: 0.85rem;
+  color: var(--text);
+}
+
 .editor-panel {
   gap: 0;
   padding: 0.2rem 1.1rem;

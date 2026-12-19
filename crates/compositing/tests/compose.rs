@@ -95,6 +95,11 @@ fn temp_path(name: &str) -> PathBuf {
 /// 60–67 paint columns 86–101 contiguously — chroma-safe 2×2 blocks for
 /// H.264's 4:2:0 subsampling.
 fn build_synthetic_clip(path: &Path) {
+    build_synthetic_clip_frames(path, 8);
+}
+
+/// Same flat blue clip at 10 fps, for as many frames as requested.
+fn build_synthetic_clip_frames(path: &Path, frames: u64) {
     let options = VideoEncoderOptions {
         preset: Some("veryfast".to_string()),
         crf: Some(20),
@@ -102,7 +107,7 @@ fn build_synthetic_clip(path: &Path) {
         ..VideoEncoderOptions::default()
     };
     let mut encoder = VideoEncoder::create(path, (192, 108), options).expect("create clip");
-    for index in 0..8u64 {
+    for index in 0..frames {
         let mut rgba = vec![0u8; 192 * 108 * 4];
         for pixel in rgba.as_chunks_mut::<4>().0 {
             *pixel = [20, 50, 90, 255];
@@ -110,6 +115,23 @@ fn build_synthetic_clip(path: &Path) {
         encoder.write_frame(&rgba, index as f64 / 10.0).expect("clip frame");
     }
     encoder.finish().expect("clip finish");
+}
+
+fn pixel_at(frame: &VideoFrame, x: u32, y: u32) -> [u8; 4] {
+    let offset = y as usize * frame.width as usize * 4 + x as usize * 4;
+    frame.pixels[offset..offset + 4].try_into().expect("rgba pixel")
+}
+
+fn frame_near(frames: &[VideoFrame], target: f64) -> &VideoFrame {
+    frames
+        .iter()
+        .min_by(|a, b| {
+            (a.time - target)
+                .abs()
+                .partial_cmp(&(b.time - target).abs())
+                .expect("times are finite")
+        })
+        .expect("at least one frame")
 }
 
 /// Runs `compose_video` but turns a missing GPU adapter into a clean skip.
@@ -741,3 +763,152 @@ fn sheet_mode_uses_background_and_show_line_toggle() {
 /// Silence an unused-import warning if Rect ever falls out of the
 /// assertions above — DEFAULT_BAND already is one.
 const _: Option<Rect> = None;
+
+/// Counts bright text pixels and card-darkened pixels inside `region`
+/// `(x0, y0, x1, y1)` for the promo overlay assertions.
+fn count_timeout_overlay_pixels(frame: &VideoFrame, region: (u32, u32, u32, u32)) -> (usize, usize) {
+    let (x0, y0, x1, y1) = region;
+    let mut bright = 0;
+    let mut darkened = 0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let [r, g, b, _] = pixel_at(frame, x, y);
+            if r > 185 && g > 185 && b > 185 {
+                bright += 1;
+            } else if r < 24 && g < 46 && b < 78 {
+                darkened += 1;
+            }
+        }
+    }
+    (bright, darkened)
+}
+
+#[test]
+fn falling_timeout_fades_keyboard_and_shows_promo_text() {
+    let clip = temp_path("timeout-falling-clip");
+    let composed = temp_path("timeout-falling-composed");
+    build_synthetic_clip_frames(&clip, 28);
+
+    let timeline = AlignedTimeline::new(vec![], 10.0, 44_100, vec![]);
+    let config = RenderConfig {
+        timeout_sec: Some(0.5),
+        timeout_text: "More at example.com".into(),
+        ..RenderConfig::default()
+    };
+    let params = ComposeParams {
+        config,
+        ..ComposeParams::default()
+    };
+    let stats = match compose_or_skip(&clip, &composed, &timeline, params) {
+        Ok(stats) => stats,
+        Err(CompositingError::Render(RenderError::NoAdapter(_))) => {
+            let _ = std::fs::remove_file(&clip);
+            return;
+        }
+        Err(error) => panic!("compose failed: {error}"),
+    };
+    assert!(stats.frames_written >= 23);
+    assert!(stats.seconds > 2.0, "video kept playing, span {}", stats.seconds);
+
+    let mut decoder = VideoDecoder::open(&composed).expect("re-open composed");
+    let mut frames = Vec::new();
+    for frame in decoder.by_ref() {
+        frames.push(frame.expect("composed frame"));
+    }
+    assert!(frames.len() >= 22);
+
+    // Before the timeout: the classic keyboard is ivory over the video.
+    let early = frame_near(&frames, 0.2);
+    assert_pixel_close(early, 30, 104, [242, 242, 235, 255], 20, "keyboard before timeout");
+    assert_pixel_close(early, 5, 5, [20, 50, 90, 255], 16, "video before timeout");
+
+    // Halfway through the 1.5 s fade: the keyboard is blending toward
+    // the video, no longer solid ivory or solid video.
+    let mid = frame_near(&frames, 1.25);
+    let [_, mid_green, _, _] = pixel_at(mid, 30, 104);
+    assert!(
+        (100..=200).contains(&mid_green),
+        "keyboard half-faded at t={}, green={mid_green}",
+        mid.time
+    );
+
+    // After the fade: keyboard gone (video picture shows through), the
+    // recording still playing, and the promo card + white text centered.
+    let late = frame_near(&frames, 2.4);
+    assert!(late.time >= 2.15, "late frame timestamp {}", late.time);
+    assert_pixel_close(late, 30, 104, [20, 50, 90, 255], 16, "keyboard faded out");
+    assert_pixel_close(late, 5, 5, [20, 50, 90, 255], 16, "video still playing");
+    let (bright, darkened) = count_timeout_overlay_pixels(late, (20, 15, 172, 95));
+    assert!(bright > 20, "expected promo text pixels, got {bright}");
+    assert!(darkened > 40, "expected dark card pixels, got {darkened}");
+    let _ = std::fs::remove_file(&composed);
+    let _ = std::fs::remove_file(&clip);
+}
+
+#[test]
+fn sheet_timeout_fades_band_and_shows_promo_text_headlessly() {
+    let clip = temp_path("timeout-sheet-clip");
+    let composed = temp_path("timeout-sheet-composed");
+    build_synthetic_clip_frames(&clip, 28);
+
+    let score = tiny_score();
+    let aligned_note = |pitch: u8, score_start: f64, audio_start: f64| AlignedNoteEvent {
+        pitch,
+        audio_start,
+        audio_end: audio_start + 1.0,
+        score_start,
+        score_end: score_start + 1.0,
+        velocity: 100,
+        track: 0,
+        confidence: 1.0,
+    };
+    let timeline = AlignedTimeline::new(
+        vec![aligned_note(60, 0.0, 0.3), aligned_note(64, 4.0, 4.0)],
+        10.0,
+        44_100,
+        vec![],
+    );
+    let layer = SheetLayer::build(&score, &timeline, score.staves_per_system).expect("layer");
+    let config = RenderConfig {
+        style: StyleType::Horizontal,
+        position: DEFAULT_BAND,
+        timeout_sec: Some(0.5),
+        timeout_text: "More at example.com".into(),
+        ..RenderConfig::default()
+    };
+    let stats = compose_video(
+        &clip,
+        &composed,
+        &timeline,
+        ComposeParams {
+            config,
+            sheet: Some(layer),
+            ..ComposeParams::default()
+        },
+    )
+    .expect("sheet timeout draws on the CPU");
+    assert!(stats.frames_written >= 23);
+
+    let mut decoder = VideoDecoder::open(&composed).expect("re-open composed");
+    let mut frames = Vec::new();
+    for frame in decoder.by_ref() {
+        frames.push(frame.expect("composed frame"));
+    }
+
+    // Before timeout: white paper band on top, video below.
+    let early = frame_near(&frames, 0.2);
+    assert_pixel_close(early, 10, 8, [255, 255, 255, 255], 30, "band paper before timeout");
+    assert_pixel_close(early, 10, 96, [20, 50, 90, 255], 20, "video below band");
+
+    // After timeout + fade: the band has faded back to the video, the
+    // recording keeps playing, and the promo card + text is shown.
+    let late = frame_near(&frames, 2.4);
+    assert!(late.time >= 2.15, "late frame timestamp {}", late.time);
+    assert_pixel_close(late, 10, 8, [20, 50, 90, 255], 20, "band faded out");
+    assert_pixel_close(late, 10, 96, [20, 50, 90, 255], 20, "video still playing");
+    let (bright, darkened) = count_timeout_overlay_pixels(late, (20, 15, 172, 95));
+    assert!(bright > 20, "expected promo text pixels, got {bright}");
+    assert!(darkened > 40, "expected dark card pixels, got {darkened}");
+    let _ = std::fs::remove_file(&composed);
+    let _ = std::fs::remove_file(&clip);
+}
