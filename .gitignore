@@ -25,3 +25,6 @@ Thumbs.db
 # Generated render output (any run of the CLI)
 /composed.mp4
 /annotated.mp4
+
+# Persistent local service data (uploads, outputs, OMR cache)
+/service-data
