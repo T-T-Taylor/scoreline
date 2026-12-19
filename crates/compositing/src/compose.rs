@@ -26,7 +26,7 @@ use scoreline_sheet::SheetLayer;
 use scoreline_video_io::{probe, VideoDecoder, VideoEncoder, VideoEncoderOptions};
 
 use crate::blend::overlay_onto;
-use crate::timeout::{fade_premultiplied, fade_toward, timeout_phase, TimeoutOverlay};
+use crate::timeout::{fade_premultiplied, fade_toward, timeout_phase, TimeoutOverlay, TimeoutPhase};
 use crate::CompositingError;
 
 /// Everything one compositing run needs beyond sources and outputs.
@@ -317,46 +317,60 @@ pub fn compose_video(
         } else {
             frame.time
         };
-        let phase = timeout_phase(output_time, config.timeout_sec);
-        if let Some(sheet) = &sheet {
-            // Sheet-scroll: the band draws over the frame on the CPU —
-            // paper over the video, ink highlighted as notes sound.
-            if phase.overlay_alpha >= 1.0 {
-                sheet.draw(
-                    &mut base,
-                    (width, height),
-                    config.position,
-                    frame.time,
-                    &config,
-                );
-            } else if phase.overlay_alpha > 0.0 {
-                let before = base.clone();
-                sheet.draw(
-                    &mut base,
-                    (width, height),
-                    config.position,
-                    frame.time,
-                    &config,
-                );
-                fade_toward(&mut base, &before, phase.overlay_alpha);
+        // The visualization lives only during the performance itself:
+        // nothing before the first note after a spoken introduction, and
+        // nothing over a spoken outro. The teaser timeout counts from
+        // when the music starts (rebased to the clip window), so a
+        // recording with a verbal intro does not burn its preview time
+        // before any music plays.
+        let (show_visualization, phase) = music_frame_state(
+            frame.time,
+            timeline.music_start,
+            timeline.music_end,
+            window_origin,
+            config.timeout_sec,
+        );
+        if show_visualization && phase.overlay_alpha > 0.0 {
+            if let Some(sheet) = &sheet {
+                // Sheet-scroll: the band draws over the frame on the CPU —
+                // paper over the video, ink highlighted as notes sound.
+                if phase.overlay_alpha >= 1.0 {
+                    sheet.draw(
+                        &mut base,
+                        (width, height),
+                        config.position,
+                        frame.time,
+                        &config,
+                    );
+                } else {
+                    let before = base.clone();
+                    sheet.draw(
+                        &mut base,
+                        (width, height),
+                        config.position,
+                        frame.time,
+                        &config,
+                    );
+                    fade_toward(&mut base, &before, phase.overlay_alpha);
+                }
+            } else {
+                // Falling: GPU-painted overlay blended onto the frame.
+                let context = StyleContext {
+                    timeline,
+                    config: &config,
+                    canvas: (width as f32, height as f32),
+                    now: frame.time,
+                };
+                let quads = falling_quads(&context);
+                let mut overlay = renderer
+                    .as_ref()
+                    .expect("falling style implies a renderer")
+                    .paint_rgba(Color::TRANSPARENT, &quads, (width, height))?;
+                if phase.overlay_alpha < 1.0 {
+                    fade_premultiplied(&mut overlay.pixels, phase.overlay_alpha);
+                }
+                overlay_onto(&mut base, &overlay.pixels)?;
             }
-        } else if phase.overlay_alpha > 0.0 {
-            // Falling: GPU-painted overlay blended onto the frame.
-            let context = StyleContext {
-                timeline,
-                config: &config,
-                canvas: (width as f32, height as f32),
-                now: frame.time,
-            };
-            let quads = falling_quads(&context);
-            let mut overlay = renderer
-                .as_ref()
-                .expect("falling style implies a renderer")
-                .paint_rgba(Color::TRANSPARENT, &quads, (width, height))?;
-            if phase.overlay_alpha < 1.0 {
-                fade_premultiplied(&mut overlay.pixels, phase.overlay_alpha);
-            }
-            overlay_onto(&mut base, &overlay.pixels)?;
         }
         if let Some(overlay) = &timeout_overlay {
             if phase.text_alpha > 0.0 {
@@ -372,6 +386,42 @@ pub fn compose_video(
 
     encoder.finish()?;
     Ok(stats)
+}
+
+/// Frame-level visualization gate and timeout phase on the absolute
+/// source clock. `window_origin` is the clip window's start (0 for a
+/// full export). The visualization is shown inside
+/// `[music_start, music_end]`; the timeout's countdown is anchored at
+/// `max(0, music_start - window_origin)` in output time, so it starts
+/// when the music does rather than when the video file does.
+pub fn music_frame_state(
+    frame_time: f64,
+    music_start: f64,
+    music_end: f64,
+    window_origin: f64,
+    timeout_sec: Option<f32>,
+) -> (bool, TimeoutPhase) {
+    let music_start = if music_start.is_finite() {
+        music_start.max(0.0)
+    } else {
+        0.0
+    };
+    let music_end = if music_end.is_finite() {
+        music_end.max(music_start)
+    } else {
+        f64::INFINITY
+    };
+    let origin = if window_origin.is_finite() {
+        window_origin.max(0.0)
+    } else {
+        0.0
+    };
+    let show_visualization =
+        frame_time + 1e-9 >= music_start && frame_time <= music_end + 1e-9;
+    let output_time = (frame_time - origin).max(0.0);
+    let timeout_anchor = (music_start - origin).max(0.0);
+    let phase = timeout_phase(output_time - timeout_anchor, timeout_sec);
+    (show_visualization, phase)
 }
 
 /// Whether a background asset path should be decoded as a still image
@@ -758,4 +808,51 @@ mod tests {
         assert_eq!(&full[0..4], &[255, 0, 0, 255]);
         assert_eq!(&full[4..8], &[0, 0, 255, 255]);
     }
+    #[test]
+    fn music_span_gates_visualization_and_anchors_timeout() {
+        // Spoken intro: hidden, timeout clock untouched (even at t=100).
+        let (show, phase) = music_frame_state(10.0, 80.0, 166.0, 0.0, Some(30.0));
+        assert!(!show);
+        assert_eq!(phase, TimeoutPhase::default());
+        // At music start: visible, timeout still has its full 30 s.
+        let (show, phase) = music_frame_state(80.0, 80.0, 166.0, 0.0, Some(30.0));
+        assert!(show);
+        assert_eq!(phase, TimeoutPhase::default());
+        let (show, phase) = music_frame_state(109.9, 80.0, 166.0, 0.0, Some(30.0));
+        assert!(show);
+        assert_eq!(phase, TimeoutPhase::default());
+        // 30 s after music started (not after the file started): fade begins.
+        let (show, phase) = music_frame_state(110.75, 80.0, 166.0, 0.0, Some(30.0));
+        assert!(show);
+        assert!((phase.overlay_alpha - 0.5).abs() < 1e-5, "got {phase:?}");
+        assert!(phase.text_alpha > 0.0);
+        // After music end: visualization hidden, but promo text persists.
+        let (show, phase) = music_frame_state(170.0, 80.0, 166.0, 0.0, Some(30.0));
+        assert!(!show);
+        assert_eq!(phase.text_alpha, 1.0);
+    }
+
+    #[test]
+    fn music_timeout_rebases_for_clip_windows() {
+        // Clip starts before the music: countdown starts when music
+        // starts, rebased to the clip clock.
+        let (show, phase) = music_frame_state(84.0, 80.0, 166.0, 70.0, Some(10.0));
+        assert!(show);
+        assert_eq!(phase, TimeoutPhase::default());
+        let (show, phase) = music_frame_state(90.75, 80.0, 166.0, 70.0, Some(10.0));
+        assert!(show);
+        assert!((phase.overlay_alpha - 0.5).abs() < 1e-5, "got {phase:?}");
+        // Clip starts after the music began: anchor clamps to clip start
+        // (output time zero), so the countdown begins with the clip.
+        let (show, phase) = music_frame_state(109.9, 80.0, 166.0, 100.0, Some(10.0));
+        assert!(show);
+        assert_eq!(phase, TimeoutPhase::default());
+        let (show, phase) = music_frame_state(110.75, 80.0, 166.0, 100.0, Some(10.0));
+        assert!(show);
+        assert!((phase.overlay_alpha - 0.5).abs() < 1e-5, "got {phase:?}");
+        // Before the music inside a clip window: hidden.
+        let (show, _) = music_frame_state(75.0, 80.0, 166.0, 70.0, Some(10.0));
+        assert!(!show);
+    }
+
 }

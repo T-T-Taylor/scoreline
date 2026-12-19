@@ -173,6 +173,16 @@ pub struct AlignedTimeline {
     /// built without audio or from an older dump.
     #[serde(default)]
     pub audio_attack_times: Vec<f64>,
+    /// First audio instant that belongs to the score's performance,
+    /// seconds. The recording may carry a spoken introduction or other
+    /// non-music before this; visualizations stay hidden until it.
+    /// Defaults to 0.0 for timelines built without region detection.
+    #[serde(default)]
+    pub music_start: f64,
+    /// Last audio instant that belongs to the performance (end of a
+    /// detected non-music outro; the recording's duration otherwise).
+    #[serde(default)]
+    pub music_end: f64,
 }
 
 impl AlignedTimeline {
@@ -202,6 +212,8 @@ impl AlignedTimeline {
             score_to_audio: Vec::new(),
             score_hop_time: 0.0,
             audio_attack_times: Vec::new(),
+            music_start: 0.0,
+            music_end: audio_duration,
         }
     }
 
@@ -220,6 +232,24 @@ impl AlignedTimeline {
     /// [`AlignedTimeline::audio_attack_times`]).
     pub fn with_audio_attacks(mut self, attacks: Vec<f64>) -> Self {
         self.audio_attack_times = attacks;
+        self
+    }
+
+    /// Attaches the detected music span (see [`Self::music_start`] and
+    /// [`Self::music_end`]); clamped to the recording's duration.
+    pub fn with_music_span(mut self, start: f64, end: f64) -> Self {
+        let start = if start.is_finite() {
+            start.clamp(0.0, self.audio_duration.max(0.0))
+        } else {
+            0.0
+        };
+        let end = if end.is_finite() {
+            end.clamp(start, self.audio_duration.max(start))
+        } else {
+            self.audio_duration.max(start)
+        };
+        self.music_start = start;
+        self.music_end = end;
         self
     }
 

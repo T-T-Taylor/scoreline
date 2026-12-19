@@ -55,8 +55,17 @@
 pub mod dtw;
 pub mod score_chroma;
 
+/// Minimum overall confidence for an alignment to be trusted by the
+/// preview/export pipelines. Below this the score and recording almost
+/// certainly do not match (wrong piece, unreadable transcription, or a
+/// recording with no matching music), so the pipeline reports a clear
+/// error instead of rendering nonsensical highlights. The engine itself
+/// still returns low-confidence results so callers and tests can inspect
+/// them.
+pub const MIN_RELIABLE_CONFIDENCE: f64 = 0.40;
+
 pub use dtw::{
-    align, align_with_movements, audio_attacks, chroma_flux, AlignmentError, AlignmentOptions,
+    align, align_with_movements, audio_attacks, audio_attacks_with_onsets, chroma_flux, AlignmentError, AlignmentOptions,
     AlignmentResult,
 };
 pub use score_chroma::{box_smooth, note_chroma_pattern, synthesized_score_chroma};

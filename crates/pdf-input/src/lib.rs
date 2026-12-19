@@ -252,6 +252,44 @@ impl TranscribedScore {
     }
 }
 
+/// The score transcribing a PDF can produce: repeat-expanded and, when
+/// the printed repeat structure actually changes the timeline, the
+/// straight-through written order. A recording may perform the repeat or
+/// skip it; the alignment pipeline picks whichever matches the audio.
+/// Page images are held only on `expanded` initially so the two variants
+/// never duplicate hundreds of megabytes of pixels. Call
+/// [`ScoreVariants::into_selected`] once the choice is made; selecting
+/// `straight` transfers the images over.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoreVariants {
+    /// Repeats expanded in played order (the historical behavior).
+    pub expanded: TranscribedScore,
+    /// Written order with no repeat expansion, present only when repeats
+    /// would have changed the notes/measures timeline.
+    pub straight: Option<TranscribedScore>,
+}
+
+impl ScoreVariants {
+    /// Consumes the pair and returns the chosen score, moving the page
+    /// images from `expanded` onto `straight` when the straight-through
+    /// timeline is selected. Requesting `straight` when it is absent
+    /// falls back to `expanded`.
+    pub fn into_selected(mut self, straight: bool) -> TranscribedScore {
+        if straight {
+            if let Some(mut chosen) = self.straight.take() {
+                debug_assert_eq!(chosen.pages.len(), self.expanded.pages.len());
+                for (destination, source) in chosen.pages.iter_mut().zip(self.expanded.pages.iter_mut()) {
+                    if destination.image.is_none() {
+                        destination.image = source.image.take();
+                    }
+                }
+                return chosen;
+            }
+        }
+        self.expanded
+    }
+}
+
 /// Transcribes the whole PDF: render → OMR per page → MusicXML → notes,
 /// merged sequentially in page order. See the crate docs for the
 /// runtime-optional dependency model.
@@ -270,7 +308,7 @@ pub fn pdf_to_notes(
 
     // Best-effort cleanup; leftover temp files are harmless.
     let _ = std::fs::remove_dir_all(&scratch);
-    result.map(|score| score.notes)
+    result.map(|variants| variants.expanded.notes)
 }
 
 /// Like [`pdf_to_notes`], but keeps everything: the page images the
@@ -289,6 +327,18 @@ pub fn transcribe_score_with_progress(
     options: &TranscribeOptions,
     on_page: &mut dyn FnMut(PageProgress),
 ) -> Result<TranscribedScore, PdfInputError> {
+    transcribe_score_variants_with_progress(pdf_path, options, on_page)
+        .map(|variants| variants.expanded)
+}
+
+/// Like [`transcribe_score_with_progress`], but returns both the
+/// repeat-expanded and straight-through scores when they differ so the
+/// caller can choose the one matching the recording.
+pub fn transcribe_score_variants_with_progress(
+    pdf_path: impl AsRef<Path>,
+    options: &TranscribeOptions,
+    on_page: &mut dyn FnMut(PageProgress),
+) -> Result<ScoreVariants, PdfInputError> {
     let pdf_path = pdf_path.as_ref();
 
     let scratch = std::env::temp_dir().join(format!("scoreline-omr-{}", std::process::id()));
@@ -300,6 +350,14 @@ pub fn transcribe_score_with_progress(
 
     let _ = std::fs::remove_dir_all(&scratch);
     result
+}
+
+/// [`transcribe_score_variants_with_progress`] without a progress hook.
+pub fn transcribe_score_variants(
+    pdf_path: impl AsRef<Path>,
+    options: &TranscribeOptions,
+) -> Result<ScoreVariants, PdfInputError> {
+    transcribe_score_variants_with_progress(pdf_path, options, &mut |_| {})
 }
 
 pub fn transcribe_score(
@@ -337,7 +395,7 @@ fn transcribe_with_scratch(
     scratch: &Path,
     collect_images: bool,
     on_page: &mut dyn FnMut(PageProgress),
-) -> Result<TranscribedScore, PdfInputError> {
+) -> Result<ScoreVariants, PdfInputError> {
     let images = pdf::render_pages(pdf_path, options.dpi, scratch)?;
     // Born-digital scores carry their noteheads as positioned glyphs;
     // a scanned PDF returns empty lists and the strip uses raster
@@ -442,6 +500,71 @@ fn transcribe_with_scratch(
         };
         written_pages.push(written);
     }
+
+    // Straight-through variant: every page in written order with no
+    // repeat expansion. Built from the borrowed written pages before the
+    // expanded builder consumes them; page images attach later if this
+    // variant wins. The timeline concatenates pages exactly like a
+    // repeat-free score.
+    let straight = {
+        let mut straight_merged: Vec<(NoteEvent, SheetNoteMeta)> = Vec::new();
+        let mut straight_pages: Vec<PageTranscription> = Vec::with_capacity(images.len());
+        let mut straight_measures: Vec<MeasureSpan> = Vec::new();
+        let mut straight_offset = 0.0_f64;
+        let mut straight_measure_offset = 0_u32;
+        for page in 0..images.len() {
+            let (mut page_notes, mut page_sheet, page_measures) =
+                match written_pages[page].as_ref() {
+                    Some(written) => (
+                        written.notes.clone(),
+                        written.sheet.clone(),
+                        written.measures.clone(),
+                    ),
+                    None => (Vec::new(), Vec::new(), Vec::new()),
+                };
+            let page_length = page_notes
+                .iter()
+                .map(|note| note.end_time)
+                .fold(0.0_f64, f64::max);
+            for (note, meta) in page_notes.iter_mut().zip(&mut page_sheet) {
+                note.start_time += straight_offset;
+                note.end_time += straight_offset;
+                meta.page = page as u16;
+            }
+            for (index, span) in page_measures.iter().enumerate() {
+                straight_measures.push(MeasureSpan {
+                    measure: straight_measure_offset + index as u32,
+                    start_time: span.start_time + straight_offset,
+                    duration: span.duration,
+                    length_q: span.length_q,
+                });
+            }
+            straight_measure_offset += page_measures.len() as u32;
+            straight_merged.extend(page_notes.iter().cloned().zip(page_sheet.iter().copied()));
+            straight_pages.push(PageTranscription {
+                image: None,
+                notes: page_notes,
+                sheet: page_sheet,
+                measures: page_measures,
+                glyphs: glyphs.get(page).cloned().unwrap_or_default(),
+                title: titles.get(page).cloned().flatten(),
+            });
+            straight_offset += page_length;
+        }
+        straight_merged.sort_by(|(a, _), (b, _)| {
+            a.start_time
+                .partial_cmp(&b.start_time)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.pitch.cmp(&b.pitch))
+        });
+        TranscribedScore {
+            notes: straight_merged.iter().map(|(note, _)| note.clone()).collect(),
+            sheet: straight_merged.iter().map(|(_, meta)| *meta).collect(),
+            pages: straight_pages,
+            measures: straight_measures,
+            staves_per_system,
+        }
+    };
 
     // Notes and their sheet metas move as one list — every sort below
     // must sort the pairs, or the sidecar desyncs from its notes.
@@ -662,12 +785,30 @@ fn transcribe_with_scratch(
             .then(a.pitch.cmp(&b.pitch))
     });
 
-    Ok(TranscribedScore {
+    let expanded = TranscribedScore {
         notes: merged.iter().map(|(note, _)| note.clone()).collect(),
         sheet: merged.iter().map(|(_, meta)| *meta).collect(),
         pages,
         measures,
         staves_per_system,
+    };
+    // Keep the straight variant only when repeat expansion actually
+    // changed the timeline (notes, measures, or total length). Repeat
+    // signs with nothing repeated leave the two identical; don't keep a
+    // duplicate score around.
+    let last_end = |score: &TranscribedScore| {
+        score
+            .notes
+            .iter()
+            .map(|note| note.end_time)
+            .fold(0.0_f64, f64::max)
+    };
+    let differs = straight.notes.len() != expanded.notes.len()
+        || straight.measures.len() != expanded.measures.len()
+        || (last_end(&straight) - last_end(&expanded)).abs() > 1e-6;
+    Ok(ScoreVariants {
+        expanded,
+        straight: differs.then_some(straight),
     })
 }
 
@@ -772,6 +913,55 @@ mod tests {
 
         let _ = std::fs::remove_file(&pdf);
         let _ = std::fs::remove_file(&other);
+    }
+    fn empty_score_with_pages(images: Vec<Option<PageImage>>) -> TranscribedScore {
+        TranscribedScore {
+            notes: Vec::new(),
+            sheet: Vec::new(),
+            pages: images
+                .into_iter()
+                .enumerate()
+                .map(|(index, image)| PageTranscription {
+                    image,
+                    notes: Vec::new(),
+                    sheet: Vec::new(),
+                    measures: Vec::new(),
+                    glyphs: Vec::new(),
+                    title: (index == 0).then(|| "Song".to_string()),
+                })
+                .collect(),
+            measures: Vec::new(),
+            staves_per_system: 1,
+        }
+    }
+
+    #[test]
+    fn selecting_straight_variant_moves_page_images() {
+        let page = |fill: u8| PageImage {
+            width: 1,
+            height: 1,
+            rgba: vec![fill, fill, fill, 255],
+        };
+        let expanded = empty_score_with_pages(vec![Some(page(1)), Some(page(2))]);
+        let straight = empty_score_with_pages(vec![None, None]);
+        let variants = ScoreVariants {
+            expanded,
+            straight: Some(straight),
+        };
+        let chosen = variants.into_selected(true);
+        assert_eq!(chosen.pages.len(), 2);
+        assert_eq!(chosen.pages[0].image.as_ref().map(|img| img.rgba[0]), Some(1));
+        assert_eq!(chosen.pages[1].image.as_ref().map(|img| img.rgba[0]), Some(2));
+        assert_eq!(chosen.pages[0].title.as_deref(), Some("Song"));
+
+        // Without a straight alternative the request falls back to expanded.
+        let expanded = empty_score_with_pages(vec![Some(page(3))]);
+        let fallback = ScoreVariants {
+            expanded,
+            straight: None,
+        }
+        .into_selected(true);
+        assert_eq!(fallback.pages[0].image.as_ref().map(|img| img.rgba[0]), Some(3));
     }
 
     #[test]

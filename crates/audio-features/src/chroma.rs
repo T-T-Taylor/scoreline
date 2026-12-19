@@ -54,6 +54,30 @@ pub struct ChromaFeatures {
     /// the magnitude the normalized vectors throw away, so callers can
     /// tell a real attack from a quiet sustain or room noise.
     pub energies: Vec<f32>,
+    /// Broadband spectral-flux onset strength per frame, in the same
+    /// order as `frames`: the mean positive log-magnitude change across
+    /// FFT bins from 65 Hz to 4 kHz between consecutive frames. A struck
+    /// note (even a soft one over a ringing chord, or a repeat of the
+    /// same pitch) lifts many bins at once and spikes here; a decaying
+    /// chord only reshuffles partials and barely moves it. Empty on
+    /// synthetic/manual features that did not come from an FFT.
+    pub onset_strength: Vec<f32>,
+    /// Wiener entropy / spectral flatness per frame, in the same order as
+    /// `frames`: geometric mean over arithmetic mean of the power spectrum
+    /// between 100 Hz and 4 kHz. Tonal piano frames sit far below 0.003
+    /// (many sharp partials, most bins near zero); speech, noise and
+    /// silence approach or reach much higher values, which makes this a
+    /// reliable music/non-music separator for trimming spoken intros and
+    /// outros. Empty on synthetic/manual features that did not come from
+    /// an FFT.
+    pub spectral_flatness: Vec<f32>,
+    /// Broadband RMS level of each frame, in the same order as `frames`
+    /// (Hann-window normalized, so a full-scale sine reads ~0.707).
+    /// Constrains tonal-note salience: a quiet decaying tail and a loud
+    /// spoken outro can both be non-musical by flatness, but only the
+    /// spoken outro carries sustained level. Empty on synthetic/manual
+    /// features that did not come from an FFT.
+    pub levels: Vec<f32>,
     /// Real-world time covered by one frame = `hop_size / sample_rate`.
     pub hop_time: f64,
     /// Native sample rate of the decoded audio (no resampling performed).
@@ -112,6 +136,9 @@ pub fn extract_chroma(samples: &[f32], sample_rate: u32, options: ChromaOptions)
         return ChromaFeatures {
             frames: Vec::new(),
             energies: Vec::new(),
+            onset_strength: Vec::new(),
+            spectral_flatness: Vec::new(),
+            levels: Vec::new(),
             hop_time,
             sample_rate,
             audio_duration: if sample_rate > 0 {
@@ -130,6 +157,9 @@ pub fn extract_chroma(samples: &[f32], sample_rate: u32, options: ChromaOptions)
     let frame_count = samples.len().div_ceil(options.hop_size).max(1);
     let mut frames = Vec::with_capacity(frame_count);
     let mut energies = Vec::with_capacity(frame_count);
+    let mut onset_strength = Vec::with_capacity(frame_count);
+    let mut spectral_flatness = Vec::with_capacity(frame_count);
+    let mut levels = Vec::with_capacity(frame_count);
 
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(options.window_size);
@@ -137,6 +167,26 @@ pub fn extract_chroma(samples: &[f32], sample_rate: u32, options: ChromaOptions)
     let mut windowed: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); options.window_size];
     let hann = hann_window(options.window_size);
     let half = options.window_size as isize / 2;
+    // Spectral-flux band, 65 Hz–4 kHz: broad enough to see both low
+    // piano fundamentals and the upper partials / hammer transient that
+    // make a strike stand out from a decaying chord.
+    let bins_per_hz = options.window_size as f64 / f64::from(sample_rate);
+    let flux_lo = ((65.0 * bins_per_hz).ceil() as usize).max(1);
+    let flux_hi = ((4000.0 * bins_per_hz).floor() as usize)
+        .min(options.window_size / 2 - 1)
+        .max(flux_lo);
+    let flux_bins = (flux_hi - flux_lo + 1).max(1) as f32;
+    // Spectral-flatness band, 100 Hz–4 kHz: broad enough that speech
+    // fricatives and room noise flatten it while the piano's harmonic
+    // peaks keep the geometric mean tiny. The 1e-12 floor keeps digital
+    // silence at flatness 1.0 (no bins, so no music).
+    let flat_lo = ((100.0 * bins_per_hz).ceil() as usize).max(1);
+    let flat_hi = ((4000.0 * bins_per_hz).floor() as usize)
+        .min(options.window_size / 2 - 1)
+        .max(flat_lo);
+    let mut previous_log_magnitude: Vec<f32> = Vec::new();
+    let hann_energy: f32 = hann.iter().map(|weight| weight * weight).sum::<f32>();
+    let hann_energy = hann_energy.max(1e-12);
 
     for frame in 0..frame_count {
         let start = frame as isize * options.hop_size as isize - half;
@@ -145,14 +195,44 @@ pub fn extract_chroma(samples: &[f32], sample_rate: u32, options: ChromaOptions)
         }
         let from = start.max(0) as usize;
         let to = (start + options.window_size as isize).min(samples.len() as isize).max(0) as usize;
+        let mut window_energy = 0.0_f32;
         for sample_index in from..to {
             let window_index = (sample_index as isize - start) as usize;
-            windowed[window_index] = Complex::new(
-                samples[sample_index] * hann[window_index],
-                0.0,
-            );
+            let value = samples[sample_index] * hann[window_index];
+            window_energy += value * value;
+            windowed[window_index] = Complex::new(value, 0.0);
         }
+        levels.push((window_energy / hann_energy).max(0.0).sqrt());
         fft.process_with_scratch(&mut windowed, &mut scratch);
+        // Broadband onset strength before chroma folding: log magnitude
+        // compresses loudness so soft passages still show attacks, and
+        // positive-only differences ignore releases and fading partials.
+        let current_log_magnitude: Vec<f32> = (flux_lo..=flux_hi)
+            .map(|bin| windowed[bin].norm().ln_1p())
+            .collect();
+        let flux = if frame == 0 {
+            0.0_f32
+        } else {
+            current_log_magnitude
+                .iter()
+                .zip(&previous_log_magnitude)
+                .map(|(current, previous)| (current - previous).max(0.0))
+                .sum::<f32>()
+                / flux_bins
+        };
+        onset_strength.push(flux);
+        previous_log_magnitude = current_log_magnitude;
+        let mut log_sum = 0.0_f64;
+        let mut power_sum = 0.0_f64;
+        let flat_count = (flat_hi - flat_lo + 1).max(1) as f64;
+        for bin in &windowed[flat_lo..=flat_hi] {
+            let power = f64::from(bin.norm_sqr()) + 1e-12;
+            log_sum += power.ln();
+            power_sum += power;
+        }
+        let arithmetic = (power_sum / flat_count).max(1e-12);
+        let geometric = (log_sum / flat_count).exp();
+        spectral_flatness.push((geometric / arithmetic).clamp(0.0, 1.0) as f32);
         let (chroma, energy) = spectral_bins_to_chroma(&windowed, sample_rate, &options);
         frames.push(chroma);
         energies.push(energy);
@@ -161,6 +241,9 @@ pub fn extract_chroma(samples: &[f32], sample_rate: u32, options: ChromaOptions)
     ChromaFeatures {
         frames,
         energies,
+        onset_strength,
+        spectral_flatness,
+        levels,
         hop_time,
         sample_rate,
         audio_duration: samples.len() as f64 / f64::from(sample_rate),

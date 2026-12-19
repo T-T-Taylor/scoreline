@@ -22,9 +22,12 @@ use scoreline_core::{
     Color, FallingStyle, Rect, RenderConfig, StyleType, Theme, TimeoutTextStyle,
     DEFAULT_TIMEOUT_TEXT_SCALE,
 };
-use scoreline_pdf_input::{default_omr_backend, transcribe_score, PdfInputError, TranscribeOptions};
+use scoreline_pdf_input::{
+    default_omr_backend, transcribe_score_variants, PdfInputError, ScoreVariants,
+    TranscribedScore, TranscribeOptions,
+};
 use scoreline_sheet::{
-    notes_with_printed_durations_with, SheetError, SheetLayer, StripOptions, DEFAULT_BAND,
+    notes_with_printed_durations_with, SheetError, SheetLayer, SheetStrip, StripOptions, DEFAULT_BAND,
 };
 
 /// One export: score PDF + recording → annotated video at `output`.
@@ -180,8 +183,105 @@ pub enum ExportError {
     Compose(#[from] CompositingError),
     #[error("building the sheet layer: {0}")]
     Sheet(#[from] SheetError),
+    #[error(
+        "could not reliably align the score to the recording (confidence {confidence:.2}) \
+         — check that the PDF and recording are the same piece and that the music is audible"
+    )]
+    LowConfidence { confidence: f64 },
     #[error("cancelled")]
     Cancelled,
+}
+
+/// The final score timeline, sheet strip and alignment after repeat-
+/// variant selection and the reliability guard.
+pub struct PreparedAlignment {
+    /// The chosen score (repeat-expanded or straight-through written
+    /// order), with page images attached.
+    pub score: TranscribedScore,
+    /// Notes with printed durations, ready for alignment/sheet lighting.
+    pub notes: Vec<scoreline_core::NoteEvent>,
+    /// Sheet strip built for the chosen score.
+    pub strip: SheetStrip,
+    /// The final alignment of `notes` to the recording.
+    pub aligned: scoreline_alignment::AlignmentResult,
+}
+
+/// Chooses between a score's repeat-expanded and straight-through
+/// timelines by aligning each candidate to the recording and comparing
+/// confidence, then builds the printed-duration notes/strip for the
+/// winner, aligns it, and enforces the minimum-confidence guard.
+///
+/// Sheet music frequently marks repeats "optional"; a recording may play
+/// the repeat or skip it. Aligning the wrong timeline stretches or
+/// compresses the whole piece, so both are tried against the actual
+/// audio. Repeat-free scores have a single candidate and skip the
+/// comparison pass.
+pub fn prepare_alignment(
+    variants: ScoreVariants,
+    chroma: &scoreline_audio_features::ChromaFeatures,
+    strip_options: &StripOptions,
+) -> Result<PreparedAlignment, ExportError> {
+    let best_straight = choose_straight_variant(&variants, chroma)?;
+    let score = variants.into_selected(best_straight);
+    // Printed-duration truth: hollow heads (+ dots) override OMR's
+    // duration splits before alignment, so windows, the DTW reference,
+    // and the highlights all follow what's actually printed.
+    let (notes, strip) =
+        notes_with_printed_durations_with(&score, score.staves_per_system, strip_options)?;
+    if notes.is_empty() {
+        return Err(ExportError::NoNotes);
+    }
+    let aligned = scoreline_alignment::align_with_movements(
+        &notes,
+        chroma,
+        Default::default(),
+        &score.movement_starts(),
+    )?;
+    let confidence = aligned.overall_confidence();
+    if confidence < scoreline_alignment::MIN_RELIABLE_CONFIDENCE {
+        return Err(ExportError::LowConfidence { confidence });
+    }
+    Ok(PreparedAlignment {
+        score,
+        notes,
+        strip,
+        aligned,
+    })
+}
+
+/// Compares a score's repeat-expanded and straight-through candidates
+/// against the recording and returns `true` when the straight-through
+/// timeline fits better. Repeat-free scores (no straight candidate)
+/// always return `false`.
+pub fn choose_straight_variant(
+    variants: &ScoreVariants,
+    chroma: &scoreline_audio_features::ChromaFeatures,
+) -> Result<bool, ExportError> {
+    let best_confidence = if variants.expanded.notes.is_empty() {
+        0.0
+    } else {
+        scoreline_alignment::align_with_movements(
+            &variants.expanded.notes,
+            chroma,
+            Default::default(),
+            &variants.expanded.movement_starts(),
+        )?
+        .overall_confidence()
+    };
+    let Some(straight) = variants.straight.as_ref() else {
+        return Ok(false);
+    };
+    if straight.notes.is_empty() {
+        return Ok(false);
+    }
+    let confidence = scoreline_alignment::align_with_movements(
+        &straight.notes,
+        chroma,
+        Default::default(),
+        &straight.movement_starts(),
+    )?
+    .overall_confidence();
+    Ok(confidence > best_confidence + 1e-6)
 }
 
 /// Runs one export to completion, reporting [`Progress`] events as it
@@ -197,24 +297,21 @@ pub fn run_job(
     }
 
     on_progress(Progress::TranscribeStarted);
-    let score = transcribe_score(&job.score, &job.transcribe)?;
-    // Printed-duration truth: hollow heads (+ dots) override OMR's
-    // duration splits before alignment, so windows, the DTW reference,
-    // and the highlights all follow what's actually printed.
-    let strip_options = StripOptions {
-        uniform_measures: job.uniform_measures,
+    let variants = transcribe_score_variants(&job.score, &job.transcribe)?;
+    let (primary_notes, primary_seconds) = {
+        let score = &variants.expanded;
+        (
+            score.notes.len(),
+            score
+                .notes
+                .iter()
+                .map(|note| note.end_time)
+                .fold(0.0_f64, f64::max),
+        )
     };
-    let (notes, strip) =
-        notes_with_printed_durations_with(&score, score.staves_per_system, &strip_options)?;
-    if notes.is_empty() {
-        return Err(ExportError::NoNotes);
-    }
     on_progress(Progress::Transcribed {
-        notes: notes.len(),
-        score_seconds: notes
-            .iter()
-            .map(|note| note.end_time)
-            .fold(0.0_f64, f64::max),
+        notes: primary_notes,
+        score_seconds: primary_seconds,
     });
 
     if cancel.is_cancelled() {
@@ -233,12 +330,15 @@ pub fn run_job(
         return Err(ExportError::Cancelled);
     }
     on_progress(Progress::AlignStarted);
-    let aligned = scoreline_alignment::align_with_movements(
-        &notes,
-        &chroma,
-        Default::default(),
-        &score.movement_starts(),
-    )?;
+    let strip_options = StripOptions {
+        uniform_measures: job.uniform_measures,
+    };
+    let PreparedAlignment {
+        score,
+        notes: _notes,
+        strip,
+        aligned,
+    } = prepare_alignment(variants, &chroma, &strip_options)?;
     let confidence = aligned.overall_confidence();
     on_progress(Progress::Aligned { confidence });
 
@@ -311,4 +411,120 @@ pub fn run_job(
         size: stats.size,
     });
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scoreline_audio_features::{extract_chroma, ChromaOptions};
+    use scoreline_core::NoteEvent;
+    use scoreline_pdf_input::ScoreVariants;
+
+    const RATE: u32 = 44_100;
+
+    fn note(pitch: u8, start: f64, end: f64) -> NoteEvent {
+        NoteEvent {
+            pitch,
+            start_time: start,
+            end_time: end,
+            velocity: 100,
+            track: 0,
+            instrument: None,
+        }
+    }
+
+    fn render_harmonic(notes: &[NoteEvent]) -> Vec<f32> {
+        let rate = f64::from(RATE);
+        let total = notes.iter().map(|n| n.end_time).fold(0.0_f64, f64::max);
+        let mut samples = vec![0.0_f32; (total * rate).ceil() as usize];
+        for note in notes {
+            let frequency = 440.0 * ((f64::from(note.pitch) - 69.0) / 12.0).exp2();
+            let first = (note.start_time * rate).floor() as usize;
+            let last = ((note.end_time * rate).ceil() as usize).min(samples.len());
+            for (offset, sample) in samples[first..last].iter_mut().enumerate() {
+                let i = first + offset;
+                let t = i as f64 / rate;
+                let attack = ((t - note.start_time) / 0.005).clamp(0.0, 1.0);
+                let release = ((note.end_time - t) / 0.005).clamp(0.0, 1.0);
+                let envelope = attack.min(release);
+                let mut value = 0.0;
+                for k in 1..=5 {
+                    value += (std::f64::consts::TAU * frequency * k as f64 * t).sin()
+                        / k as f64;
+                }
+                *sample += (envelope * value) as f32;
+            }
+        }
+        samples
+    }
+
+    fn melody() -> Vec<NoteEvent> {
+        [60u8, 62, 64, 65, 67, 69, 71, 72]
+            .iter()
+            .enumerate()
+            .map(|(k, &pitch)| note(pitch, 0.5 * k as f64, 0.5 * k as f64 + 0.5))
+            .collect()
+    }
+
+    fn score_with_notes(notes: Vec<NoteEvent>) -> TranscribedScore {
+        TranscribedScore {
+            notes,
+            sheet: Vec::new(),
+            pages: Vec::new(),
+            measures: Vec::new(),
+            staves_per_system: 1,
+        }
+    }
+
+    #[test]
+    fn optional_repeat_variant_follows_the_recording() {
+        let written = melody();
+        let mut expanded_notes = written.clone();
+        expanded_notes.extend(
+            written
+                .iter()
+                .map(|n| note(n.pitch, n.start_time + 4.0, n.end_time + 4.0)),
+        );
+
+        // Recording performs the printed page once (skips the optional
+        // repeat): straight-through must win.
+        let once_samples = render_harmonic(&written);
+        let once_chroma = extract_chroma(&once_samples, RATE, ChromaOptions::default());
+        let variants_once = ScoreVariants {
+            expanded: score_with_notes(expanded_notes.clone()),
+            straight: Some(score_with_notes(written.clone())),
+        };
+        assert!(
+            choose_straight_variant(&variants_once, &once_chroma).unwrap(),
+            "a written-once performance must select the straight-through score"
+        );
+
+        // Recording performs the repeat: the expanded timeline must win.
+        let mut twice_notes = written.clone();
+        twice_notes.extend(
+            written
+                .iter()
+                .map(|n| note(n.pitch, n.start_time + 4.0, n.end_time + 4.0)),
+        );
+        let twice_samples = render_harmonic(&twice_notes);
+        let twice_chroma = extract_chroma(&twice_samples, RATE, ChromaOptions::default());
+        let variants_twice = ScoreVariants {
+            expanded: score_with_notes(expanded_notes),
+            straight: Some(score_with_notes(written)),
+        };
+        assert!(
+            !choose_straight_variant(&variants_twice, &twice_chroma).unwrap(),
+            "a performance that plays the repeat must keep the expanded score"
+        );
+    }
+
+    #[test]
+    fn repeat_free_score_never_selects_straight() {
+        let chroma = extract_chroma(&render_harmonic(&melody()), RATE, ChromaOptions::default());
+        let variants = ScoreVariants {
+            expanded: score_with_notes(melody()),
+            straight: None,
+        };
+        assert!(!choose_straight_variant(&variants, &chroma).unwrap());
+    }
 }

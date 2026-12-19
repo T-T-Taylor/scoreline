@@ -21,20 +21,18 @@ use anyhow::{anyhow, bail, Context};
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
 
-use scoreline_alignment::align_with_movements;
 use scoreline_audio_features::extract_chroma_file;
+use scoreline_export::prepare_alignment;
 use scoreline_pdf_input::{
-    default_omr_backend, transcribe_score_with_progress, PageProgress, TranscribeOptions,
+    default_omr_backend, transcribe_score_variants_with_progress, PageProgress, TranscribeOptions,
 };
-use scoreline_sheet::{
-    notes_with_printed_durations_with, SheetLayer, StripOptions, DEFAULT_BAND, PLAYHEAD_FRACTION,
-};
+use scoreline_sheet::{SheetLayer, StripOptions, DEFAULT_BAND, PLAYHEAD_FRACTION};
 
 /// Bumped whenever the bundle's JSON shape changes incompatibly.
 /// Bundle schema revision: bumped whenever the bundle's fields change
 /// meaning (new QA fields, geometry semantics) so cached bundles from
 /// an older build are rebuilt instead of served.
-pub const BUNDLE_VERSION: u32 = 38;
+pub const BUNDLE_VERSION: u32 = 39;
 
 /// One aligned note in audio time — everything the falling-notes layout
 /// needs and the sheet view's timing checks use.
@@ -94,6 +92,13 @@ pub struct PreviewBundle {
     pub audio_duration: f64,
     pub sample_rate: u32,
     pub confidence: f64,
+    /// First instant that belongs to the recorded performance (after any
+    /// spoken introduction). The editor hides the sheet/visualization
+    /// until this time and starts the fade-out countdown here.
+    pub music_start: f64,
+    /// Last instant of the performance before a detected non-music outro
+    /// (equals `audio_duration` when there is no spoken/active outro).
+    pub music_end: f64,
     pub notes: Vec<PreviewNote>,
     pub sheet: SheetPreview,
 }
@@ -271,7 +276,7 @@ pub fn build_preview_bundle(
         ..TranscribeOptions::default()
     };
     let mut tracker = ProgressTracker::new(progress);
-    let score = transcribe_score_with_progress(score_path, &options, &mut |update| {
+    let variants = transcribe_score_variants_with_progress(score_path, &options, &mut |update| {
         tracker.on_page(update)
     })
     .context("transcribing the score")?;
@@ -285,21 +290,17 @@ pub fn build_preview_bundle(
     let strip_options = StripOptions {
         uniform_measures: true,
     };
-    let (notes, strip) =
-        notes_with_printed_durations_with(&score, score.staves_per_system, &strip_options)
-            .context("building the sheet strip")?;
-    if notes.is_empty() {
+    if variants.expanded.notes.is_empty() && variants.straight.is_none() {
         bail!("the score transcribed to no notes — is this really sheet music?");
     }
     let chroma =
         extract_chroma_file(recording_path).context("extracting audio features")?;
-    let aligned = align_with_movements(
-        &notes,
-        &chroma,
-        Default::default(),
-        &score.movement_starts(),
-    )
-    .context("aligning score to recording")?;
+    let prepared = prepare_alignment(variants, &chroma, &strip_options)
+        .map_err(anyhow::Error::from)
+        .context("aligning score to recording")?;
+    let score = prepared.score;
+    let strip = prepared.strip;
+    let aligned = prepared.aligned;
     let confidence = aligned.overall_confidence();
     let layer = SheetLayer::build_with_strip(&score, &aligned.timeline, strip)
         .context("building the sheet layer")?;
@@ -356,6 +357,8 @@ pub fn build_preview_bundle(
         audio_duration: aligned.timeline.audio_duration,
         sample_rate: aligned.timeline.sample_rate,
         confidence,
+        music_start: aligned.timeline.music_start,
+        music_end: aligned.timeline.music_end,
         notes: preview_notes,
         sheet: SheetPreview {
             strip_width: sheet.width,

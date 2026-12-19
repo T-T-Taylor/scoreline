@@ -1720,15 +1720,22 @@
     const now =
       video && Number.isFinite(video.currentTime) ? video.currentTime : currentTime;
     const view = outputView(width, height);
-    // The export rebases a clip window so its start is output time 0;
-    // the teaser timeout counts from the same output origin.
-    const outputNow = Math.max(0, now - (clipRange.active ? clipRange.start : 0));
-    const phase = timeoutPhase(outputNow, previewTimeoutSec);
+    // The export rebases a clip window so its start is output time 0.
+    // The teaser timeout counts from when the music actually starts
+    // (rebased into the clip), not from the start of the video; a spoken
+    // intro must not consume preview time or show the sheet early.
+    const clipStart = clipRange.active ? clipRange.start : 0;
+    const outputNow = Math.max(0, now - clipStart);
+    const musicStart = Number.isFinite(current.music_start) ? current.music_start : 0;
+    const musicEnd = Number.isFinite(current.music_end) ? current.music_end : current.audio_duration;
+    const timeoutAnchor = Math.max(0, musicStart - clipStart);
+    const phase = timeoutPhase(outputNow - timeoutAnchor, previewTimeoutSec);
+    const inMusic = now + 1e-6 >= musicStart && now <= musicEnd + 1e-6;
     ctx.save();
     ctx.beginPath();
     ctx.rect(view.x, view.y, view.width, view.height);
     ctx.clip();
-    if (phase.overlayAlpha > 0) {
+    if (inMusic && phase.overlayAlpha > 0) {
       if (style === "sheet") {
         if (!inkImage || !lineImage) {
           ctx.restore();

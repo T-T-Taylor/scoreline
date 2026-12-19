@@ -345,6 +345,13 @@ export interface PreviewBundle {
   audio_duration: number;
   sample_rate: number;
   confidence: number;
+  /** First instant that belongs to the recorded performance (after any
+   * spoken introduction). The editor hides the visualization until here
+   * and starts the teaser countdown here. */
+  music_start: number;
+  /** Last instant of the performance before a detected non-music outro
+   * (`audio_duration` when there is none). */
+  music_end: number;
   notes: PreviewNote[];
   sheet: SheetPreview;
 }

@@ -158,6 +158,25 @@ pub fn align_with_movements(
     let score_duration = notes.iter().map(|n| n.end_time).fold(0.0_f64, f64::max);
     let score_frames = ((score_duration / hop).ceil() as usize).max(1);
 
+    let mut score = synthesized_score_chroma(notes, hop, score_frames);
+    box_smooth(&mut score, options.score_smoothing_half_frames);
+    let mut score_onsets = vec![false; score_frames];
+    for note in notes {
+        let f = frame_of(note.start_time, hop, score_frames);
+        score_onsets[f] = true;
+    }
+
+    // Find where the score's performance actually lives in the
+    // recording. A spoken introduction, a title card, or a spoken
+    // outro is not music: aligning the score across it maps every note
+    // onto non-musical material. An open-begin/open-end coarse path
+    // picks the audio region that best matches the whole score.
+    let (region_start_frame, region_end_frame, trailing_non_music) =
+        detect_music_region(audio, hop);
+    let region_len = region_end_frame.saturating_sub(region_start_frame);
+    let offset_frames = region_start_frame;
+    let offset_time = offset_frames as f64 * hop;
+
     // The recording can keep sounding after the last played note: a
     // piano's final chord rings, a room hums, an applause tail starts.
     // Pinning the warp's end to the file's end forces the final notes
@@ -166,17 +185,25 @@ pub fn align_with_movements(
     // played attack plus the final note's printed duration instead, and
     // let the final note's light own the decay afterwards.
     let last_note_start = notes.iter().map(|n| n.start_time).fold(0.0_f64, f64::max);
+    let slice_frames = &audio.frames[region_start_frame..region_end_frame];
+    let slice_energies = if audio.energies.len() == audio.frames.len() {
+        &audio.energies[region_start_frame..region_end_frame]
+    } else {
+        &[][..]
+    };
+    let slice_onset_strength = if audio.onset_strength.len() == audio.frames.len() {
+        &audio.onset_strength[region_start_frame..region_end_frame]
+    } else {
+        &[][..]
+    };
     let audio_end_frame = alignment_end_frame(
-        &audio.frames,
-        &audio.energies,
+        slice_frames,
+        slice_energies,
         hop,
         score_duration - last_note_start,
     );
-    let frames = &audio.frames[..audio_end_frame];
+    let frames = &slice_frames[..audio_end_frame];
     let trimmed_audio_end = audio_end_frame as f64 * hop;
-
-    let mut score = synthesized_score_chroma(notes, hop, score_frames);
-    box_smooth(&mut score, options.score_smoothing_half_frames);
 
     // Global coarse-to-fine alignment. The old single full-resolution
     // DTW carried a band around the identity diagonal; that cannot follow
@@ -193,31 +220,29 @@ pub fn align_with_movements(
     // movements to its own audio slice. That structurally forbids the
     // next movement's first notes from mapping onto the previous
     // movement's final-chord attack/decay and pause.
-    let peak_energy = audio.energies[..audio_end_frame]
+    let trimmed_energies = if slice_energies.len() == slice_frames.len() {
+        &slice_energies[..audio_end_frame]
+    } else {
+        &[][..]
+    };
+    let trimmed_onset_strength = if slice_onset_strength.len() == slice_frames.len() {
+        &slice_onset_strength[..audio_end_frame]
+    } else {
+        &[][..]
+    };
+    let attack_times_rel =
+        audio_attacks_with_onsets(frames, trimmed_energies, trimmed_onset_strength, hop);
+    let attack_frames: Vec<usize> = attack_times_rel
         .iter()
-        .copied()
-        .fold(0.0_f32, f32::max);
-    let trimmed_energies = &audio.energies[..audio_end_frame];
-    let attack_frames = coarse_attack_frames(trimmed_energies, peak_energy);
-    let attack_flags = attack_flags_for(frames.len(), &attack_frames);
-    // The coarse list above is energy-rise only, which is right for
-    // coarse blocks and pause detection but misses soft, legato notes
-    // whose attack moves the chroma without spiking loudness (a quiet
-    // inner melody note under a fading chord). The guided pass's
-    // onset-mismatch price must recognize those as real strikes too,
-    // so it reads the union of energy and chroma-flux attacks that the
-    // stage-2 assignment uses.
-    let detail_attacks: Vec<usize> = audio_attacks(frames, trimmed_energies, hop)
-        .into_iter()
         .map(|time| ((time / hop).round().max(0.0) as usize).min(frames.len().saturating_sub(1)))
         .collect();
+    let attack_flags = attack_flags_for(frames.len(), &attack_frames);
+    // The guided pass's onset-mismatch price reads the same onset list
+    // as the stage-2 assignment — every real strike (including soft
+    // notes over a ringing chord) counts, and decay ripples do not.
+    let detail_attacks = attack_frames.clone();
     let detail_attack_flags = attack_flags_for(frames.len(), &detail_attacks);
     let peak_block = peak_block_energy(trimmed_energies);
-    let mut score_onsets = vec![false; score_frames];
-    for note in notes {
-        let f = frame_of(note.start_time, hop, score_frames);
-        score_onsets[f] = true;
-    }
     let guided_band = options.band_half_width.clamp(32, GUIDED_BAND_FRAMES);
 
     let fit = try_segmented_warp(
@@ -330,7 +355,7 @@ pub fn align_with_movements(
     // opening. Shift competition finds onsets whose time is provably
     // right or provably off and interpolates the rest between them,
     // iterating until the field is stable.
-    let warp_path = fit
+    let warp_path: Vec<(usize, usize)> = fit
         .warp
         .iter()
         .map(|(audio_frame, score_frame)| (*score_frame, *audio_frame))
@@ -377,7 +402,8 @@ pub fn align_with_movements(
             &mut aligned_notes,
             &mut score_to_audio,
             frames,
-            &audio.energies[..audio_end_frame],
+            trimmed_energies,
+            trimmed_onset_strength,
             hop,
             options.score_smoothing_half_frames,
             &refine_segments,
@@ -409,24 +435,69 @@ pub fn align_with_movements(
     // The trimmed tail is the final chord's own decay. Keep that chord
     // lit for the whole tail (the printed fermata owns it), even though
     // it is no longer aligned note content. The scroll already holds
-    // the paper on the last column from the same onset.
-    if audio_end_frame < audio.frames.len() {
+    // the paper on the last column from the same onset. When a real
+    // non-music outro was trimmed, the final light stops at the music's
+    // end instead of hanging over the spoken outro.
+    let extend_last = trailing_non_music || audio_end_frame < region_len;
+    if extend_last {
+        let target_rel = if trailing_non_music {
+            region_len as f64 * hop
+        } else {
+            audio.audio_duration - offset_time
+        };
         let last_start = aligned_notes
             .iter()
             .map(|note| note.score_start)
             .fold(0.0_f64, f64::max);
         for note in &mut aligned_notes {
             if (note.score_start - last_start).abs() <= 1e-9 {
-                note.audio_end = note.audio_end.max(audio.audio_duration);
+                note.audio_end = note.audio_end.max(target_rel);
             }
         }
     }
 
-    // The recording's own onset list. The score can only place notes it
-    // transcribed; a printed head the OMR dropped has no aligned row,
-    // and the sheet times that ghost from these attacks instead of
-    // interpolating a scroll position that may be a beat wrong.
-    let attack_times = audio_attacks(frames, &audio.energies[..audio_end_frame], hop);
+    // Rebase the slice's relative clock onto the recording's absolute
+    // clock. Every surface that consumes the timeline (preview, sheet,
+    // export) speaks absolute audio seconds.
+    for note in &mut aligned_notes {
+        note.audio_start += offset_time;
+        note.audio_end += offset_time;
+    }
+    if !score_to_audio.is_empty() {
+        for value in &mut score_to_audio {
+            *value += offset_time;
+        }
+    }
+    let warp_path: Vec<(usize, usize)> = warp_path
+        .into_iter()
+        .map(|(score_frame, audio_frame)| (score_frame, audio_frame + offset_frames))
+        .collect();
+
+    // The recording's own onset list, rebased; attacks that belong to a
+    // trimmed outro are dropped so QA does not chase speech strikes.
+    let mut attack_times: Vec<f64> = attack_times_rel
+        .into_iter()
+        .map(|time| time + offset_time)
+        .collect();
+    let music_start = aligned_notes
+        .iter()
+        .map(|note| note.audio_start)
+        .fold(offset_time, f64::min)
+        .clamp(0.0, audio.audio_duration);
+    let music_end = if trailing_non_music {
+        (region_end_frame as f64 * hop).min(audio.audio_duration)
+    } else {
+        audio.audio_duration
+    };
+    if trailing_non_music {
+        // The performance ends with the music; no light may outlive it
+        // into the spoken outro (one frame of alignment slack otherwise
+        // lingers past the boundary).
+        for note in &mut aligned_notes {
+            note.audio_end = note.audio_end.min(music_end).max(note.audio_start);
+        }
+        attack_times.retain(|time| *time < music_end - hop * 0.5);
+    }
 
     Ok(AlignmentResult {
         timeline: AlignedTimeline::new(
@@ -436,9 +507,192 @@ pub fn align_with_movements(
             warp_path,
         )
         .with_score_map(score_to_audio, hop)
-        .with_audio_attacks(attack_times),
+        .with_audio_attacks(attack_times)
+        .with_music_span(music_start, music_end),
         mean_path_cost: fit.mean_cost,
     })
+}
+
+/// Minimum leading non-music margin (seconds) before trimming kicks in.
+/// Small score lead-ins / syncopation stay on the absolute audio clock;
+/// only substantial introductions or silence are excised.
+const MUSIC_TRIM_MIN_SECONDS: f64 = 0.75;
+/// Minimum trailing region (seconds) considered a potential outro.
+const OUTRO_MIN_SECONDS: f64 = 1.0;
+/// Spectral flatness above this reads as non-music (speech, noise,
+/// silence). Tonal piano frames sit far below (~0.0002); speech medians
+/// are ~0.01 and edges/plosives are higher.
+const NON_MUSIC_FLATNESS: f32 = 0.0031623; // 10^-2.5
+/// Fraction of non-music frames in the 1 s analysis window needed before
+/// the window is called non-music. Smoothing bridges the short tonal
+/// dips inside speech (vowels/resonances) without letting them start a
+/// performance.
+const NON_MUSIC_WINDOW_FRACTION: f32 = 0.55;
+/// A music-like run must last at least this long to count as the start
+/// of the performance. Speech has occasional low-flatness dips but no
+/// sustained piano-like run this long.
+const MUSIC_RUN_MIN_SECONDS: f64 = 2.5;
+/// Brief music-like gaps inside an outro (a consonant, a tonal voice)
+/// are closed before locating the end of the performance.
+const NON_MUSIC_GAP_CLOSE_SECONDS: f64 = 1.0;
+/// Trailing non-music is only excised when it actually carries sound:
+/// average energy at least this fraction of the loudest frame (quiet
+/// decay/silence keeps the final chord lighting the tail), or a strong
+/// peak at least this fraction of the loudest frame.
+const ACTIVE_OUTRO_MEAN_FRACTION: f32 = 0.02;
+const ACTIVE_OUTRO_PEAK_FRACTION: f32 = 0.10;
+
+/// Locates the recording span that performs the score using spectral
+/// flatness: piano music is strongly tonal (tiny flatness), while a
+/// spoken intro/outro, room noise or silence is not. Returns
+/// `(start_frame, end_frame, trailing_non_music)`.
+fn detect_music_region(audio: &ChromaFeatures, hop: f64) -> (usize, usize, bool) {
+    let total = audio.frames.len();
+    let fallback = (0, total, false);
+    if total < 16
+        || hop <= 0.0
+        || audio.energies.len() != total
+        || audio.spectral_flatness.len() != total
+    {
+        return fallback;
+    }
+    let peak_energy = audio.energies.iter().copied().fold(0.0_f32, f32::max);
+    if peak_energy <= 0.0 {
+        return fallback;
+    }
+    let flatness = &audio.spectral_flatness;
+
+    // Per-frame non-music mask, then a 1 s sliding fraction to bridge
+    // short tonal blips inside speech.
+    let raw_non_music: Vec<bool> = flatness
+        .iter()
+        .map(|value| !value.is_finite() || *value > NON_MUSIC_FLATNESS)
+        .collect();
+    let mut prefix = Vec::with_capacity(total + 1);
+    prefix.push(0usize);
+    for &flag in &raw_non_music {
+        prefix.push(prefix.last().copied().unwrap_or(0) + usize::from(flag));
+    }
+    let half_window = ((0.5 / hop).round() as usize).max(1);
+    let smoothed_non_music: Vec<bool> = (0..total)
+        .map(|i| {
+            let lo = i.saturating_sub(half_window);
+            let hi = (i + half_window + 1).min(total);
+            let count = prefix[hi] - prefix[lo];
+            let fraction = count as f32 / (hi - lo).max(1) as f32;
+            fraction > NON_MUSIC_WINDOW_FRACTION
+        })
+        .collect();
+    let music_like: Vec<bool> = smoothed_non_music.iter().map(|flag| !flag).collect();
+
+    // Leading non-music: the first sustained music-like run marks the
+    // performance start. Short tonal dips in a speech intro never reach
+    // MUSIC_RUN_MIN_SECONDS, so they are skipped.
+    let min_music_run = (MUSIC_RUN_MIN_SECONDS / hop).round().max(1.0) as usize;
+    let mut first_music: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < total {
+        if music_like[i] {
+            let start = i;
+            while i < total && music_like[i] {
+                i += 1;
+            }
+            if i - start >= min_music_run {
+                first_music = Some((start, i));
+                break;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let smooth_start = first_music.map(|(start, _)| start).unwrap_or(0);
+    let smooth_start_time = smooth_start as f64 * hop;
+    let mut start_frame = 0usize;
+    if first_music.is_some() && smooth_start_time >= MUSIC_TRIM_MIN_SECONDS {
+        // Refine to the first real strike around the mask boundary so the
+        // trimmed slice opens on the performance itself. Fall back to the
+        // boundary frame when no attack is found.
+        let attacks = audio_attacks_with_onsets(
+            &audio.frames,
+            &audio.energies,
+            &audio.onset_strength,
+            hop,
+        );
+        let window_lo = (smooth_start_time - 0.12).max(0.0);
+        let window_hi = smooth_start_time + 1.0;
+        if let Some(&attack) = attacks
+            .iter()
+            .find(|&&time| time >= window_lo && time <= window_hi)
+        {
+            start_frame = ((attack / hop).round() as usize).min(total - 1);
+        } else {
+            start_frame = smooth_start.min(total - 1);
+        }
+    }
+
+    // Trailing non-music: close short music-like gaps and find where the
+    // final sustained music-like run ends.
+    let gap_close = (NON_MUSIC_GAP_CLOSE_SECONDS / hop).round().max(1.0) as usize;
+    let mut closed = smoothed_non_music.clone();
+    let mut index = 0;
+    while index < total {
+        if !closed[index] {
+            let gap_start = index;
+            while index < total && !closed[index] {
+                index += 1;
+            }
+            if gap_start > 0 && index < total && index - gap_start <= gap_close {
+                for flag in &mut closed[gap_start..index] {
+                    *flag = true;
+                }
+            }
+        } else {
+            index += 1;
+        }
+    }
+    let mut last_music = total;
+    while last_music > 0 && closed[last_music - 1] {
+        last_music -= 1;
+    }
+    let tail_frames = total.saturating_sub(last_music);
+    let mut end_frame = total;
+    let mut trailing_non_music = false;
+    if last_music < total
+        && tail_frames as f64 * hop >= OUTRO_MIN_SECONDS
+        && last_music > start_frame + 1
+    {
+        // Broadband level tells an active spoken/noisy outro from a
+        // quiet decay or silence tail. Hand-built features without the
+        // level curve fall back to the chroma salience energies.
+        let (peak_level, tail_mean, tail_peak) = if audio.levels.len() == total
+            && audio.levels.iter().any(|value| *value > 0.0)
+        {
+            let levels = &audio.levels;
+            let peak = levels.iter().copied().fold(0.0_f32, f32::max);
+            let tail = &levels[last_music..];
+            let sum: f64 = tail.iter().map(|value| f64::from(*value)).sum();
+            let mean = (sum / tail.len().max(1) as f64) as f32;
+            let tail_peak = tail.iter().copied().fold(0.0_f32, f32::max);
+            (peak, mean, tail_peak)
+        } else {
+            let tail = &audio.energies[last_music..];
+            let sum: f64 = tail.iter().map(|value| f64::from(*value)).sum();
+            let mean = (sum / tail.len().max(1) as f64) as f32;
+            let tail_peak = tail.iter().copied().fold(0.0_f32, f32::max);
+            (peak_energy, mean, tail_peak)
+        };
+        let active = peak_level > 0.0
+            && (tail_mean >= peak_level * ACTIVE_OUTRO_MEAN_FRACTION
+                || tail_peak >= peak_level * ACTIVE_OUTRO_PEAK_FRACTION);
+        if active {
+            end_frame = last_music;
+            trailing_non_music = true;
+        }
+    }
+    if start_frame >= end_frame {
+        return fallback;
+    }
+    (start_frame, end_frame, trailing_non_music)
 }
 
 /// Score-time → frame index, clamped to the frame grid.
@@ -1515,6 +1769,7 @@ fn refine_note_timing(
     score_to_audio: &mut [f64],
     audio_frames: &[[f32; 12]],
     energies: &[f32],
+    onset_strength: &[f32],
     hop: f64,
     smoothing_half_frames: usize,
     score_segments: &[f64],
@@ -1639,7 +1894,7 @@ fn refine_note_timing(
     // balanced against the content fit at the attack, so weak peaks
     // and content the transcription invented skip rather than drag —
     // pins the surviving onsets onto audible events.
-    let attacks = audio_attacks(audio_frames, energies, hop);
+    let attacks = audio_attacks_with_onsets(audio_frames, energies, onset_strength, hop);
     let attack_knots = assign_onsets_to_attacks(aligned, audio_frames, energies, hop, &attacks);
     if attack_knots.len() >= 2 {
         // Absolute targets of the proven knots: (score time, audio time).
@@ -2705,6 +2960,91 @@ fn alignment_end_frame(
 /// accordingly; that is the metric's artifact, not the alignment's —
 /// the rendered video arbitrates those regions correct.
 pub fn audio_attacks(audio_frames: &[[f32; 12]], energies: &[f32], hop: f64) -> Vec<f64> {
+    audio_attacks_with_onsets(audio_frames, energies, &[], hop)
+}
+
+/// The audio's own attacks, preferring the broadband spectral-flux
+/// onset curve extracted alongside the chroma frames. Falls back to the
+/// chroma/energy detector for hand-built features that carry no onset
+/// curve (synthetic fixtures, older dumps).
+pub fn audio_attacks_with_onsets(
+    audio_frames: &[[f32; 12]],
+    energies: &[f32],
+    onset_strength: &[f32],
+    hop: f64,
+) -> Vec<f64> {
+    if hop > 0.0
+        && onset_strength.len() == audio_frames.len()
+        && onset_strength.len() >= 4
+        && onset_strength.iter().any(|value| *value > 0.0)
+    {
+        let attacks = onset_strength_attacks(onset_strength, hop);
+        if !attacks.is_empty() {
+            return attacks;
+        }
+    }
+    audio_attacks_legacy(audio_frames, energies, hop)
+}
+
+/// Peak-picks the broadband spectral-flux onset curve: local maxima
+/// that stand clear of the local (≈±0.25 s) median baseline and of the
+/// track's overall flux floor. Log-magnitude flux compresses loudness,
+/// so soft passages still register; the local baseline removes decaying
+/// partials and room wash; near-simultaneous peaks merge into one
+/// strike, choosing the strongest.
+fn onset_strength_attacks(onset_strength: &[f32], hop: f64) -> Vec<f64> {
+    let n = onset_strength.len();
+    if n < 4 || hop <= 0.0 {
+        return Vec::new();
+    }
+    let mut sorted: Vec<f32> = onset_strength.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let global_median = sorted[n / 2];
+    let p99 = sorted[((n as u64 * 99) / 100).min(n as u64 - 1) as usize];
+    // Floor scales with the track's own flux distribution: quiet
+    // recordings and soft pieces keep their relative dynamics.
+    let threshold = (global_median * 1.0).max(p99 * 0.20).max(1e-6);
+    let half = ((0.25 / hop).round() as usize).max(2);
+    let radius = ((0.020 / hop).round() as usize).max(1);
+    let merge_gap = ((0.095 / hop).round() as usize).max(1);
+    let mut baseline_scratch: Vec<f32> = Vec::with_capacity(2 * half + 1);
+    let mut peaks: Vec<(usize, f32)> = Vec::new();
+    for i in 0..n {
+        let value = onset_strength[i];
+        let lo = i.saturating_sub(radius);
+        let hi = (i + radius).min(n - 1);
+        if !(lo..=hi).all(|k| onset_strength[k] <= value) {
+            continue;
+        }
+        let base_lo = i.saturating_sub(half);
+        let base_hi = (i + half).min(n - 1);
+        baseline_scratch.clear();
+        baseline_scratch.extend_from_slice(&onset_strength[base_lo..=base_hi]);
+        let mid = baseline_scratch.len() / 2;
+        baseline_scratch.select_nth_unstable_by(mid, |a, b| {
+            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let baseline = baseline_scratch[mid];
+        if value - baseline < threshold {
+            continue;
+        }
+        if let Some(&(last, last_value)) = peaks.last() {
+            if i - last <= merge_gap {
+                if value > last_value {
+                    *peaks.last_mut().expect("checked Some") = (i, value);
+                }
+                continue;
+            }
+        }
+        peaks.push((i, value));
+    }
+    peaks
+        .into_iter()
+        .map(|(frame, _)| frame as f64 * hop)
+        .collect()
+}
+
+fn audio_attacks_legacy(audio_frames: &[[f32; 12]], energies: &[f32], hop: f64) -> Vec<f64> {
     if audio_frames.len() < 8 {
         return Vec::new();
     }
@@ -4300,6 +4640,9 @@ mod tests {
         let frameless = ChromaFeatures {
             frames: Vec::new(),
             energies: Vec::new(),
+            onset_strength: Vec::new(),
+            spectral_flatness: Vec::new(),
+            levels: Vec::new(),
             hop_time: HOP_SECS,
             sample_rate: RATE,
             audio_duration: 0.0,
@@ -4313,6 +4656,9 @@ mod tests {
         let clockless = ChromaFeatures {
             frames: vec![[0.0; 12]; 10],
             energies: vec![0.0; 10],
+            onset_strength: Vec::new(),
+            spectral_flatness: Vec::new(),
+            levels: Vec::new(),
             hop_time: 0.0,
             sample_rate: RATE,
             audio_duration: 1.0,
@@ -4444,6 +4790,7 @@ mod tests {
             &mut score_to_audio,
             &chroma.frames,
             &chroma.energies,
+            &chroma.onset_strength,
             chroma.hop_time,
             1,
             &[],
@@ -4533,6 +4880,7 @@ mod tests {
             &mut score_to_audio,
             &chroma.frames,
             &chroma.energies,
+            &chroma.onset_strength,
             chroma.hop_time,
             1,
             &[],
@@ -4943,6 +5291,155 @@ mod tests {
             (last.audio_end - chroma.audio_duration).abs() < 1e-6,
             "the final light owns the decay tail"
         );
+        assert!(
+            (result.timeline.music_end - chroma.audio_duration).abs() < 1e-6,
+            "a quiet decay/silence tail must not be classified as a spoken outro"
+        );
+    }
+
+    /// Deterministic broadband noise: high spectral flatness, like speech
+    /// or room wash, without any tonal content for the score to match.
+    fn white_noise(seconds: f64, amplitude: f32, mut state: u64) -> Vec<f32> {
+        let count = (seconds * f64::from(RATE)) as usize;
+        (0..count)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let unit = ((state >> 33) as f32) / ((1_u64 << 31) as f32);
+                (unit * 2.0 - 1.0) * amplitude
+            })
+            .collect()
+    }
+
+    #[test]
+    fn spoken_intro_and_outro_are_trimmed_to_the_music_span() {
+        // A verbal introduction and outro (broadband, high-flatness
+        // audio) surround the 4 s performance. Aligning the score across
+        // 10 s of recording would stretch every note; flatness region
+        // detection must isolate the 3–7 s music and keep everything
+        // else off the timeline.
+        let score = melody();
+        let mut samples = white_noise(3.0, 0.08, 0x5eed_1234);
+        samples.extend(render_sines(&score));
+        samples.extend(white_noise(3.0, 0.06, 0xabcd_9876));
+        let chroma = chroma_of(&samples);
+        assert!(
+            chroma.spectral_flatness.len() == chroma.frames.len()
+                && chroma.spectral_flatness.iter().any(|f| *f > 0.2),
+            "broadband intro/outro must register high spectral flatness"
+        );
+        let result = align(&score, &chroma, AlignmentOptions::default()).unwrap();
+
+        let music_start = result.timeline.music_start;
+        let music_end = result.timeline.music_end;
+        assert!(
+            (music_start - 3.0).abs() < 0.2,
+            "music should start at ~3 s, got {music_start:.3}"
+        );
+        assert!(
+            (music_end - 7.0).abs() < 0.25,
+            "music should end at ~7 s, got {music_end:.3}"
+        );
+        let first = result
+            .timeline
+            .notes
+            .iter()
+            .min_by(|a, b| a.score_start.partial_cmp(&b.score_start).unwrap())
+            .expect("melody notes");
+        assert!(
+            (first.audio_start - 3.0).abs() < 0.2,
+            "first note must land after the intro, got {:.3}",
+            first.audio_start
+        );
+        let last_end = result
+            .timeline
+            .notes
+            .iter()
+            .map(|note| note.audio_end)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            last_end <= music_end + 0.05 && last_end < 7.4,
+            "final highlight must stop at the music end ({music_end:.3}), got {last_end:.3}"
+        );
+        assert!(
+            result.timeline.audio_attack_times.iter().all(|t| *t >= music_start - 0.2 && *t <= music_end + 0.05),
+            "attacks from the spoken intro/outro must be dropped: {:?}",
+            result.timeline.audio_attack_times
+        );
+        assert!(
+            result.overall_confidence() > 0.6,
+            "trimmed alignment should be confident, got {:.3}",
+            result.overall_confidence()
+        );
+    }
+
+    #[test]
+    fn onset_flux_detector_keeps_soft_attacks_and_drops_decay_ripples() {
+        // Synthetic broadband flux curve at ~11.6 ms frames: a low
+        // steady sustain with small decaying-chord ripples, one clear
+        // soft attack, and two near-simultaneous peaks inside the merge
+        // window (one strike, not two).
+        let hop = HOP_SECS;
+        let frames = 500_usize;
+        let mut onset = vec![0.10_f32; frames];
+        // Decay ripples: modest bumps far below p99-scaled threshold.
+        for f in [60_usize, 90, 130, 170] {
+            onset[f] = 0.14;
+            onset[f + 1] = 0.12;
+        }
+        // One real soft attack at ~2.32 s.
+        let soft = 200_usize;
+        onset[soft] = 1.4;
+        // Two flux peaks 3 frames apart (35 ms) at ~3.48 s: same strike.
+        let split = 300_usize;
+        onset[split] = 1.1;
+        onset[split + 3] = 1.25;
+        let attacks = audio_attacks_with_onsets(
+            &vec![[0.0; 12]; frames],
+            &vec![0.0; frames],
+            &onset,
+            hop,
+        );
+        assert!(
+            attacks.iter().any(|t| (t - soft as f64 * hop).abs() < hop * 0.6),
+            "soft attack must be detected: {attacks:?}"
+        );
+        assert!(
+            attacks.iter().any(|t| (t - (split + 3) as f64 * hop).abs() < hop * 0.6),
+            "merged strike should keep its strongest peak: {attacks:?}"
+        );
+        assert!(
+            !attacks
+                .iter()
+                .any(|t| (60..=171).any(|f| (t - f as f64 * hop).abs() < hop)),
+            "decay ripples must not become attacks: {attacks:?}"
+        );
+        assert_eq!(
+            attacks
+                .iter()
+                .filter(|t| **t > 3.3 && **t < 3.7)
+                .count(),
+            1,
+            "near-simultaneous flux peaks merge into one strike: {attacks:?}"
+        );
+    }
+
+    #[test]
+    fn timeline_music_span_defaults_full_and_clamps() {
+        let timeline = AlignedTimeline::new(Vec::new(), 20.0, RATE, Vec::new());
+        assert_eq!(timeline.music_start, 0.0);
+        assert_eq!(timeline.music_end, 20.0);
+        let shifted = timeline.with_music_span(5.0, 12.0);
+        assert_eq!(shifted.music_start, 5.0);
+        assert_eq!(shifted.music_end, 12.0);
+        let clamped = AlignedTimeline::new(Vec::new(), 20.0, RATE, Vec::new())
+            .with_music_span(-3.0, 99.0);
+        assert_eq!(clamped.music_start, 0.0);
+        assert_eq!(clamped.music_end, 20.0);
+        let reversed = AlignedTimeline::new(Vec::new(), 20.0, RATE, Vec::new())
+            .with_music_span(15.0, 4.0);
+        assert!(reversed.music_end >= reversed.music_start);
     }
 
     #[test]

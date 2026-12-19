@@ -20,7 +20,7 @@ pub mod compose;
 pub mod timeout;
 
 pub use blend::overlay_onto;
-pub use compose::{ComposeParams, ComposeStats, compose_video};
+pub use compose::{ComposeParams, ComposeStats, compose_video, music_frame_state};
 pub use timeout::{
     TIMEOUT_FADE_SECONDS, TimeoutOverlay, TimeoutPhase, fade_premultiplied, fade_toward,
     timeout_phase,
