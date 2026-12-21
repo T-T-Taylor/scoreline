@@ -43,7 +43,7 @@ services:
       GHL_CLIENT_ID: ${GHL_CLIENT_ID:-}
       GHL_CLIENT_SECRET: ${GHL_CLIENT_SECRET:-}
       GHL_REDIRECT_URI: ${GHL_REDIRECT_URI:-https://${SCORELINE_DOMAIN:-app.scoreline.local}/api/auth/callback/scoreline}
-      GHL_SCOPE: ${GHL_SCOPE:-locations.readonly offline_access}
+      GHL_SCOPE: ${GHL_SCOPE:-locations.readonly}
       SCORELINE_APP_URL: ${SCORELINE_APP_URL:-https://${SCORELINE_DOMAIN:-app.scoreline.local}}
     volumes:
       - data:/data

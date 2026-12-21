@@ -14,6 +14,7 @@
     describeProgress,
     describeRender,
     devLogin,
+    fetchAuthConfig,
     formatBytes,
     getRender,
     ghlLoginUrl,
@@ -42,6 +43,7 @@
   let view = $state<View>("login");
   let booting = $state(true);
   let message = $state("");
+  let authConfig = $state({ dev: true, ghl: true });
 
   // Dashboard
   let projects = $state<Project[]>([]);
@@ -103,7 +105,24 @@
   });
 
   async function boot() {
-    session = await me();
+    // The GHL callback lands on `/?signed_in=1` (or `/?login_error=…`);
+    // surface failures on the login card and strip the transient params.
+    const params = new URLSearchParams(window.location.search);
+    const loginError = params.get("login_error");
+    if (loginError) message = loginError;
+    if (loginError || params.has("signed_in")) {
+      params.delete("login_error");
+      params.delete("signed_in");
+      const query = params.toString();
+      window.history.replaceState(
+        null,
+        "",
+        `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`,
+      );
+    }
+    const [sessionResult, health] = await Promise.all([me(), fetchAuthConfig()]);
+    authConfig = health;
+    session = sessionResult;
     booting = false;
     if (session) await openDashboard();
   }
@@ -543,12 +562,30 @@
       <h1>Scoreline</h1>
       <p class="tagline">From sheet to video, synced to the recording.</p>
       {#if message}<p class="error">{message}</p>{/if}
-      <button class="primary" onclick={signInGhl}>Continue with GoHighLevel</button>
-      <button class="ghost" onclick={signInDev} disabled={busy}>Dev log in</button>
-      <p class="hint">
-        Sign in with your GoHighLevel account. The dev log in is a local
-        shortcut for building until the marketplace app exists.
-      </p>
+      {#if authConfig.ghl}
+        <button class="primary" onclick={signInGhl}>Continue with GoHighLevel</button>
+      {/if}
+      {#if authConfig.dev}
+        <button
+          class={authConfig.ghl ? "ghost" : "primary"}
+          onclick={signInDev}
+          disabled={busy}
+        >
+          Dev log in
+        </button>
+      {/if}
+      {#if !authConfig.ghl && !authConfig.dev}
+        <p class="hint">Sign-in is not configured on this server yet.</p>
+      {:else if authConfig.ghl && authConfig.dev}
+        <p class="hint">
+          Sign in with your GoHighLevel account. Dev log in is enabled for
+          local development.
+        </p>
+      {:else if authConfig.ghl}
+        <p class="hint">Sign in with your GoHighLevel account.</p>
+      {:else}
+        <p class="hint">Dev log in is enabled for local development.</p>
+      {/if}
     </section>
   </main>
 {:else if view === "dashboard"}

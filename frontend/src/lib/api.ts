@@ -266,6 +266,26 @@ export async function me(): Promise<Me | null> {
   }
 }
 
+/** Public auth posture reported by `/health`: which login buttons work. */
+export interface AuthConfig {
+  dev: boolean;
+  ghl: boolean;
+}
+
+/** Reads the server's auth posture; defaults to showing both buttons if
+ * the health check is transiently unreachable. */
+export async function fetchAuthConfig(): Promise<AuthConfig> {
+  try {
+    const body = await request<{ auth?: Partial<AuthConfig> }>("/health");
+    return {
+      dev: body.auth?.dev === true,
+      ghl: body.auth?.ghl === true,
+    };
+  } catch {
+    return { dev: true, ghl: true };
+  }
+}
+
 /** The GHL Marketplace authorize URL to navigate the browser to. */
 export async function ghlLoginUrl(): Promise<string> {
   const body = await request<{ url: string }>("/api/auth/login");

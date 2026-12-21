@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
 
+use crate::config::Config;
 use crate::db::LOCAL_TENANT;
 use crate::error::ApiError;
 use crate::models::User;
@@ -42,6 +43,12 @@ pub const OAUTH_STATE_COOKIE: &str = "scoreline_oauth_state";
 const SESSION_LIFETIME_SECS: i64 = 30 * 24 * 60 * 60;
 /// OAuth state must be redeemed within 10 minutes.
 const STATE_LIFETIME_SECS: i64 = 600;
+/// `Version` header for the GHL profile lookups (`/locations/{id}`,
+/// `/users/{id}`). The OAuth token endpoint itself takes no Version.
+const GHL_API_VERSION: &str = "v3";
+/// Sub-account (location) installs exchange their code for a Location
+/// token; the marketplace app is configured with Target User: Sub-account.
+const GHL_USER_TYPE: &str = "Location";
 
 /// What a session authorizes: the user and the tenant (GHL `location_id`
 /// or `local` in dev) all their rows hang off.
@@ -138,7 +145,9 @@ fn attach_cookie(response: &mut Response, name: &str, value: &str, max_age: i64,
         cookie.push_str("; Secure");
     }
     if let Ok(value) = header::HeaderValue::from_str(&cookie) {
-        response.headers_mut().insert(header::SET_COOKIE, value);
+        // Append, never insert: one response often carries both the
+        // session cookie and the state-cookie clear.
+        response.headers_mut().append(header::SET_COOKIE, value);
     }
 }
 
@@ -196,97 +205,206 @@ pub async fn login(State(state): State<AppState>) -> Result<Response, ApiError> 
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let mut url = Url::parse(&format!(
-        "{}/v2/oauth/chooselocation",
-        config.ghl_marketplace_base
-    ))
-    .map_err(|error| ApiError::Internal(format!("bad GHL_AUTHORIZE_URL: {error}")))?;
-    url.query_pairs_mut()
-        .append_pair("response_type", "code")
-        .append_pair("client_id", &client_id)
-        .append_pair("redirect_uri", &config.ghl_redirect_uri)
-        .append_pair("scope", &config.ghl_scope)
-        .append_pair("state", &state_token);
+    let url = build_authorize_url(
+        &config.ghl_marketplace_base,
+        &client_id,
+        &config.ghl_redirect_uri,
+        &config.ghl_scope,
+        &state_token,
+    )?;
 
     let mut response = Json(json!({ "url": url.as_str() })).into_response();
     set_state_cookie(&mut response, &state_token, config.cookie_secure);
     Ok(response)
 }
 
+/// Builds the marketplace chooselocation URL. `loginWindowOpenMode=self`
+/// keeps the consent/login flow in the same tab the app started it in
+/// (GHL otherwise opens a new tab when the user needs to log in).
+fn build_authorize_url(
+    marketplace_base: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    scope: &str,
+    state: &str,
+) -> Result<Url, ApiError> {
+    let base = marketplace_base.trim_end_matches('/');
+    let mut url = Url::parse(&format!("{base}/v2/oauth/chooselocation"))
+        .map_err(|error| ApiError::Internal(format!("bad GHL_AUTHORIZE_URL: {error}")))?;
+    url.query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("scope", scope)
+        .append_pair("state", state)
+        .append_pair("loginWindowOpenMode", "self");
+    Ok(url)
+}
+
 /// The marketplace redirects here with `code` (+ `location` and the CSRF
 /// `state`). Exchanges the code, learns who the user is, upserts their
 /// tenant/location and user row, issues a session, and lands the browser
-/// back on the app.
+/// back on the app. Any failure redirects back to the login page with a
+/// readable `login_error` instead of stranding the user on raw JSON.
 pub async fn callback(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(params): Query<CallbackParams>,
+) -> Response {
+    let config = state.config.clone();
+    match complete_callback(&state, &headers, params).await {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::warn!(error = %error, "GoHighLevel sign-in failed");
+            let message = match &error {
+                ApiError::BadRequest(message) => message.clone(),
+                _ => "Sign-in failed because of a server error. Please try again.".into(),
+            };
+            let mut response = redirect_to_app(&config, &[("login_error", message.as_str())]);
+            clear_state_cookie(&mut response, config.cookie_secure);
+            response
+        }
+    }
+}
+
+fn redirect_to_app(config: &Config, params: &[(&str, &str)]) -> Response {
+    let base = format!("{}/", config.app_url.trim_end_matches('/'));
+    let mut url =
+        Url::parse(&base).unwrap_or_else(|_| Url::parse("http://localhost/").expect("static URL"));
+    if !params.is_empty() {
+        let mut query = url.query_pairs_mut();
+        for (key, value) in params {
+            query.append_pair(key, value);
+        }
+    }
+    Redirect::to(url.as_str()).into_response()
+}
+
+async fn complete_callback(
+    state: &AppState,
+    headers: &HeaderMap,
+    params: CallbackParams,
 ) -> Result<Response, ApiError> {
     let config = &*state.config;
     let client_id = config
         .ghl_client_id
         .clone()
-        .ok_or_else(|| ApiError::BadRequest("GoHighLevel OAuth is not configured".into()))?;
+        .ok_or_else(|| ApiError::BadRequest("GoHighLevel login is not configured".into()))?;
     let client_secret = config
         .ghl_client_secret
         .clone()
-        .ok_or_else(|| ApiError::BadRequest("GoHighLevel OAuth is not configured".into()))?;
+        .ok_or_else(|| ApiError::BadRequest("GoHighLevel login is not configured".into()))?;
 
-    // If we set a state token, the callback must echo it back.
-    if let Some(expected) = read_cookie(&headers, OAUTH_STATE_COOKIE) {
-        if params.state.as_deref() != Some(expected.as_str()) {
-            return Err(ApiError::BadRequest("OAuth state mismatch".into()));
-        }
+    if let Some(error) = params.error.as_deref().filter(|value| !value.is_empty()) {
+        let detail = params
+            .error_description
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(error);
+        return Err(ApiError::BadRequest(format!(
+            "GoHighLevel sign-in was not completed: {detail}"
+        )));
     }
+
+    // The CSRF state cookie must exist and match the callback's state.
+    let expected = read_cookie(headers, OAUTH_STATE_COOKIE).ok_or_else(|| {
+        ApiError::BadRequest("Sign-in session expired. Start again from the login page.".into())
+    })?;
+    if params.state.as_deref() != Some(expected.as_str()) {
+        return Err(ApiError::BadRequest(
+            "Sign-in security check failed (OAuth state mismatch). Start again from the login page."
+                .into(),
+        ));
+    }
+
     let code = params
         .code
         .clone()
-        .ok_or_else(|| ApiError::BadRequest("missing authorization code".into()))?;
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ApiError::BadRequest("GoHighLevel did not return an authorization code.".into())
+        })?;
 
-    let tokens = exchange_code(&state, &client_id, &client_secret, &code).await?;
-    let info = fetch_userinfo(&state, &tokens.access_token).await?;
+    let tokens = exchange_code(state, &client_id, &client_secret, &code).await?;
 
-    let location_id = params
-        .location
+    // Location tokens carry `locationId`; older callbacks may also echo
+    // `location`. An agency (Company) token has neither — reject with a
+    // clear message instead of guessing.
+    let location_id = tokens
+        .location_id
         .clone()
-        .or_else(|| info.locations.first().map(|location| location.id.clone()))
-        .ok_or_else(|| ApiError::BadRequest("no GoHighLevel location selected".into()))?;
-    let location_name = info
-        .locations
-        .iter()
-        .find(|location| location.id == location_id)
-        .and_then(|location| location.name.clone())
-        .unwrap_or_else(|| "GoHighLevel workspace".into());
-    let display_name = [
-        info.user.first_name.clone().unwrap_or_default(),
-        info.user.last_name.clone().unwrap_or_default(),
-    ]
-    .join(" ")
-    .trim()
-    .to_string();
-    let display_name = if display_name.is_empty() {
-        "GoHighLevel user".into()
-    } else {
-        display_name
-    };
+        .filter(|value| !value.is_empty())
+        .or_else(|| params.location.clone().filter(|value| !value.is_empty()))
+        .ok_or_else(|| {
+            if tokens
+                .user_type
+                .as_deref()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("company"))
+            {
+                ApiError::BadRequest(
+                    "GoHighLevel returned an agency-level token. Choose a sub-account when signing in."
+                        .into(),
+                )
+            } else {
+                ApiError::BadRequest(
+                    "GoHighLevel did not return a sub-account (location) for this sign-in.".into(),
+                )
+            }
+        })?;
 
-    upsert_tenant(&state, &location_id, &location_name, &tokens).await?;
-    let user_id = format!("ghl-{}", info.user.id);
+    // Both profile lookups are best-effort: identity/tenancy keyed by
+    // location_id already works if GHL's profile API hiccups or the app
+    // lacks the optional `users.readonly` scope.
+    let location = fetch_location(state, &tokens.access_token, &location_id).await;
+    let location_name = location
+        .as_ref()
+        .and_then(|location| location.name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "GoHighLevel workspace".into());
+
+    let ghl_user_id = tokens
+        .user_id
+        .clone()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| format!("location-{location_id}"));
+    let has_user_scope = tokens.scope.as_deref().map_or(true, |scope| {
+        scope
+            .split_whitespace()
+            .any(|item| item == "users.readonly")
+    });
+    let profile = if has_user_scope {
+        fetch_user(state, &tokens.access_token, &ghl_user_id).await
+    } else {
+        None
+    };
+    let display_name = profile
+        .as_ref()
+        .and_then(UserProfile::display_name)
+        .unwrap_or_else(|| "GoHighLevel user".into());
+    let email = profile
+        .as_ref()
+        .and_then(|profile| profile.email.as_deref())
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+        .map(str::to_string);
+
+    upsert_tenant(state, &location_id, &location_name, &tokens).await?;
+    let user_id = format!("ghl-{ghl_user_id}");
     let user = upsert_ghl_user(
-        &state,
+        state,
         &user_id,
         &location_id,
-        &info.user.id,
-        info.user.email.as_deref(),
+        &ghl_user_id,
+        email.as_deref(),
         &display_name,
     )
     .await?;
 
     let session = build_claims(&user, &location_id);
     let token = issue_session(&config.session_secret, &session)?;
-    let mut response =
-        Redirect::to(format!("{}/?signed_in=1", config.app_url.trim_end_matches('/')).as_str())
-            .into_response();
+    let mut response = redirect_to_app(config, &[("signed_in", "1")]);
     set_session_cookie(&mut response, &token, config.cookie_secure);
     clear_state_cookie(&mut response, config.cookie_secure);
     Ok(response)
@@ -346,8 +464,12 @@ pub async fn logout(State(state): State<AppState>) -> Response {
 pub struct CallbackParams {
     pub code: Option<String>,
     pub state: Option<String>,
-    /// The location picked on the marketplace's chooselocation screen.
+    /// The location picked on the marketplace's chooselocation screen
+    /// (when the callback echoes it; token responses carry it too).
     pub location: Option<String>,
+    /// OAuth error fields when consent/authorization failed upstream.
+    pub error: Option<String>,
+    pub error_description: Option<String>,
 }
 
 /// The success body of `POST {token_url}` (authorization-code grant).
@@ -358,20 +480,34 @@ struct TokenResponse {
     refresh_token: Option<String>,
     #[serde(default)]
     expires_in: Option<u64>,
-}
-
-/// `GET /oauth/userinfo` shape. Locations carry the GHL `location_id`
-/// each tenant is keyed by.
-#[derive(Debug, Clone, Deserialize)]
-struct UserinfoResponse {
-    user: UserinfoUser,
     #[serde(default)]
-    locations: Vec<UserinfoLocation>,
+    scope: Option<String>,
+    #[serde(default, rename = "userType")]
+    user_type: Option<String>,
+    #[serde(default, rename = "locationId")]
+    location_id: Option<String>,
+    #[serde(default, rename = "userId")]
+    user_id: Option<String>,
+}
+
+/// `GET /locations/{locationId}` wraps the location in `{ "location": … }`.
+#[derive(Debug, Clone, Deserialize)]
+struct LocationEnvelope {
+    #[serde(default)]
+    location: Option<LocationInfo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct UserinfoUser {
-    id: String,
+struct LocationInfo {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// `GET /users/{userId}` returns the user object directly.
+#[derive(Debug, Clone, Deserialize)]
+struct UserProfile {
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default, rename = "firstName")]
     first_name: Option<String>,
     #[serde(default, rename = "lastName")]
@@ -380,11 +516,42 @@ struct UserinfoUser {
     email: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct UserinfoLocation {
-    id: String,
-    #[serde(default)]
-    name: Option<String>,
+impl UserProfile {
+    fn display_name(&self) -> Option<String> {
+        if let Some(name) = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            return Some(name.to_string());
+        }
+        let combined = [self.first_name.as_deref(), self.last_name.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!combined.is_empty()).then_some(combined)
+    }
+}
+
+/// Pulls a short human-readable message out of a GHL error body.
+fn extract_ghl_error(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let candidate = value
+        .get("error_description")
+        .or_else(|| value.get("message"))
+        .or_else(|| value.get("error"))
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|message| !message.is_empty())?;
+    let mut message: String = candidate.chars().take(200).collect();
+    if candidate.chars().count() > 200 {
+        message.push('…');
+    }
+    Some(message)
 }
 
 async fn exchange_code(
@@ -396,12 +563,14 @@ async fn exchange_code(
     let response = state
         .http
         .post(&state.config.ghl_token_url)
+        .header(header::ACCEPT, "application/json")
         .form(&[
             ("grant_type", "authorization_code"),
             ("client_id", client_id),
             ("client_secret", client_secret),
             ("code", code),
             ("redirect_uri", state.config.ghl_redirect_uri.as_str()),
+            ("user_type", GHL_USER_TYPE),
         ])
         .send()
         .await
@@ -413,39 +582,97 @@ async fn exchange_code(
         .map_err(|error| ApiError::Internal(format!("reading GHL token response: {error}")))?;
     if !status.is_success() {
         tracing::error!(status = %status, body = %text, "GHL token exchange failed");
-        return Err(ApiError::BadRequest(format!(
-            "GHL token exchange returned {status}: {text}"
-        )));
+        let message = match extract_ghl_error(&text) {
+            Some(detail) => format!(
+                "GoHighLevel rejected the sign-in (HTTP {}): {detail}",
+                status.as_u16()
+            ),
+            None => format!(
+                "GoHighLevel rejected the sign-in (HTTP {}).",
+                status.as_u16()
+            ),
+        };
+        return Err(ApiError::BadRequest(message));
     }
     serde_json::from_str(&text)
         .map_err(|error| ApiError::Internal(format!("parsing GHL token response: {error}")))
 }
 
-async fn fetch_userinfo(
+async fn fetch_location(
     state: &AppState,
     access_token: &str,
-) -> Result<UserinfoResponse, ApiError> {
-    let url = format!("{}/oauth/userinfo", state.config.ghl_api_base);
-    let response = state
+    location_id: &str,
+) -> Option<LocationInfo> {
+    let url = format!(
+        "{}/locations/{}",
+        state.config.ghl_api_base.trim_end_matches('/'),
+        location_id
+    );
+    let response = match state
         .http
         .get(&url)
         .bearer_auth(access_token)
+        .header("Version", GHL_API_VERSION)
+        .header(header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|error| ApiError::Internal(format!("GHL userinfo failed: {error}")))?;
+    {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::warn!(%error, "GHL location lookup failed");
+            return None;
+        }
+    };
     let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|error| ApiError::Internal(format!("reading GHL userinfo response: {error}")))?;
+    let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
-        tracing::error!(status = %status, body = %text, "GHL userinfo failed");
-        return Err(ApiError::BadRequest(format!(
-            "GHL userinfo returned {status}: {text}"
-        )));
+        tracing::warn!(status = %status, body = %text, "GHL location lookup failed");
+        return None;
     }
-    serde_json::from_str(&text)
-        .map_err(|error| ApiError::Internal(format!("parsing GHL userinfo: {error}")))
+    match serde_json::from_str::<LocationEnvelope>(&text) {
+        Ok(envelope) => envelope.location,
+        Err(error) => {
+            tracing::warn!(%error, "parsing GHL location response failed");
+            None
+        }
+    }
+}
+
+async fn fetch_user(state: &AppState, access_token: &str, user_id: &str) -> Option<UserProfile> {
+    let url = format!(
+        "{}/users/{}",
+        state.config.ghl_api_base.trim_end_matches('/'),
+        user_id
+    );
+    let response = match state
+        .http
+        .get(&url)
+        .bearer_auth(access_token)
+        .header("Version", GHL_API_VERSION)
+        .header(header::ACCEPT, "application/json")
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::debug!(%error, "GHL user lookup failed");
+            return None;
+        }
+    };
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        // Most commonly missing the optional `users.readonly` scope.
+        tracing::debug!(status = %status, body = %text, "GHL user lookup unavailable");
+        return None;
+    }
+    match serde_json::from_str::<UserProfile>(&text) {
+        Ok(profile) => Some(profile),
+        Err(error) => {
+            tracing::debug!(%error, "parsing GHL user response failed");
+            None
+        }
+    }
 }
 
 /// Upserts the tenant/`location_id` with its fresh GHL tokens. The
@@ -493,7 +720,11 @@ async fn upsert_ghl_user(
         "INSERT INTO users (id, tenant_id, ghl_user_id, email, name, last_login_at)
          VALUES ($1, $2, $3, $4, $5, now())
          ON CONFLICT (ghl_user_id) WHERE ghl_user_id IS NOT NULL
-         DO UPDATE SET email = EXCLUDED.email, name = EXCLUDED.name, last_login_at = now()
+         DO UPDATE SET
+            tenant_id = EXCLUDED.tenant_id,
+            email = EXCLUDED.email,
+            name = EXCLUDED.name,
+            last_login_at = now()
          RETURNING *",
     )
     .bind(user_id)
@@ -640,5 +871,114 @@ mod tests {
         };
         assert_eq!(session.tenant_id(), "loc_1");
         assert_eq!(AuthContext::ApiKey.tenant_id(), LOCAL_TENANT);
+    }
+
+    #[test]
+    fn cookies_append_so_session_and_state_clear_coexist() {
+        let mut response: Response = "ok".into_response();
+        attach_cookie(&mut response, SESSION_COOKIE, "jwt-token", 60, false);
+        attach_cookie(&mut response, OAUTH_STATE_COOKIE, "", 0, false);
+        let values: Vec<&str> = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        assert_eq!(values.len(), 2, "both Set-Cookie headers must survive");
+        assert!(values
+            .iter()
+            .any(|value| value.starts_with("scoreline_session=jwt-token;")));
+        assert!(values
+            .iter()
+            .any(|value| value.starts_with("scoreline_oauth_state=;")));
+    }
+
+    #[test]
+    fn authorize_url_carries_required_oauth_params() {
+        let url = build_authorize_url(
+            "https://marketplace.gohighlevel.com/",
+            "client-123",
+            "http://localhost:8080/api/auth/callback/scoreline",
+            "locations.readonly",
+            "state-xyz",
+        )
+        .expect("url");
+        assert_eq!(url.host_str(), Some("marketplace.gohighlevel.com"));
+        assert!(url.path().ends_with("/v2/oauth/chooselocation"));
+        let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            params.get("response_type").map(String::as_str),
+            Some("code")
+        );
+        assert_eq!(
+            params.get("client_id").map(String::as_str),
+            Some("client-123")
+        );
+        assert_eq!(
+            params.get("redirect_uri").map(String::as_str),
+            Some("http://localhost:8080/api/auth/callback/scoreline")
+        );
+        assert_eq!(
+            params.get("scope").map(String::as_str),
+            Some("locations.readonly")
+        );
+        assert_eq!(params.get("state").map(String::as_str), Some("state-xyz"));
+        assert_eq!(
+            params.get("loginWindowOpenMode").map(String::as_str),
+            Some("self")
+        );
+    }
+
+    #[test]
+    fn ghl_error_body_yields_short_detail() {
+        let body = r#"{"error":"invalid_grant","error_description":"Invalid authorization code"}"#;
+        assert_eq!(
+            extract_ghl_error(body).as_deref(),
+            Some("Invalid authorization code")
+        );
+        assert_eq!(extract_ghl_error("not json"), None);
+        assert_eq!(extract_ghl_error("{}"), None);
+    }
+
+    #[test]
+    fn token_response_parses_location_fields() {
+        let tokens: TokenResponse = serde_json::from_str(
+            r#"{
+                "access_token":"at","refresh_token":"rt","expires_in":86399,
+                "scope":"locations.readonly users.readonly","userType":"Location",
+                "locationId":"loc_123","companyId":"co_1","userId":"user_9"
+            }"#,
+        )
+        .expect("parse");
+        assert_eq!(tokens.location_id.as_deref(), Some("loc_123"));
+        assert_eq!(tokens.user_id.as_deref(), Some("user_9"));
+        assert_eq!(tokens.user_type.as_deref(), Some("Location"));
+    }
+
+    #[test]
+    fn user_profile_prefers_full_name_then_parts() {
+        let full = UserProfile {
+            name: Some("Ada Lovelace".into()),
+            first_name: Some("Ada".into()),
+            last_name: Some("Lovelace".into()),
+            email: Some("ada@example.com".into()),
+        };
+        assert_eq!(full.display_name().as_deref(), Some("Ada Lovelace"));
+
+        let parts = UserProfile {
+            name: None,
+            first_name: Some("Ada".into()),
+            last_name: Some("Lovelace".into()),
+            email: None,
+        };
+        assert_eq!(parts.display_name().as_deref(), Some("Ada Lovelace"));
+
+        let empty = UserProfile {
+            name: Some("  ".into()),
+            first_name: None,
+            last_name: None,
+            email: None,
+        };
+        assert_eq!(empty.display_name(), None);
     }
 }

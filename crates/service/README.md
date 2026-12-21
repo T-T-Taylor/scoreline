@@ -9,12 +9,11 @@ Marketplace OAuth) or the env-gated dev login; sessions are httpOnly JWT
 cookies; every row is scoped to a tenant (a GHL `location_id`); the API
 serves the built Svelte app when `SCORELINE_STATIC_DIR` is set. The Phase-1
 `X-Api-Key` remains as a fallback authenticator for tooling, mapping to the
-`local` tenant. GHL endpoints (`chooselocation`, token exchange, userinfo)
-have been verified live against `services.leadconnectorhq.com` / the
-marketplace host — the flow is dormant until `GHL_CLIENT_ID`/`GHL_CLIENT_SECRET`
-exist. Quick preview renders (480p draft of a short window) are part of
-the render queue. Still ahead: presigned uploads/S3 and a true live
-stream.
+`local` tenant. GHL login uses the marketplace chooselocation flow, exchanges
+the code for a Location token, and reads workspace/user names from the
+`/locations/{id}` and `/users/{id}` APIs (best-effort). Quick preview renders
+(480p draft of a short window) are part of the render queue. Still ahead:
+presigned uploads/S3 and a true live stream.
 
 ## Running locally
 
@@ -62,10 +61,10 @@ sheet-band loops are many times slower in a debug build:
 | `SCORELINE_APP_URL` | `http://localhost:5173` | where the browser lands post-login |
 | `GHL_CLIENT_ID` / `GHL_CLIENT_SECRET` | — | marketplace app — set to enable GHL login |
 | `GHL_REDIRECT_URI` | `http://localhost:5173/api/auth/callback/scoreline` | |
-| `GHL_AUTHORIZE_URL` | `https://marketplace.leadconnectorhq.com` | chooselocation base |
+| `GHL_AUTHORIZE_URL` | `https://marketplace.gohighlevel.com` | chooselocation base (use `marketplace.leadconnectorhq.com` for white-label) |
 | `GHL_TOKEN_URL` | `https://services.leadconnectorhq.com/oauth/token` | |
-| `GHL_API_BASE` | `https://services.leadconnectorhq.com` | `GET /oauth/userinfo` |
-| `GHL_SCOPE` | `locations.readonly offline_access` | |
+| `GHL_API_BASE` | `https://services.leadconnectorhq.com` | `GET /locations/{id}` and `GET /users/{id}` |
+| `GHL_SCOPE` | `locations.readonly` | add `users.readonly` for real user names/emails (also enable it on the app) |
 | `SCORELINE_PDFIUM_LIB` | — | path to `libpdfium.so` (pipeline) |
 
 Health reports the auth posture:
@@ -162,20 +161,27 @@ served media supports single-range requests so `<video>` seeking works.
 
 1. The app redirects the browser to
    `{GHL_AUTHORIZE_URL}/v2/oauth/chooselocation` with
-   `response_type=code`, `client_id`, redirect URI, scope, and a random
-   `state` (also set as the CSRF state cookie).
+   `response_type=code`, `client_id`, redirect URI, scope, a random
+   `state` (also set as the CSRF state cookie), and
+   `loginWindowOpenMode=self` so login stays in the same tab.
 2. The marketplace shows the chooselocation screen; on consent it
-   redirects to `GHL_REDIRECT_URI?code=…&location=…&state=…`.
-3. The callback verifies `state` against the cookie, exchanges `code` at
-   `GHL_TOKEN_URL` (form-encoded, `authorization_code` grant), then calls
-   `GET {GHL_API_BASE}/oauth/userinfo` with the access token.
-4. The `location` (or the first of `userinfo.locations`) upserts a tenant
-   row carrying the fresh tokens; the GHL user upserts under it; a 30-day
-   session cookie is issued and the browser redirects to `SCORELINE_APP_URL`.
-
-The token/userinfo endpoints were tested against the live GHL services with
-fake credentials — the token endpoint rejects bad codes with its real
-`401 "Authorization code not found"`, which confirms the request shape.
+   redirects to `GHL_REDIRECT_URI?code=…&state=…` (sometimes also
+   `location=…`).
+3. The callback requires the `state` cookie to exist and match, exchanges
+   `code` at `GHL_TOKEN_URL` (form-encoded, `authorization_code` grant,
+   `user_type=Location`), and takes the `locationId`/`userId` from the
+   token response.
+4. Workspace and user names are fetched best-effort from
+   `GET {GHL_API_BASE}/locations/{locationId}` (needs
+   `locations.readonly`) and `GET {GHL_API_BASE}/users/{userId}` (needs
+   the optional `users.readonly` scope, `Version: v3`). Failures fall
+   back to "GoHighLevel workspace" / "GoHighLevel user".
+5. The location upserts a tenant row carrying the fresh tokens; the GHL
+   user (`ghl-<userId>`) upserts under it; a 30-day session cookie is
+   issued and the browser redirects to `SCORELINE_APP_URL/?signed_in=1`.
+6. Any failure (cancelled consent, state mismatch, token exchange error)
+   redirects back to `SCORELINE_APP_URL/?login_error=…`; the login page
+   shows the message and strips the query param.
 
 ### Dev login
 

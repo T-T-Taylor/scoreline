@@ -33,8 +33,7 @@ use tokio_util::io::ReaderStream;
 
 use scoreline_core::{
     Color, CropKeyframe, FallingStyle, Theme, TimeoutTextStyle, DEFAULT_TIMEOUT_TEXT_SCALE,
-    DEFAULT_TIMEOUT_TEXT_X, DEFAULT_TIMEOUT_TEXT_Y, TIMEOUT_TEXT_SCALE_MAX,
-    TIMEOUT_TEXT_SCALE_MIN,
+    DEFAULT_TIMEOUT_TEXT_X, DEFAULT_TIMEOUT_TEXT_Y, TIMEOUT_TEXT_SCALE_MAX, TIMEOUT_TEXT_SCALE_MIN,
 };
 use scoreline_feedback::{FeedbackReport, SCHEMA_VERSION};
 
@@ -227,7 +226,7 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "phase": 2,
         "auth": {
             "dev": config.auth_dev,
-            "ghl": config.ghl_client_id.is_some(),
+            "ghl": config.ghl_client_id.is_some() && config.ghl_client_secret.is_some(),
         },
     }))
 }
@@ -273,9 +272,10 @@ async fn spa_fallback(State(state): State<AppState>, request: Request) -> Respon
             } else {
                 "no-cache"
             };
-            response
-                .headers_mut()
-                .insert(header::CACHE_CONTROL, header::HeaderValue::from_static(cache));
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static(cache),
+            );
             response
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
@@ -556,13 +556,8 @@ async fn create_render(
         ));
     }
     if let Some(background_id) = body.background_asset_id.as_deref() {
-        let background_kind = fetch_asset_kind(
-            &state,
-            ctx.tenant_id(),
-            &project.project_id,
-            background_id,
-        )
-        .await?;
+        let background_kind =
+            fetch_asset_kind(&state, ctx.tenant_id(), &project.project_id, background_id).await?;
         if background_kind != KIND_BACKGROUND {
             return Err(ApiError::BadRequest(
                 "background_asset_id must reference a background asset".into(),
@@ -893,10 +888,7 @@ async fn create_preview_bundle(
         .storage
         .read_path(&recording.storage_key)
         .map_err(|_| ApiError::NotFound)?;
-    let mask_base = format!(
-        "/api/projects/{}/preview-bundle/masks",
-        project.project_id
-    );
+    let mask_base = format!("/api/projects/{}/preview-bundle/masks", project.project_id);
     let query = format!(
         "score_asset_id={}&recording_asset_id={}",
         body.score_asset_id, body.recording_asset_id
@@ -978,16 +970,13 @@ async fn create_preview_bundle(
 /// highlights (the exact way a rebuild reached everything but the
 /// user's open page). Mask URLs get the revision appended client-side,
 /// so each rebuild's PNGs form their own cache entry.
-async fn attach_bundle_revision(
-    state: &AppState,
-    bundle_key: &str,
-    response: &mut Response,
-) {
+async fn attach_bundle_revision(state: &AppState, bundle_key: &str, response: &mut Response) {
     if let Some(revision) = bundle_revision(state, bundle_key).await {
         if let Ok(value) = header::HeaderValue::from_str(&revision) {
-            response
-                .headers_mut()
-                .insert(header::HeaderName::from_static("x-scoreline-revision"), value);
+            response.headers_mut().insert(
+                header::HeaderName::from_static("x-scoreline-revision"),
+                value,
+            );
         }
     }
 }
@@ -1095,7 +1084,9 @@ async fn preview_progress(
         .storage
         .read_path(&key)
         .map_err(|_| ApiError::NotFound)?;
-    let bytes = tokio::fs::read(&path).await.map_err(|_| ApiError::NotFound)?;
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|_| ApiError::NotFound)?;
     serde_json::from_slice::<preview::PreviewProgress>(&bytes)
         .map(Json)
         .map_err(|_| ApiError::NotFound)
@@ -1116,8 +1107,7 @@ async fn resolve_preview_pair(
             "score_asset_id must reference a PDF asset".into(),
         ));
     }
-    let recording =
-        fetch_project_asset(state, tenant_id, project_id, recording_asset_id).await?;
+    let recording = fetch_project_asset(state, tenant_id, project_id, recording_asset_id).await?;
     if recording.kind != "recording" {
         return Err(ApiError::BadRequest(
             "recording_asset_id must reference a recording asset".into(),
@@ -1509,7 +1499,10 @@ struct DownloadQuery {
 }
 
 fn wants_download(query: &DownloadQuery) -> bool {
-    matches!(query.download.as_deref(), Some("1") | Some("true") | Some("yes"))
+    matches!(
+        query.download.as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    )
 }
 
 fn range_header(headers: &HeaderMap) -> Option<&str> {
@@ -1653,10 +1646,7 @@ async fn stream_file(
         .storage
         .read_path(key)
         .map_err(|_| ApiError::NotFound)?;
-    let len = tokio::fs::metadata(&path)
-        .await
-        .map_err(internal)?
-        .len();
+    let len = tokio::fs::metadata(&path).await.map_err(internal)?.len();
     let mut file = tokio::fs::File::open(&path).await.map_err(internal)?;
 
     let (status, start, end) = match parse_range(range, len) {
@@ -1685,14 +1675,15 @@ async fn stream_file(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static(media_content_type(key)),
     );
-    headers.insert(header::ACCEPT_RANGES, header::HeaderValue::from_static("bytes"));
+    headers.insert(
+        header::ACCEPT_RANGES,
+        header::HeaderValue::from_static("bytes"),
+    );
     if let Ok(value) = header::HeaderValue::from_str(&body_len.to_string()) {
         headers.insert(header::CONTENT_LENGTH, value);
     }
     if status == StatusCode::PARTIAL_CONTENT {
-        if let Ok(value) =
-            header::HeaderValue::from_str(&format!("bytes {start}-{end}/{len}"))
-        {
+        if let Ok(value) = header::HeaderValue::from_str(&format!("bytes {start}-{end}/{len}")) {
             headers.insert(header::CONTENT_RANGE, value);
         }
     }
@@ -1795,9 +1786,7 @@ fn internal(error: impl std::fmt::Display) -> ApiError {
 /// Validates moving output-frame keyframes and canonicalizes them to the
 /// JSON string stored on the render row: finite non-negative times in
 /// strictly increasing order, each rectangle normalized inside 0..1.
-fn validate_crop_keyframes(
-    value: Option<serde_json::Value>,
-) -> Result<Option<String>, ApiError> {
+fn validate_crop_keyframes(value: Option<serde_json::Value>) -> Result<Option<String>, ApiError> {
     let Some(value) = value else {
         return Ok(None);
     };
@@ -1858,11 +1847,26 @@ mod tests {
     #[test]
     fn range_parsing_handles_the_standard_forms() {
         assert_eq!(parse_range(None, 100), ByteRange::Full);
-        assert_eq!(parse_range(Some("bytes=0-9"), 100), ByteRange::Partial(0, 9));
-        assert_eq!(parse_range(Some("bytes=90-"), 100), ByteRange::Partial(90, 99));
-        assert_eq!(parse_range(Some("bytes=-10"), 100), ByteRange::Partial(90, 99));
-        assert_eq!(parse_range(Some("bytes=50-500"), 100), ByteRange::Partial(50, 99));
-        assert_eq!(parse_range(Some("bytes=-500"), 100), ByteRange::Partial(0, 99));
+        assert_eq!(
+            parse_range(Some("bytes=0-9"), 100),
+            ByteRange::Partial(0, 9)
+        );
+        assert_eq!(
+            parse_range(Some("bytes=90-"), 100),
+            ByteRange::Partial(90, 99)
+        );
+        assert_eq!(
+            parse_range(Some("bytes=-10"), 100),
+            ByteRange::Partial(90, 99)
+        );
+        assert_eq!(
+            parse_range(Some("bytes=50-500"), 100),
+            ByteRange::Partial(50, 99)
+        );
+        assert_eq!(
+            parse_range(Some("bytes=-500"), 100),
+            ByteRange::Partial(0, 99)
+        );
         // Multi-range falls back to the full body.
         assert_eq!(parse_range(Some("bytes=0-1,5-6"), 100), ByteRange::Full);
         // Nonsense headers are ignored (serve full).
@@ -1872,8 +1876,14 @@ mod tests {
 
     #[test]
     fn range_parsing_reports_unsatisfiable_ranges() {
-        assert_eq!(parse_range(Some("bytes=100-"), 100), ByteRange::Unsatisfiable);
-        assert_eq!(parse_range(Some("bytes=50-10"), 100), ByteRange::Unsatisfiable);
+        assert_eq!(
+            parse_range(Some("bytes=100-"), 100),
+            ByteRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_range(Some("bytes=50-10"), 100),
+            ByteRange::Unsatisfiable
+        );
         assert_eq!(parse_range(Some("bytes=0-"), 0), ByteRange::Unsatisfiable);
         assert_eq!(parse_range(Some("bytes=-0"), 100), ByteRange::Unsatisfiable);
     }

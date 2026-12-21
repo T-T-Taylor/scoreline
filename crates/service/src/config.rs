@@ -32,14 +32,21 @@ pub struct Config {
     /// Public callback URL for the authorization-code step (must be
     /// registered on the marketplace app).
     pub ghl_redirect_uri: String,
-    /// Base of the white-label marketplace (the `chooselocation` screen).
+    /// Base of the marketplace consent screen (the `chooselocation`
+    /// page). The white-label alternative is
+    /// `https://marketplace.leadconnectorhq.com`; standard apps use
+    /// `marketplace.gohighlevel.com`.
     pub ghl_marketplace_base: String,
     /// OAuth token endpoint.
     pub ghl_token_url: String,
-    /// API base for `GET /oauth/userinfo`.
+    /// API base for profile lookups (`GET /locations/{id}`,
+    /// `GET /users/{id}`).
     pub ghl_api_base: String,
-    /// Scopes requested at authorization (`offline_access` for refresh
-    /// tokens, `locations.readonly` for identity info).
+    /// Scopes requested at authorization. `locations.readonly` is
+    /// required for the location name; `users.readonly` is optional and
+    /// only works if it is also enabled on the marketplace app (it fills
+    /// in the signed-in user's name/email). Refresh tokens are issued
+    /// automatically by GHL — there is no `offline_access` scope.
     pub ghl_scope: String,
     /// Where the browser lands after a successful GHL login. Dev
     /// default is the Vite dev server; production is the app's origin.
@@ -69,8 +76,9 @@ fn env_bool(name: &str) -> bool {
 
 impl Config {
     pub fn from_env() -> Self {
-        let data_dir =
-            PathBuf::from(std::env::var("SCORELINE_DATA_DIR").unwrap_or_else(|_| "service-data".into()));
+        let data_dir = PathBuf::from(
+            std::env::var("SCORELINE_DATA_DIR").unwrap_or_else(|_| "service-data".into()),
+        );
         let session_secret = env_or(
             "SCORELINE_SESSION_SECRET",
             "scoreline-dev-session-secret-change-me-0123456789",
@@ -97,25 +105,26 @@ impl Config {
             http_addr: env_or("SCORELINE_HTTP_ADDR", "0.0.0.0:8080"),
             session_secret,
             auth_dev,
-            ghl_client_id: std::env::var("GHL_CLIENT_ID").ok().filter(|v| !v.is_empty()),
-            ghl_client_secret: std::env::var("GHL_CLIENT_SECRET").ok().filter(|v| !v.is_empty()),
+            ghl_client_id: std::env::var("GHL_CLIENT_ID")
+                .ok()
+                .filter(|v| !v.is_empty()),
+            ghl_client_secret: std::env::var("GHL_CLIENT_SECRET")
+                .ok()
+                .filter(|v| !v.is_empty()),
             ghl_redirect_uri: env_or(
                 "GHL_REDIRECT_URI",
                 "http://localhost:5173/api/auth/callback/scoreline",
             ),
             ghl_marketplace_base: env_or(
                 "GHL_AUTHORIZE_URL",
-                "https://marketplace.leadconnectorhq.com",
+                "https://marketplace.gohighlevel.com",
             ),
             ghl_token_url: env_or(
                 "GHL_TOKEN_URL",
                 "https://services.leadconnectorhq.com/oauth/token",
             ),
-            ghl_api_base: env_or(
-                "GHL_API_BASE",
-                "https://services.leadconnectorhq.com",
-            ),
-            ghl_scope: env_or("GHL_SCOPE", "locations.readonly offline_access"),
+            ghl_api_base: env_or("GHL_API_BASE", "https://services.leadconnectorhq.com"),
+            ghl_scope: env_or("GHL_SCOPE", "locations.readonly"),
             app_url: env_or("SCORELINE_APP_URL", "http://localhost:5173"),
             cookie_secure,
             static_dir: std::env::var("SCORELINE_STATIC_DIR")
@@ -134,7 +143,10 @@ mod tests {
     fn dev_flag_parses_true_forms() {
         for value in ["1", "true", "yes", "on"] {
             std::env::set_var("SCORELINE_AUTH_DEV", value);
-            assert!(Config::from_env().auth_dev, "{value} should enable dev auth");
+            assert!(
+                Config::from_env().auth_dev,
+                "{value} should enable dev auth"
+            );
         }
         std::env::remove_var("SCORELINE_AUTH_DEV");
         assert!(!Config::from_env().auth_dev);
