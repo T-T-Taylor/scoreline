@@ -127,7 +127,9 @@ impl Renderer {
     /// the software backend with `InstanceFlags` env vars).
     pub fn with_instance(instance: wgpu::Instance) -> Result<Self, RenderError> {
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
+            // Exports are batch work: pick the discrete GPU when one is
+            // present instead of a low-power integrated adapter.
+            power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
             compatible_surface: None,
             apply_limit_buckets: false,

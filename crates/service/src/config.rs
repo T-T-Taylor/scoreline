@@ -69,6 +69,25 @@ pub struct Config {
     /// equivalent moved into the shared volume so worker runs and
     /// future worker replays share its content-keyed pages.
     pub omer_cache_dir: PathBuf,
+    /// Postgres pool size per process (API and worker each open their
+    /// own pool). Default 10; raise with higher request concurrency
+    /// while staying under Postgres's `max_connections`.
+    pub db_max_connections: u32,
+    /// How many live-preview bundle builds the API runs at once.
+    /// Further builds queue in-process (single-flight per score/recording
+    /// pair, so duplicate opens never duplicate work). OMR is
+    /// CPU/memory-heavy, so keep this well below the core count.
+    pub preview_concurrency: usize,
+    /// How many renders one worker process runs in parallel. Each job
+    /// runs the mostly single-threaded OMR/alignment/compose pipeline
+    /// (libx264 itself uses many threads), so 2–4 jobs per 16 cores
+    /// keeps the machine busy without waiting behind one long render.
+    pub worker_concurrency: usize,
+    /// A running render's lease: the worker heartbeats `claimed_at`
+    /// while alive, and another worker re-queues it once the claim is
+    /// older than this. Lets render workers scale out and recover
+    /// crashed peers without stealing live jobs.
+    pub render_lease_secs: u64,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -80,6 +99,23 @@ fn env_bool(name: &str) -> bool {
         std::env::var(name).as_deref(),
         Ok("1") | Ok("true") | Ok("yes") | Ok("on")
     )
+}
+
+/// Parses an integer env var, clamping out-of-range values and falling
+/// back to `default` when unset or unparsable.
+fn env_clamped<T>(name: &str, default: T, min: T, max: T) -> T
+where
+    T: std::str::FromStr + PartialOrd + Copy,
+{
+    match std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<T>().ok())
+    {
+        Some(value) if value < min => min,
+        Some(value) if value > max => max,
+        Some(value) => value,
+        None => default,
+    }
 }
 
 impl Config {
@@ -142,6 +178,10 @@ impl Config {
                 .ok()
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
+            db_max_connections: env_clamped("SCORELINE_DB_MAX_CONNECTIONS", 10, 1, 100),
+            preview_concurrency: env_clamped("SCORELINE_PREVIEW_CONCURRENCY", 2, 1, 16),
+            worker_concurrency: env_clamped("SCORELINE_WORKER_CONCURRENCY", 1, 1, 32),
+            render_lease_secs: env_clamped("SCORELINE_RENDER_LEASE_SECS", 120, 30, 3600),
         }
     }
 }
@@ -161,5 +201,52 @@ mod tests {
         }
         std::env::remove_var("SCORELINE_AUTH_DEV");
         assert!(!Config::from_env().auth_dev);
+    }
+
+    #[test]
+    fn capacity_knobs_parse_clamp_and_default() {
+        for key in [
+            "SCORELINE_DB_MAX_CONNECTIONS",
+            "SCORELINE_PREVIEW_CONCURRENCY",
+            "SCORELINE_WORKER_CONCURRENCY",
+            "SCORELINE_RENDER_LEASE_SECS",
+        ] {
+            std::env::remove_var(key);
+        }
+        let defaults = Config::from_env();
+        assert_eq!(defaults.db_max_connections, 10);
+        assert_eq!(defaults.preview_concurrency, 2);
+        assert_eq!(defaults.worker_concurrency, 1);
+        assert_eq!(defaults.render_lease_secs, 120);
+
+        std::env::set_var("SCORELINE_DB_MAX_CONNECTIONS", "24");
+        std::env::set_var("SCORELINE_PREVIEW_CONCURRENCY", "3");
+        std::env::set_var("SCORELINE_WORKER_CONCURRENCY", "4");
+        std::env::set_var("SCORELINE_RENDER_LEASE_SECS", "300");
+        let tuned = Config::from_env();
+        assert_eq!(tuned.db_max_connections, 24);
+        assert_eq!(tuned.preview_concurrency, 3);
+        assert_eq!(tuned.worker_concurrency, 4);
+        assert_eq!(tuned.render_lease_secs, 300);
+
+        // Out-of-range values clamp; garbage falls back to defaults.
+        std::env::set_var("SCORELINE_PREVIEW_CONCURRENCY", "0");
+        std::env::set_var("SCORELINE_WORKER_CONCURRENCY", "999");
+        std::env::set_var("SCORELINE_DB_MAX_CONNECTIONS", "not-a-number");
+        std::env::set_var("SCORELINE_RENDER_LEASE_SECS", "5");
+        let clamped = Config::from_env();
+        assert_eq!(clamped.preview_concurrency, 1);
+        assert_eq!(clamped.worker_concurrency, 32);
+        assert_eq!(clamped.db_max_connections, 10);
+        assert_eq!(clamped.render_lease_secs, 30);
+
+        for key in [
+            "SCORELINE_DB_MAX_CONNECTIONS",
+            "SCORELINE_PREVIEW_CONCURRENCY",
+            "SCORELINE_WORKER_CONCURRENCY",
+            "SCORELINE_RENDER_LEASE_SECS",
+        ] {
+            std::env::remove_var(key);
+        }
     }
 }

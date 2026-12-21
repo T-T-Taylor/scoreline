@@ -58,6 +58,10 @@ sheet-band loops are many times slower in a debug build:
 | `SCORELINE_COOKIE_SECURE` | `false` | add `Secure` to cookies (set behind TLS) |
 | `SCORELINE_AUTH_DEV` | `false` | expose `POST /api/auth/dev` on loopback requests only — off in prod |
 | `SCORELINE_STATIC_DIR` | — | if set, API serves the built frontend `dist/` |
+| `SCORELINE_DB_MAX_CONNECTIONS` | `10` | Postgres pool size per process |
+| `SCORELINE_PREVIEW_CONCURRENCY` | `2` | live-preview bundle builds the API runs at once (others queue) |
+| `SCORELINE_WORKER_CONCURRENCY` | `1` | renders each worker process runs in parallel |
+| `SCORELINE_RENDER_LEASE_SECS` | `120` | re-queue a render whose worker stopped heartbeating after this |
 | `SCORELINE_APP_URL` | `http://localhost:5173` | where the browser lands post-login |
 | `GHL_CLIENT_ID` / `GHL_CLIENT_SECRET` | — | marketplace app — set to enable GHL login |
 | `GHL_REDIRECT_URI` | `http://localhost:5173/api/auth/callback/scoreline` | |
@@ -192,6 +196,33 @@ served media supports single-range requests so `<video>` seeking works.
 6. Any failure (cancelled consent, state mismatch, token exchange error)
    redirects back to `SCORELINE_APP_URL/?login_error=…`; the login page
    shows the message and strips the query param.
+
+### Live preview bundles
+
+`POST /api/projects/{p}/preview-bundle { score_asset_id, recording_asset_id }`
+returns the cached bundle (200) when the pair is already built, or starts a
+background build and returns 202 `{ "state": "building" }`. The build is
+single-flight per pair and bounded by `SCORELINE_PREVIEW_CONCURRENCY` (extra
+requests wait in-process, duplicate opens share one build), and it no longer
+holds an HTTP request open for the minutes-long OMR pass. Poll
+`GET /api/projects/{p}/preview-bundle?score_asset_id=…&recording_asset_id=…`:
+202 carries `{ "state": "building", "progress": {…} }`, 200 streams the
+finished bundle, and 500 `{ "error": "…" }` reports a failed build. The
+older `GET /preview-progress`, `GET /preview-version` and mask endpoints
+remain available.
+
+### Render workers and scaling
+
+Queued renders are claimed with `FOR UPDATE SKIP LOCKED`, so several worker
+processes and/or `SCORELINE_WORKER_CONCURRENCY` jobs per process share the
+queue. A running job heartbeats `renders.claimed_at` every second; if its
+worker dies, `requeue_stale` (run at worker startup and every 15 s) re-queues
+the render once `SCORELINE_RENDER_LEASE_SECS` has passed (a stale
+`cancelling` row is finalized as `cancelled`). Progress and terminal updates
+are guarded by the claiming `worker_id`, so a reclaimed render can never be
+overwritten by its old worker. OMR page results are cached atomically under
+`SCORELINE_DATA_DIR/cache/omr`; every transcription uses its own temporary
+scratch directory.
 
 ### Dev login
 

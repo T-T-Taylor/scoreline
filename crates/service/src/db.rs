@@ -130,6 +130,11 @@ const SCHEMA: &[&str] = &[
     )",
     "CREATE INDEX IF NOT EXISTS feedback_tenant_idx ON feedback (tenant_id, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS feedback_kind_idx ON feedback (tenant_id, kind, created_at DESC)",
+    // Dashboard/workspace listing indexes: every list query filters by
+    // tenant/project and sorts newest first.
+    "CREATE INDEX IF NOT EXISTS projects_tenant_idx ON projects (tenant_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS assets_project_idx ON assets (project_id, tenant_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS renders_project_idx ON renders (project_id, tenant_id, created_at DESC)",
 ];
 
 /// Connects and ensures the schema exists, seeding the Phase-1 tenant.
@@ -138,9 +143,9 @@ const SCHEMA: &[&str] = &[
 /// so API and worker can start at the same time — `CREATE INDEX IF NOT
 /// EXISTS` alone is still racy against a concurrently-creating peer
 /// (`duplicate key ... pg_class_relname_nsp_index`).
-pub async fn connect(database_url: &str) -> anyhow::Result<PgPool> {
+pub async fn connect(database_url: &str, max_connections: u32) -> anyhow::Result<PgPool> {
     let pool = PgPoolOptions::new()
-        .max_connections(5)
+        .max_connections(max_connections.max(1))
         .connect(database_url)
         .await?;
     let mut tx = pool.begin().await?;

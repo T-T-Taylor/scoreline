@@ -14,12 +14,15 @@
 //! object storage. Theme/band/style/window are deliberately *not* in the
 //! key: changing them never rebuilds the bundle.
 
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Context};
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use scoreline_audio_features::extract_chroma_file;
 use scoreline_export::prepare_alignment;
@@ -250,6 +253,77 @@ pub fn preview_cache_key(
     format!("{hash:016x}")
 }
 
+/// Coordinates live-preview bundle builds inside the API process: at
+/// most one build per (score, recording) cache key (single-flight, so
+/// duplicate opens share the work) and at most `max_concurrent` builds
+/// running at once (the rest wait, keeping OMR/DTW from exhausting CPU
+/// and RAM when several people open previews at once).
+pub struct PreviewCoordinator {
+    slots: Arc<Semaphore>,
+    in_flight: Mutex<HashSet<String>>,
+}
+
+impl PreviewCoordinator {
+    pub fn new(max_concurrent: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            in_flight: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Registers a build for `cache_key`, or returns `None` when one is
+    /// already in flight.
+    pub fn claim(self: &Arc<Self>, cache_key: &str) -> Option<PreviewClaim> {
+        let mut in_flight = self.in_flight.lock().expect("preview in-flight lock");
+        if !in_flight.insert(cache_key.to_string()) {
+            return None;
+        }
+        Some(PreviewClaim {
+            coordinator: Arc::clone(self),
+            cache_key: cache_key.to_string(),
+        })
+    }
+
+    /// Whether a build for `cache_key` is queued or running.
+    pub fn is_in_flight(&self, cache_key: &str) -> bool {
+        self.in_flight
+            .lock()
+            .expect("preview in-flight lock")
+            .contains(cache_key)
+    }
+
+    /// Waits for one of the bounded build slots.
+    pub async fn acquire_slot(&self) -> OwnedSemaphorePermit {
+        Arc::clone(&self.slots)
+            .acquire_owned()
+            .await
+            .expect("preview semaphore is never closed")
+    }
+}
+
+/// Held by a queued/running preview build; dropping it clears the
+/// single-flight entry.
+pub struct PreviewClaim {
+    coordinator: Arc<PreviewCoordinator>,
+    cache_key: String,
+}
+
+impl Drop for PreviewClaim {
+    fn drop(&mut self) {
+        if let Ok(mut in_flight) = self.coordinator.in_flight.lock() {
+            in_flight.remove(&self.cache_key);
+        }
+    }
+}
+
+/// Sidecar stored next to `bundle.json` so cache hits can verify the
+/// bundle's schema version without reading and parsing the whole
+/// (tens-of-MB) JSON document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleMeta {
+    pub version: u32,
+}
+
 /// Runs the shared pipeline once and produces the bundle plus its two
 /// PNG masks. Blocking; callers run it on a blocking thread. OMR page
 /// progress streams out through `progress` — see [`PreviewProgress`]
@@ -263,9 +337,8 @@ pub fn build_preview_bundle(
     progress: &mut dyn FnMut(PreviewProgress),
 ) -> anyhow::Result<BuiltPreview> {
     if let Some(parent) = omer_cache_dir.parent() {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!("creating OMR cache parent {}", parent.display())
-        })?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating OMR cache parent {}", parent.display()))?;
     }
     // Auto-select the strongest OMR engine available: Audiveris when
     // its launcher is on PATH / `AUDIVERIS_BIN`, oemer otherwise — the
@@ -293,8 +366,7 @@ pub fn build_preview_bundle(
     if variants.expanded.notes.is_empty() && variants.straight.is_none() {
         bail!("the score transcribed to no notes — is this really sheet music?");
     }
-    let chroma =
-        extract_chroma_file(recording_path).context("extracting audio features")?;
+    let chroma = extract_chroma_file(recording_path).context("extracting audio features")?;
     let prepared = prepare_alignment(variants, &chroma, &strip_options)
         .map_err(anyhow::Error::from)
         .context("aligning score to recording")?;
@@ -329,12 +401,7 @@ pub fn build_preview_bundle(
             half_h: highlight.spot.half_h,
             track: highlight.spot.track,
             origin: highlight.spot.origin.origin_name().to_string(),
-            pixels: highlight
-                .spot
-                .pixels
-                .iter()
-                .map(|&(x, y)| [x, y])
-                .collect(),
+            pixels: highlight.spot.pixels.iter().map(|&(x, y)| [x, y]).collect(),
         })
         .collect();
 
@@ -595,6 +662,28 @@ fn encode_mask_png(width: u32, height: u32, pixels: Vec<u8>) -> anyhow::Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_coordinator_allows_one_build_per_key() {
+        let coordinator = Arc::new(PreviewCoordinator::new(2));
+        let claim = coordinator.claim("abc").expect("first claim wins");
+        assert!(coordinator.is_in_flight("abc"));
+        assert!(coordinator.claim("abc").is_none(), "duplicate is rejected");
+        let other = coordinator
+            .claim("def")
+            .expect("different key is independent");
+        assert!(coordinator.is_in_flight("def"));
+
+        drop(claim);
+        assert!(!coordinator.is_in_flight("abc"));
+        let reclaimed = coordinator
+            .claim("abc")
+            .expect("key can be rebuilt after drop");
+        drop(other);
+        drop(reclaimed);
+        assert!(!coordinator.is_in_flight("abc"));
+        assert!(!coordinator.is_in_flight("def"));
+    }
 
     #[test]
     fn cache_key_is_stable_and_content_sensitive() {

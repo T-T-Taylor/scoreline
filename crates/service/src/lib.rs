@@ -32,4 +32,7 @@ pub struct AppState {
     pub storage: Arc<dyn Storage>,
     pub http: reqwest::Client,
     pub config: Arc<Config>,
+    /// Single-flight + bounded-concurrency gate for live-preview bundle
+    /// builds (API process; unused by the worker).
+    pub preview_jobs: Arc<preview::PreviewCoordinator>,
 }

@@ -9,9 +9,9 @@
     assetFileUrl,
     createFeedback,
     createRender,
-    previewProgress,
+    pollPreviewBundle,
     previewVersion,
-    requestPreviewBundle,
+    startPreviewBundle,
     type Asset,
     type CropKeyframe,
     type FeedbackActiveNote,
@@ -189,6 +189,7 @@
    * builds and before the first OMR page reports in. */
   let bundleProgress = $state<PreviewProgress | null>(null);
   let bundlePollTimer: number | null = null;
+  let bundlePollResolve: (() => void) | null = null;
 
   // Issue reporting from the live preview itself: paused frame, clock
   // and sounding notes ride along with the report, so triage starts
@@ -1169,9 +1170,11 @@
 
   function stopProgressPoll() {
     if (bundlePollTimer !== null) {
-      window.clearInterval(bundlePollTimer);
+      window.clearTimeout(bundlePollTimer);
       bundlePollTimer = null;
     }
+    bundlePollResolve?.();
+    bundlePollResolve = null;
     bundleProgress = null;
   }
 
@@ -1194,20 +1197,41 @@
     stopProgressPoll();
     if (!project || !scoreId || !recordingId) return;
     bundleLoading = true;
-    // The POST blocks until the whole bundle exists, so the bar's data
-    // comes from a 1 Hz poll of the API's progress side channel.
-    bundlePollTimer = window.setInterval(() => {
-      void previewProgress(project, scoreId, recordingId).then((update) => {
-        if (seq === loadSeq && update) bundleProgress = update;
-      });
-    }, 1000);
+    let transientPollFailures = 0;
     try {
-      // The build identity rides along before the masks load: mask URLs
-      // get it appended, so each rebuild's PNGs form their own cache
-      // entry instead of colliding with a year-long immutable one.
-      bundleRevision = (await previewVersion(project, scoreId, recordingId)) ?? "";
+      // The POST kicks off a background build on a cold cache and
+      // returns 202 immediately (long-held requests time out behind
+      // proxies); a warm cache returns the bundle straight away. Poll
+      // GET on the same path for progress and completion.
+      let outcome = await startPreviewBundle(project, scoreId, recordingId);
       if (seq !== loadSeq) return;
-      const result = await requestPreviewBundle(project, scoreId, recordingId);
+      while (outcome.state === "building") {
+        bundleProgress = outcome.progress;
+        await new Promise<void>((resolve) => {
+          bundlePollResolve = resolve;
+          bundlePollTimer = window.setTimeout(() => {
+            bundlePollTimer = null;
+            bundlePollResolve = null;
+            resolve();
+          }, 1000);
+        });
+        if (seq !== loadSeq) return;
+        try {
+          outcome = await pollPreviewBundle(project, scoreId, recordingId);
+          transientPollFailures = 0;
+        } catch (error) {
+          // Tolerate a brief transport hiccup (or an API restart, which
+          // makes the next poll resume the build) before giving up.
+          if (++transientPollFailures >= 5) throw error;
+          continue;
+        }
+        if (seq !== loadSeq) return;
+      }
+      const result = outcome.bundle;
+      // The build identity now exists: mask URLs get it appended, so
+      // each rebuild's PNGs form their own cache entry instead of
+      // colliding with a year-long immutable one.
+      bundleRevision = (await previewVersion(project, scoreId, recordingId)) ?? "";
       if (seq !== loadSeq) return;
       const [ink, line] = await Promise.all([
         loadImage(withCacheBust(result.sheet.ink_mask_url, bundleRevision)),
@@ -1483,6 +1507,7 @@
   onDestroy(() => {
     destroyed = true;
     loadSeq++;
+    stopProgressPoll();
     if (drawRaf !== null) cancelAnimationFrame(drawRaf);
     if (playRaf !== null) cancelAnimationFrame(playRaf);
     videoEl?.pause();

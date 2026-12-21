@@ -29,7 +29,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use sqlx::Row;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio_util::io::ReaderStream;
 
 use scoreline_core::{
@@ -65,7 +65,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/projects", post(create_project).get(list_projects))
         .route(
             "/api/projects/{project_id}/assets",
-            post(upload_asset).get(list_assets),
+            // Uploads stream to disk with their own 4 GiB cap; JSON
+            // endpoints keep axum's default 2 MB body limit.
+            post(upload_asset)
+                .layer(axum::extract::DefaultBodyLimit::disable())
+                .get(list_assets),
         )
         .route(
             "/api/projects/{project_id}/renders",
@@ -89,7 +93,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/projects/{project_id}/preview-bundle",
-            post(create_preview_bundle),
+            get(get_preview_bundle).post(create_preview_bundle),
         )
         .route(
             "/api/projects/{project_id}/preview-bundle/masks/{mask}",
@@ -104,7 +108,17 @@ pub fn router(state: AppState) -> Router {
             get(preview_version),
         )
         .route("/api/assets/{asset_id}/file", get(download_asset))
-        .route("/api/feedback", post(create_feedback).get(list_feedback))
+        .route(
+            "/api/feedback",
+            // Feedback JSON may embed a base64 PNG screenshot (capped at
+            // 32 MB encoded), so it gets a larger body limit than the
+            // default JSON routes.
+            post(create_feedback)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    MAX_FEEDBACK_BODY_BYTES,
+                ))
+                .get(list_feedback),
+        )
         .route(
             "/api/feedback/{feedback_id}",
             get(get_feedback).patch(update_feedback_status),
@@ -125,8 +139,6 @@ pub fn router(state: AppState) -> Router {
             "/api/feedback/{feedback_id}/screenshot",
             get(download_feedback_screenshot),
         )
-        // Recordings are big; uploads buffer in full before parsing.
-        .layer(axum::extract::DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let app = if state.config.static_dir.is_some() {
@@ -157,13 +169,24 @@ async fn main() -> anyhow::Result<()> {
 
     let config = scoreline_service::config::Config::from_env();
     let http_addr = config.http_addr.clone();
-    let db = scoreline_service::db::connect(&config.database_url).await?;
+    let db =
+        scoreline_service::db::connect(&config.database_url, config.db_max_connections).await?;
     let storage = scoreline_service::storage::LocalStorage::new(config.data_dir.clone());
+    // Outbound calls (GHL token exchange / profile lookups) must never
+    // pin a request task indefinitely on a stalled peer.
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    let preview_jobs = std::sync::Arc::new(scoreline_service::preview::PreviewCoordinator::new(
+        config.preview_concurrency,
+    ));
     let state = AppState {
         db,
         storage: std::sync::Arc::new(storage),
-        http: reqwest::Client::new(),
+        http,
         config: std::sync::Arc::new(config),
+        preview_jobs,
     };
     serve(state, &http_addr).await
 }
@@ -436,7 +459,10 @@ async fn upload_asset(
                     if let Some(parent) = temp_path.parent() {
                         tokio::fs::create_dir_all(parent).await.map_err(internal)?;
                     }
-                    let mut file = tokio::fs::File::create(&temp_path).await.map_err(internal)?;
+                    let file = tokio::fs::File::create(&temp_path).await.map_err(internal)?;
+                    // Buffer writes so the multipart chunks don't turn
+                    // into one blocking-pool dispatch per small write.
+                    let mut file = BufWriter::with_capacity(256 * 1024, file);
                     while let Some(chunk) = field
                         .chunk()
                         .await
@@ -857,10 +883,216 @@ struct PreviewQuery {
     recording_asset_id: String,
 }
 
-/// Builds (or returns a cached) live-preview bundle for a score/recording
-/// pair: alignment timeline + sheet-strip geometry + mask URLs. The first
-/// call runs OMR/chroma/DTW/strip layout on a blocking thread; later calls
-/// read `previews/<key>/bundle.json` straight from storage.
+/// Cache keys for one preview pair's files, plus the error marker left
+/// behind when a background build fails.
+#[derive(Clone)]
+struct PreviewKeys {
+    cache_key: String,
+    bundle: String,
+    ink: String,
+    line: String,
+    meta: String,
+    progress: String,
+    error: String,
+}
+
+impl PreviewKeys {
+    fn new(cache_key: String) -> Self {
+        let base = format!("previews/{cache_key}");
+        Self {
+            bundle: format!("{base}/bundle.json"),
+            ink: format!("{base}/ink.png"),
+            line: format!("{base}/line.png"),
+            meta: format!("{base}/meta.json"),
+            progress: format!("{base}/progress.json"),
+            error: format!("{base}/error.json"),
+            cache_key,
+        }
+    }
+}
+
+/// Streams the cached bundle when all three files exist and the schema
+/// version matches `BUNDLE_VERSION`. A hit is one tiny sidecar read +
+/// stat + streamed file — never a read/parse of the tens-of-MB JSON.
+/// Legacy entries without the sidecar are verified (and upgraded) once.
+async fn serve_cached_preview_bundle(state: &AppState, keys: &PreviewKeys) -> Option<Response> {
+    let bundle_path = state.storage.read_path(&keys.bundle).ok()?;
+    if !state.storage.exists(&keys.ink) || !state.storage.exists(&keys.line) {
+        return None;
+    }
+    let mut version = None;
+    if let Ok(meta_path) = state.storage.read_path(&keys.meta) {
+        if let Ok(bytes) = tokio::fs::read(&meta_path).await {
+            version = serde_json::from_slice::<preview::BundleMeta>(&bytes)
+                .ok()
+                .map(|meta| meta.version);
+        }
+    }
+    let version = match version {
+        Some(version) => version,
+        None => {
+            // Legacy cache entry (no meta sidecar): verify by reading
+            // the bundle once, then install the sidecar so later hits
+            // are a single stat + stream.
+            let bytes = tokio::fs::read(&bundle_path).await.ok()?;
+            match serde_json::from_slice::<PreviewBundle>(&bytes) {
+                Ok(bundle) if bundle.version == preview::BUNDLE_VERSION => {
+                    let meta = preview::BundleMeta {
+                        version: preview::BUNDLE_VERSION,
+                    };
+                    if let Ok(bytes) = serde_json::to_vec(&meta) {
+                        let storage = state.storage.clone();
+                        let key = keys.meta.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = storage.put_bytes(&key, &bytes);
+                        })
+                        .await;
+                    }
+                    bundle.version
+                }
+                Ok(_) => {
+                    tracing::warn!("cached preview bundle version is stale; rebuilding");
+                    return None;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "cached preview bundle is unreadable; rebuilding");
+                    return None;
+                }
+            }
+        }
+    };
+    if version != preview::BUNDLE_VERSION {
+        tracing::warn!("cached preview bundle version is stale; rebuilding");
+        return None;
+    }
+    let mut response = stream_static_bytes(&bundle_path, "application/json", "no-store")
+        .await
+        .ok()?;
+    attach_bundle_revision(state, &keys.bundle, &mut response).await;
+    Some(response)
+}
+
+async fn read_preview_progress(state: &AppState, key: &str) -> Option<preview::PreviewProgress> {
+    let path = state.storage.read_path(key).ok()?;
+    let bytes = tokio::fs::read(&path).await.ok()?;
+    serde_json::from_slice::<preview::PreviewProgress>(&bytes).ok()
+}
+
+async fn read_preview_error(state: &AppState, key: &str) -> Option<String> {
+    let path = state.storage.read_path(key).ok()?;
+    let bytes = tokio::fs::read(&path).await.ok()?;
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|error| error.as_str())
+                .map(str::to_owned)
+        })
+}
+
+/// Starts a background build for a preview pair, or joins the one
+/// already in flight. The single-flight claim guarantees one build per
+/// pair, and `PreviewCoordinator` bounds how many run at once. Progress
+/// lands in `progress.json`; success installs the bundle + sidecar;
+/// failure writes `error.json` for `GET /preview-bundle` to report.
+fn start_preview_build(
+    state: &AppState,
+    keys: PreviewKeys,
+    score_path: std::path::PathBuf,
+    recording_path: std::path::PathBuf,
+    ink_url: String,
+    line_url: String,
+) {
+    let Some(claim) = state.preview_jobs.claim(&keys.cache_key) else {
+        return;
+    };
+    let state = state.clone();
+    tokio::spawn(async move {
+        let _claim = claim;
+        let _permit = state.preview_jobs.acquire_slot().await;
+        let storage = state.storage.clone();
+        let _ = storage.delete(&keys.error);
+        let _ = storage.delete(&keys.progress);
+        tracing::info!(
+            cache_key = %keys.cache_key,
+            score = %score_path.display(),
+            recording = %recording_path.display(),
+            "building live-preview bundle"
+        );
+        let progress_key = keys.progress.clone();
+        let progress_storage = state.storage.clone();
+        let mut report_progress = move |update: preview::PreviewProgress| {
+            if let Ok(bytes) = serde_json::to_vec(&update) {
+                let _ = progress_storage.put_bytes(&progress_key, &bytes);
+            }
+        };
+        let omer_cache_dir = state.config.omer_cache_dir.clone();
+        let built = tokio::task::spawn_blocking(move || {
+            preview::build_preview_bundle(
+                &score_path,
+                &recording_path,
+                &omer_cache_dir,
+                ink_url,
+                line_url,
+                &mut report_progress,
+            )
+        })
+        .await;
+        let outcome: anyhow::Result<()> = async {
+            let built = match built {
+                Ok(result) => result?,
+                Err(error) => anyhow::bail!("preview task failed: {error}"),
+            };
+            let bundle_bytes = serde_json::to_vec(&built.bundle)?;
+            let meta_bytes = serde_json::to_vec(&preview::BundleMeta {
+                version: preview::BUNDLE_VERSION,
+            })?;
+            let storage = state.storage.clone();
+            let ink_key = keys.ink.clone();
+            let line_key = keys.line.clone();
+            let bundle_key = keys.bundle.clone();
+            let meta_key = keys.meta.clone();
+            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                storage.put_bytes(&ink_key, &built.ink_png)?;
+                storage.put_bytes(&line_key, &built.line_png)?;
+                // Bundle before meta: the meta sidecar is the commit
+                // marker that cache lookups trust.
+                storage.put_bytes(&bundle_key, &bundle_bytes)?;
+                storage.put_bytes(&meta_key, &meta_bytes)?;
+                Ok(())
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("preview store task failed: {error}"))??;
+            Ok(())
+        }
+        .await;
+        match outcome {
+            Ok(()) => {
+                let _ = state.storage.delete(&keys.error);
+                tracing::info!(cache_key = %keys.cache_key, "live-preview bundle ready");
+            }
+            Err(error) => {
+                let message = format!("preparing preview: {error:#}");
+                tracing::error!(
+                    cache_key = %keys.cache_key,
+                    "preview bundle build failed: {error:#}"
+                );
+                if let Ok(bytes) = serde_json::to_vec(&serde_json::json!({ "error": message })) {
+                    let _ = state.storage.put_bytes(&keys.error, &bytes);
+                }
+            }
+        }
+        let _ = state.storage.delete(&keys.progress);
+    });
+}
+
+/// Starts (or joins) a background build for a score/recording pair.
+/// Returns the cached bundle (200) when ready, otherwise 202 while the
+/// build runs. Cold builds take minutes (OMR), so they never hold an
+/// HTTP request open: proxies time out long-lived POSTs, and a dropped
+/// connection must not discard shared work. Poll `GET` on the same path
+/// for progress and the finished bundle.
 async fn create_preview_bundle(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthContext>,
@@ -876,43 +1108,10 @@ async fn create_preview_bundle(
         &body.recording_asset_id,
     )
     .await?;
-
-    let bundle_key = format!("previews/{cache_key}/bundle.json");
-    let ink_key = format!("previews/{cache_key}/ink.png");
-    let line_key = format!("previews/{cache_key}/line.png");
-    if state.storage.exists(&bundle_key)
-        && state.storage.exists(&ink_key)
-        && state.storage.exists(&line_key)
-    {
-        if let Ok(path) = state.storage.read_path(&bundle_key) {
-            match tokio::fs::read(&path).await {
-                Ok(bytes) => match serde_json::from_slice::<PreviewBundle>(&bytes) {
-                    Ok(bundle) if bundle.version == preview::BUNDLE_VERSION => {
-                        // Serve the cached bytes verbatim: parsing then
-                        // re-serializing is slower and serde_json's default
-                        // float parser can shift a few f64s by one ulp.
-                        let mut response = Response::new(axum::body::Body::from(bytes));
-                        response.headers_mut().insert(
-                            header::CONTENT_TYPE,
-                            header::HeaderValue::from_static("application/json"),
-                        );
-                        attach_bundle_revision(&state, &bundle_key, &mut response).await;
-                        return Ok(response);
-                    }
-                    Ok(_) => {
-                        tracing::warn!("cached preview bundle version is stale; rebuilding");
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "cached preview bundle is unreadable; rebuilding");
-                    }
-                },
-                Err(error) => {
-                    tracing::warn!(%error, "cached preview bundle disappeared; rebuilding");
-                }
-            }
-        }
+    let keys = PreviewKeys::new(cache_key);
+    if let Some(response) = serve_cached_preview_bundle(&state, &keys).await {
+        return Ok(response);
     }
-
     let score_path = state
         .storage
         .read_path(&score.storage_key)
@@ -926,74 +1125,81 @@ async fn create_preview_bundle(
         "score_asset_id={}&recording_asset_id={}",
         body.score_asset_id, body.recording_asset_id
     );
-    let ink_url = format!("{mask_base}/ink?{query}");
-    let line_url = format!("{mask_base}/line?{query}");
-    let omer_cache_dir = state.config.omer_cache_dir.clone();
-
-    // The builder streams progress snapshots into storage as each OMR
-    // page starts/finishes; the browser polls `preview-progress` to
-    // draw its bar and ETA while this (long) POST is in flight.
-    tracing::info!(
-        score = %score.id,
-        recording = %recording.id,
-        project = %project.project_id,
-        "building live-preview bundle"
+    start_preview_build(
+        &state,
+        keys,
+        score_path,
+        recording_path,
+        format!("{mask_base}/ink?{query}"),
+        format!("{mask_base}/line?{query}"),
     );
-    let progress_key = format!("previews/{cache_key}/progress.json");
-    let reporter_key = progress_key.clone();
-    let progress_storage = state.storage.clone();
-    let mut report_progress = move |update: preview::PreviewProgress| {
-        if let Ok(bytes) = serde_json::to_vec(&update) {
-            let _ = progress_storage.put_bytes(&reporter_key, &bytes);
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "state": "building" })),
+    )
+        .into_response())
+}
+
+/// Poll endpoint for a preview build: 200 streams the cached bundle;
+/// 202 carries `{ state: "building", progress }` while it runs (and
+/// restarts one if the API restarted mid-build); a failed build returns
+/// 500 `{ error }`.
+async fn get_preview_bundle(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(project): Path<ProjectId>,
+    Query(query): Query<PreviewQuery>,
+) -> Result<Response, ApiError> {
+    ensure_project(&state, ctx.tenant_id(), &project.project_id).await?;
+    let (score, recording, cache_key) = resolve_preview_pair(
+        &state,
+        ctx.tenant_id(),
+        &project.project_id,
+        &query.score_asset_id,
+        &query.recording_asset_id,
+    )
+    .await?;
+    let keys = PreviewKeys::new(cache_key);
+    if let Some(response) = serve_cached_preview_bundle(&state, &keys).await {
+        return Ok(response);
+    }
+    if !state.preview_jobs.is_in_flight(&keys.cache_key) {
+        if let Some(message) = read_preview_error(&state, &keys.error).await {
+            return Err(ApiError::Internal(message));
         }
-    };
-
-    let built = tokio::task::spawn_blocking(move || {
-        preview::build_preview_bundle(
-            &score_path,
-            &recording_path,
-            &omer_cache_dir,
-            ink_url,
-            line_url,
-            &mut report_progress,
-        )
-    })
-    .await
-    .map_err(|error| ApiError::Internal(format!("preview task failed: {error}")))
-    .and_then(|built| {
-        built.map_err(|error| {
-            // The HTTP body carries this to the browser, but nothing
-            // else does — log it so server-side operators see the same
-            // failure the user just hit, with the full error chain.
-            tracing::error!("preview bundle build failed: {error:#}");
-            ApiError::Internal(format!("preparing preview: {error:#}"))
-        })
-    });
-
-    // Runs on both the success and error path: the poller stops as soon
-    // as the POST resolves, and a stale snapshot must not linger for a
-    // later re-request.
-    let _ = state.storage.delete(&progress_key);
-
-    let built = built?;
-
-    let bundle_bytes = serde_json::to_vec(&built.bundle)
-        .map_err(|error| ApiError::Internal(format!("serializing preview bundle: {error}")))?;
-    let revision_key = bundle_key.clone();
-    let storage = state.storage.clone();
-    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        storage.put_bytes(&ink_key, &built.ink_png)?;
-        storage.put_bytes(&line_key, &built.line_png)?;
-        storage.put_bytes(&bundle_key, &bundle_bytes)?;
-        Ok(())
-    })
-    .await
-    .map_err(|error| ApiError::Internal(format!("preview store task failed: {error}")))?
-    .map_err(|error| ApiError::Internal(format!("storing preview bundle: {error}")))?;
-
-    let mut response = Json(built.bundle).into_response();
-    attach_bundle_revision(&state, &revision_key, &mut response).await;
-    Ok(response)
+        // Re-check the cache before restarting: a build may have
+        // finished between the two checks above.
+        if let Some(response) = serve_cached_preview_bundle(&state, &keys).await {
+            return Ok(response);
+        }
+        let score_path = state
+            .storage
+            .read_path(&score.storage_key)
+            .map_err(|_| ApiError::NotFound)?;
+        let recording_path = state
+            .storage
+            .read_path(&recording.storage_key)
+            .map_err(|_| ApiError::NotFound)?;
+        let mask_base = format!("/api/projects/{}/preview-bundle/masks", project.project_id);
+        let query = format!(
+            "score_asset_id={}&recording_asset_id={}",
+            query.score_asset_id, query.recording_asset_id
+        );
+        start_preview_build(
+            &state,
+            keys.clone(),
+            score_path,
+            recording_path,
+            format!("{mask_base}/ink?{query}"),
+            format!("{mask_base}/line?{query}"),
+        );
+    }
+    let progress = read_preview_progress(&state, &keys.progress).await;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "state": "building", "progress": progress })),
+    )
+        .into_response())
 }
 
 /// The bundle's build identity: the stored `bundle.json`'s modification
@@ -1078,25 +1284,15 @@ async fn preview_mask(
         .storage
         .read_path(&key)
         .map_err(|_| ApiError::NotFound)?;
-    let bytes = tokio::fs::read(&path).await.map_err(internal)?;
-    let mut response = Response::new(axum::body::Body::from(bytes));
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("image/png"),
-    );
-    headers.insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("private, max-age=31536000, immutable"),
-    );
-    Ok(response)
+    // Stream instead of buffering the multi-MB mask per request.
+    stream_static_bytes(&path, "image/png", "private, max-age=31536000, immutable").await
 }
 
 /// The live progress of a running preview-bundle build, if one is
 /// running: the builder writes `previews/<key>/progress.json` on every
-/// OMR page event and this relays it, so the browser can poll while
-/// the (long) `POST preview-bundle` call is in flight. 404 when no
-/// build is running or its progress file is gone — both mean "no bar".
+/// OMR page event and this relays it. 404 when no build is running or
+/// its progress file is gone — both mean "no bar". (The newer
+/// `GET /preview-bundle` poll response embeds the same progress.)
 async fn preview_progress(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthContext>,
@@ -1113,16 +1309,10 @@ async fn preview_progress(
     )
     .await?;
     let key = format!("previews/{cache_key}/progress.json");
-    let path = state
-        .storage
-        .read_path(&key)
-        .map_err(|_| ApiError::NotFound)?;
-    let bytes = tokio::fs::read(&path)
+    read_preview_progress(&state, &key)
         .await
-        .map_err(|_| ApiError::NotFound)?;
-    serde_json::from_slice::<preview::PreviewProgress>(&bytes)
         .map(Json)
-        .map_err(|_| ApiError::NotFound)
+        .ok_or(ApiError::NotFound)
 }
 
 /// Validates both source assets belong to the project/tenant with the
@@ -1165,6 +1355,9 @@ async fn resolve_preview_pair(
 /// is a few hundred KB; this only stops an accidental multi-megabyte
 /// paste from filling the database/storage path.
 const MAX_SCREENSHOT_BASE64: usize = 32 * 1024 * 1024;
+/// Request-body cap for `POST /api/feedback` (base64 screenshot plus
+/// the rest of the report); every other JSON route keeps axum's 2 MB cap.
+const MAX_FEEDBACK_BODY_BYTES: usize = 48 * 1024 * 1024;
 const MAX_FEEDBACK_TEXT: usize = 40_000;
 const FEEDBACK_STATUSES: [&str; 5] = ["open", "reviewed", "planned", "declined", "fixed"];
 
@@ -1220,16 +1413,21 @@ async fn create_feedback(
         }
     }
 
-    if let Some(shot) = &report.screenshot {
-        if shot.mime != "image/png" {
-            return Err(ApiError::BadRequest("screenshots must be image/png".into()));
+    let screenshot_bytes = match &report.screenshot {
+        Some(shot) => {
+            if shot.mime != "image/png" {
+                return Err(ApiError::BadRequest("screenshots must be image/png".into()));
+            }
+            if shot.data_base64.len() > MAX_SCREENSHOT_BASE64 {
+                return Err(ApiError::BadRequest("screenshot is too large".into()));
+            }
+            Some(
+                shot.decode()
+                    .map_err(|error| ApiError::BadRequest(format!("screenshot: {error}")))?,
+            )
         }
-        if shot.data_base64.len() > MAX_SCREENSHOT_BASE64 {
-            return Err(ApiError::BadRequest("screenshot is too large".into()));
-        }
-        shot.decode()
-            .map_err(|error| ApiError::BadRequest(format!("screenshot: {error}")))?;
-    }
+        None => None,
+    };
 
     let id = uuid::Uuid::new_v4().to_string();
     report.id = id.clone();
@@ -1239,25 +1437,26 @@ async fn create_feedback(
     let base = format!("feedback/{id}");
     let report_key = format!("{base}/report.json");
     let markdown_key = format!("{base}/report.md");
-    state
-        .storage
-        .put_bytes(&report_key, &report_json)
-        .map_err(internal)?;
-    state
-        .storage
-        .put_bytes(&markdown_key, markdown.as_bytes())
-        .map_err(internal)?;
-    let screenshot_key = match &report.screenshot {
-        Some(shot) => {
-            let key = format!("{base}/screenshot.png");
-            let bytes = shot
-                .decode()
-                .map_err(|error| ApiError::BadRequest(format!("screenshot: {error}")))?;
-            state.storage.put_bytes(&key, &bytes).map_err(internal)?;
-            Some(key)
+    let screenshot_key = screenshot_bytes
+        .as_ref()
+        .map(|_| format!("{base}/screenshot.png"));
+    // Disk writes are small but synchronous; keep them off the async
+    // runtime's worker threads.
+    let storage = state.storage.clone();
+    let report_key_write = report_key.clone();
+    let markdown_key_write = markdown_key.clone();
+    let screenshot_key_write = screenshot_key.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        storage.put_bytes(&report_key_write, &report_json)?;
+        storage.put_bytes(&markdown_key_write, markdown.as_bytes())?;
+        if let (Some(key), Some(bytes)) = (screenshot_key_write, screenshot_bytes) {
+            storage.put_bytes(&key, &bytes)?;
         }
-        None => None,
-    };
+        Ok(())
+    })
+    .await
+    .map_err(|error| ApiError::Internal(format!("feedback store task: {error}")))?
+    .map_err(internal)?;
 
     let row = sqlx::query_as::<_, FeedbackRow>(
         "INSERT INTO feedback
@@ -1699,7 +1898,11 @@ async fn stream_file(
             .await
             .map_err(internal)?;
     }
-    let body = axum::body::Body::from_stream(ReaderStream::new(file.take(body_len)));
+    let reader = BufReader::with_capacity(256 * 1024, file);
+    let body = axum::body::Body::from_stream(ReaderStream::with_capacity(
+        reader.take(body_len),
+        64 * 1024,
+    ));
     let mut response = Response::new(body);
     *response.status_mut() = status;
 
@@ -1724,6 +1927,35 @@ async fn stream_file(
     let disposition = format!("{kind}; filename=\"{}\"", percent_encoded(display_name));
     if let Ok(value) = header::HeaderValue::from_str(&disposition) {
         headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    Ok(response)
+}
+
+/// Streams a stored file with an explicit content type and cache
+/// policy (used for preview masks and cached bundles, which can be
+/// tens of MB and should never be read into memory per request).
+async fn stream_static_bytes(
+    path: &std::path::Path,
+    content_type: &'static str,
+    cache_control: &'static str,
+) -> Result<Response, ApiError> {
+    let file = tokio::fs::File::open(path).await.map_err(internal)?;
+    let len = file.metadata().await.map_err(internal)?.len();
+    let reader = BufReader::with_capacity(256 * 1024, file);
+    let body =
+        axum::body::Body::from_stream(ReaderStream::with_capacity(reader.take(len), 64 * 1024));
+    let mut response = Response::new(body);
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(content_type),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static(cache_control),
+    );
+    if let Ok(value) = header::HeaderValue::from_str(&len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
     }
     Ok(response)
 }

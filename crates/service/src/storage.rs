@@ -47,11 +47,35 @@ impl LocalStorage {
 
 impl Storage for LocalStorage {
     fn put_bytes(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = self.path(key);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        let Some(parent) = path.parent() else {
+            fs::write(&path, bytes)?;
+            return Ok(());
+        };
+        fs::create_dir_all(parent)?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("blob");
+        // Write to a sibling temp file and rename into place so
+        // concurrent readers (progress polls, cached bundles) never see
+        // a half-written file.
+        let tmp = parent.join(format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&tmp, bytes)?;
+        if fs::rename(&tmp, &path).is_err() {
+            // Windows cannot rename over an existing file.
+            let _ = fs::remove_file(&path);
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&tmp);
+                fs::write(&path, bytes)?;
+            }
         }
-        fs::write(&path, bytes)?;
         Ok(())
     }
 

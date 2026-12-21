@@ -408,25 +408,7 @@ export interface PreviewBundle {
   sheet: SheetPreview;
 }
 
-/** Builds (or returns a cached) live-preview bundle: alignment timeline,
- * strip geometry, highlight sprites, and mask URLs. */
-export function requestPreviewBundle(
-  projectId: string,
-  scoreAssetId: string,
-  recordingAssetId: string,
-): Promise<PreviewBundle> {
-  return request<PreviewBundle>(`/api/projects/${projectId}/preview-bundle`, {
-    method: "POST",
-    headers: JSON_HEADERS,
-    body: JSON.stringify({
-      score_asset_id: scoreAssetId,
-      recording_asset_id: recordingAssetId,
-    }),
-  });
-}
-
-/** Live progress of a preview-bundle build, as published by the API
- * while the (long) `requestPreviewBundle` POST is in flight. */
+/** Live progress of a preview-bundle build. */
 export interface PreviewProgress {
   stage: "transcribing" | "aligning";
   /** 1-based page OMR is working on. */
@@ -437,6 +419,67 @@ export interface PreviewProgress {
   /** Rough seconds remaining, or null before the first page's OMR
    * finishes (no per-page average to extrapolate from yet). */
   eta_seconds: number | null;
+}
+
+/** Result of starting or polling a preview bundle: either the ready
+ * bundle (cached or freshly built) or a "building" snapshot with the
+ * latest server-side progress (null before the first page reports). */
+export type PreviewBundleStatus =
+  | { state: "ready"; bundle: PreviewBundle }
+  | { state: "building"; progress: PreviewProgress | null };
+
+async function readPreviewBundleResponse(res: Response): Promise<PreviewBundleStatus> {
+  if (res.status === 202) {
+    const body = (await res.json().catch(() => ({}))) as {
+      progress?: PreviewProgress | null;
+    };
+    return { state: "building", progress: body.progress ?? null };
+  }
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    try {
+      const body = await res.json();
+      if (typeof body?.error === "string") message = body.error;
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new Error(message);
+  }
+  return { state: "ready", bundle: (await res.json()) as PreviewBundle };
+}
+
+/** Starts a preview-bundle build or joins the one already running.
+ * Cold builds take minutes (OMR), so they run in the background: this
+ * resolves to "building" immediately (or "ready" on a cache hit); poll
+ * `pollPreviewBundle` until it resolves to "ready" or throws. */
+export async function startPreviewBundle(
+  projectId: string,
+  scoreAssetId: string,
+  recordingAssetId: string,
+): Promise<PreviewBundleStatus> {
+  const res = await fetch(`/api/projects/${projectId}/preview-bundle`, {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify({
+      score_asset_id: scoreAssetId,
+      recording_asset_id: recordingAssetId,
+    }),
+  });
+  return readPreviewBundleResponse(res);
+}
+
+/** Polls a preview-bundle build: 202 carries progress, 200 returns the
+ * ready bundle, and a failed build throws with the server's message. */
+export async function pollPreviewBundle(
+  projectId: string,
+  scoreAssetId: string,
+  recordingAssetId: string,
+): Promise<PreviewBundleStatus> {
+  const query = `score_asset_id=${encodeURIComponent(scoreAssetId)}&recording_asset_id=${encodeURIComponent(recordingAssetId)}`;
+  const res = await fetch(`/api/projects/${projectId}/preview-bundle?${query}`, {
+    cache: "no-store",
+  });
+  return readPreviewBundleResponse(res);
 }
 
 /** The loaded bundle's build identity (the server's `bundle.json`
@@ -454,24 +497,6 @@ export async function previewVersion(
       `/api/projects/${projectId}/preview-version?${query}`,
     );
     return body.revision || null;
-  } catch {
-    return null;
-  }
-}
-
-/** Polls the running preview-bundle build's progress. Returns null
- * when no build is running (404 — the normal case between builds);
- * transport hiccups also read as "no bar", since this side channel
- * must never distract from the POST that actually builds the bundle. */export async function previewProgress(
-  projectId: string,
-  scoreAssetId: string,
-  recordingAssetId: string,
-): Promise<PreviewProgress | null> {
-  const query = `score_asset_id=${encodeURIComponent(scoreAssetId)}&recording_asset_id=${encodeURIComponent(recordingAssetId)}`;
-  try {
-    return await request<PreviewProgress>(
-      `/api/projects/${projectId}/preview-progress?${query}`,
-    );
   } catch {
     return null;
   }

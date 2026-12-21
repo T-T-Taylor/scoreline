@@ -9,19 +9,49 @@
 //! job's [`CancelToken`], and `run_job` stops at its next phase
 //! boundary (matching the documented semantics: a compose already in
 //! flight finishes; nothing after it starts).
+//!
+//! Liveness is lease-based: while a job runs, its drainer heartbeats
+//! `renders.claimed_at` every second; [`requeue_stale`] re-queues (or,
+//! for `cancelling`, finalizes as cancelled) only renders whose claim
+//! is older than the lease. That makes multiple worker processes and
+//! in-process concurrency safe: a starting worker can no longer steal
+//! a live peer's job, and a crashed worker's job recovers after the
+//! lease expires.
 
 use std::time::Duration;
 
 use sqlx::PgPool;
 
-use scoreline_core::{
-    Color, CropKeyframe, FallingStyle, Rect, StyleType, Theme, TimeoutTextStyle,
-};
+use scoreline_core::{Color, CropKeyframe, FallingStyle, Rect, StyleType, Theme, TimeoutTextStyle};
 use scoreline_export::{run_job, CancelToken, ExportError, ExportJob, Progress};
 use scoreline_pdf_input::{default_omr_backend, TranscribeOptions};
 
-use crate::models::{Render, STATUS_CANCELLING, STATUS_QUEUED, STATUS_RUNNING};
+use crate::models::{Render, STATUS_CANCELLED, STATUS_CANCELLING, STATUS_QUEUED, STATUS_RUNNING};
 use crate::AppState;
+
+/// Re-queues renders whose worker stopped heartbeating: `running`
+/// renders older than `lease_secs` go back to `queued`; `cancelling`
+/// ones are finalized as `cancelled` (the worker that would have
+/// stopped them is gone). Returns how many rows were recovered.
+pub async fn requeue_stale(db: &PgPool, lease_secs: u64) -> anyhow::Result<u64> {
+    let result = sqlx::query(
+        "UPDATE renders
+            SET status = CASE WHEN status = $2 THEN $3 ELSE $4 END,
+                claimed_at = NULL,
+                worker_id = NULL,
+                updated_at = now()
+          WHERE status IN ($5, $2)
+            AND (claimed_at IS NULL OR claimed_at < now() - make_interval(secs => $1))",
+    )
+    .bind(lease_secs as f64)
+    .bind(STATUS_CANCELLING)
+    .bind(STATUS_CANCELLED)
+    .bind(STATUS_QUEUED)
+    .bind(STATUS_RUNNING)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected())
+}
 
 /// Claims the oldest queued render atomically and returns it, or `None`
 /// when the queue is empty.
@@ -48,8 +78,16 @@ pub async fn claim_next(db: &PgPool, worker_id: &str) -> anyhow::Result<Option<R
 
 /// Runs one claimed render to a terminal status. Errors here are
 /// logged by the caller; the render row itself is marked failed.
-pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<()> {
+/// `worker_id` must be the id the render was claimed with: progress,
+/// heartbeat, and terminal updates are all guarded by it so a render
+/// reclaimed by another worker can never be clobbered.
+pub async fn process_render(
+    app: &AppState,
+    render: &Render,
+    worker_id: &str,
+) -> anyhow::Result<()> {
     let rid = render.id.clone();
+    let worker_id = worker_id.to_string();
 
     // Resolve the two inputs to local paths (local storage is already
     // on the shared volume; extensions preserved from upload).
@@ -73,8 +111,9 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
     let theme = parse_optional::<Theme>(render.theme_json.as_deref())?;
     let band = parse_optional::<Rect>(render.band_json.as_deref())?;
     let crop = parse_optional::<Rect>(render.crop_json.as_deref())?;
-    let crop_keyframes = parse_optional::<Vec<CropKeyframe>>(render.crop_keyframes_json.as_deref())?
-        .unwrap_or_default();
+    let crop_keyframes =
+        parse_optional::<Vec<CropKeyframe>>(render.crop_keyframes_json.as_deref())?
+            .unwrap_or_default();
     let output_size = match (render.output_width, render.output_height) {
         (Some(width), Some(height)) if width >= 2 && height >= 2 => {
             Some((width as u32, height as u32))
@@ -127,55 +166,98 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
         output_size,
         crop,
         crop_keyframes,
-        falling_style: FallingStyle::parse(&render.falling_style)
-            .unwrap_or(FallingStyle::Classic),
+        falling_style: FallingStyle::parse(&render.falling_style).unwrap_or(FallingStyle::Classic),
         background: background_path,
         timeout_sec: render.timeout_sec.map(|seconds| seconds as f32),
         timeout_text: render.timeout_text.clone().unwrap_or_default(),
         timeout_text_scale: render.timeout_text_scale as f32,
         timeout_text_style: TimeoutTextStyle::parse(&render.timeout_text_style)
             .unwrap_or(TimeoutTextStyle::Bold),
-        timeout_text_color: Color::from_hex(&render.timeout_text_color)
-            .unwrap_or(Color::WHITE),
+        timeout_text_color: Color::from_hex(&render.timeout_text_color).unwrap_or(Color::WHITE),
         timeout_text_x: render.timeout_text_x as f32,
         timeout_text_y: render.timeout_text_y as f32,
     };
 
-    // Stream progress events into a drainer task that persists them and
-    // watches for cancels. UnboundedSender::send is sync, so the
-    // blocking run_job thread can emit from inside its callback.
+    // Persist progress events and watch for cancels. Each tick also
+    // heartbeats `claimed_at` (the job lease) and checks cancellation,
+    // so a cancel lands during a long phase that emits no events and a
+    // live job is never mistaken for a dead one. UnboundedSender::send
+    // is sync, so the blocking run_job thread can emit from inside its
+    // callback.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Progress>();
     let cancel = CancelToken::default();
     let drainer = {
         let db = app.db.clone();
         let rid = rid.clone();
         let cancel = cancel.clone();
+        let worker_id = worker_id.clone();
         tokio::spawn(async move {
-            while let Some(event) = rx.recv().await {
-                let status: Option<String> =
-                    sqlx::query_scalar("SELECT status FROM renders WHERE id = $1")
-                        .bind(&rid)
-                        .fetch_optional(&db)
-                        .await
-                        .ok()
-                        .flatten();
-                if status.as_deref() == Some(STATUS_CANCELLING) {
-                    cancel.cancel();
-                }
-                let payload = serde_json::to_string(&event).unwrap_or_default();
-                let _ =
-                    sqlx::query("INSERT INTO render_events (render_id, payload) VALUES ($1, $2)")
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // consume the immediate first tick
+            loop {
+                tokio::select! {
+                    event = rx.recv() => {
+                        let Some(event) = event else { break };
+                        let status: Option<String> =
+                            sqlx::query_scalar("SELECT status FROM renders WHERE id = $1")
+                                .bind(&rid)
+                                .fetch_optional(&db)
+                                .await
+                                .ok()
+                                .flatten();
+                        if status.as_deref() == Some(STATUS_CANCELLING) {
+                            cancel.cancel();
+                        }
+                        let payload = serde_json::to_string(&event).unwrap_or_default();
+                        let _ = sqlx::query(
+                            "INSERT INTO render_events (render_id, payload) VALUES ($1, $2)",
+                        )
                         .bind(&rid)
                         .bind(&payload)
                         .execute(&db)
                         .await;
-                let _ = sqlx::query(
-                    "UPDATE renders SET progress_json = $2, updated_at = now() WHERE id = $1",
-                )
-                .bind(&rid)
-                .bind(&payload)
-                .execute(&db)
-                .await;
+                        let _ = sqlx::query(
+                            "UPDATE renders SET progress_json = $2, updated_at = now() \
+                             WHERE id = $1 AND worker_id = $3",
+                        )
+                        .bind(&rid)
+                        .bind(&payload)
+                        .bind(&worker_id)
+                        .execute(&db)
+                        .await;
+                    }
+                    _ = ticker.tick() => {
+                        let heartbeat = sqlx::query_scalar::<_, String>(
+                            "UPDATE renders SET claimed_at = now() \
+                              WHERE id = $1 AND worker_id = $2 AND status = $3 \
+                              RETURNING status",
+                        )
+                        .bind(&rid)
+                        .bind(&worker_id)
+                        .bind(STATUS_RUNNING)
+                        .fetch_optional(&db)
+                        .await;
+                        if let Ok(None) = heartbeat {
+                            // Not running under our claim anymore: either
+                            // a cancel was requested, or the row was
+                            // reclaimed/deleted/finalized elsewhere and
+                            // this run must stop duplicating work.
+                            match sqlx::query_scalar::<_, String>(
+                                "SELECT status FROM renders WHERE id = $1",
+                            )
+                            .bind(&rid)
+                            .fetch_optional(&db)
+                            .await
+                            {
+                                Ok(Some(status)) if status == STATUS_CANCELLING => cancel.cancel(),
+                                Ok(Some(status)) if status == STATUS_RUNNING => {}
+                                Ok(_) => cancel.cancel(),
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                }
             }
         })
     };
@@ -194,39 +276,48 @@ pub async fn process_render(app: &AppState, render: &Render) -> anyhow::Result<(
 
     match result {
         Ok(Ok(_stats)) => {
-            app.storage.put_file(&output_tmp, &output_key)?;
+            let storage = app.storage.clone();
+            let tmp = output_tmp.clone();
+            let key = output_key.clone();
+            tokio::task::spawn_blocking(move || storage.put_file(&tmp, &key))
+                .await
+                .map_err(|error| anyhow::anyhow!("store output task failed: {error}"))??;
             sqlx::query(
                 "UPDATE renders SET status = 'completed', result_key = $2, error = NULL, \
-                 updated_at = now() WHERE id = $1",
+                 updated_at = now() WHERE id = $1 AND worker_id = $3",
             )
             .bind(&rid)
             .bind(&output_key)
+            .bind(&worker_id)
             .execute(&app.db)
             .await?;
         }
         Ok(Err(ExportError::Cancelled)) => {
-            let _ = std::fs::remove_file(&output_tmp);
+            let _ = tokio::fs::remove_file(&output_tmp).await;
             sqlx::query(
-                "UPDATE renders SET status = 'cancelled', updated_at = now() WHERE id = $1",
+                "UPDATE renders SET status = 'cancelled', updated_at = now() \
+                 WHERE id = $1 AND worker_id = $2",
             )
             .bind(&rid)
+            .bind(&worker_id)
             .execute(&app.db)
             .await?;
         }
         Ok(Err(error)) => {
-            let _ = std::fs::remove_file(&output_tmp);
+            let _ = tokio::fs::remove_file(&output_tmp).await;
             sqlx::query(
                 "UPDATE renders SET status = 'failed', error = $2, updated_at = now() \
-                 WHERE id = $1",
+                 WHERE id = $1 AND worker_id = $3",
             )
             .bind(&rid)
             .bind(error.to_string())
+            .bind(&worker_id)
             .execute(&app.db)
             .await?;
         }
         Err(error) => {
             // Panicked or aborted inside the blocking thread.
-            let _ = std::fs::remove_file(&output_tmp);
+            let _ = tokio::fs::remove_file(&output_tmp).await;
             anyhow::bail!("render thread failed: {error}");
         }
     }

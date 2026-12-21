@@ -299,16 +299,49 @@ pub fn pdf_to_notes(
 ) -> Result<Vec<NoteEvent>, PdfInputError> {
     let pdf_path = pdf_path.as_ref();
 
-    let scratch = std::env::temp_dir().join(format!("scoreline-omr-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch).map_err(|error| {
-        PdfInputError::OmerUnavailable(format!("can't create scratch dir: {error}"))
-    })?;
+    let scratch = ScratchDir::new()?;
 
-    let result = transcribe_with_scratch(pdf_path, options, &scratch, false, &mut |_| {});
-
-    // Best-effort cleanup; leftover temp files are harmless.
-    let _ = std::fs::remove_dir_all(&scratch);
+    let result = transcribe_with_scratch(pdf_path, options, scratch.path(), false, &mut |_| {});
     result.map(|variants| variants.expanded.notes)
+}
+
+/// A unique per-run OMR scratch directory, removed on drop (including
+/// early errors and panics). It must never be shared by concurrent
+/// transcriptions: the API builds preview bundles on blocking threads
+/// within one process, and both `render_pages` and the OMR backends use
+/// fixed file names inside it (`page-1.png`, `audiveris-page-1/`, …).
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new() -> Result<Self, PdfInputError> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "scoreline-omr-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            unique
+        ));
+        std::fs::create_dir_all(&path).map_err(|error| {
+            PdfInputError::OmerUnavailable(format!("can't create scratch dir: {error}"))
+        })?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        // Best-effort cleanup; leftover temp files are harmless.
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Like [`pdf_to_notes`], but keeps everything: the page images the
@@ -341,15 +374,9 @@ pub fn transcribe_score_variants_with_progress(
 ) -> Result<ScoreVariants, PdfInputError> {
     let pdf_path = pdf_path.as_ref();
 
-    let scratch = std::env::temp_dir().join(format!("scoreline-omr-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch).map_err(|error| {
-        PdfInputError::OmerUnavailable(format!("can't create scratch dir: {error}"))
-    })?;
+    let scratch = ScratchDir::new()?;
 
-    let result = transcribe_with_scratch(pdf_path, options, &scratch, true, on_page);
-
-    let _ = std::fs::remove_dir_all(&scratch);
-    result
+    transcribe_with_scratch(pdf_path, options, scratch.path(), true, on_page)
 }
 
 /// [`transcribe_score_variants_with_progress`] without a progress hook.
@@ -856,20 +883,45 @@ pub fn cache_key_for(pdf_path: &Path, dpi: u32, omr: &OmrBackend) -> String {
     format!("{hash:016x}")
 }
 
-/// The cached MusicXML for `page`, when present.
+/// The cached MusicXML for `page`, when present and non-empty. (Writers
+/// install cache entries with an atomic rename, so an empty or partial
+/// file means a corrupt leftover and is treated as a miss.)
 fn cached_xml(cache_dir: &Path, page: usize) -> Option<PathBuf> {
     let path = cache_dir.join(format!("page-{:03}.xml", page + 1));
-    path.is_file().then_some(path)
+    let complete = std::fs::metadata(&path)
+        .map(|meta| meta.is_file() && meta.len() > 0)
+        .unwrap_or(false);
+    complete.then_some(path)
 }
 
-/// Copies oemer's result into the cache. Best-effort: a cache that can't
-/// be written costs a re-transcription next run, nothing worse.
+/// Copies an OMR result into the cache atomically (temp file + rename)
+/// so concurrent transcriptions of the same score never read a
+/// half-written page. Best-effort: a cache that can't be written costs
+/// a re-transcription next run, nothing worse.
 fn store_xml(cache_dir: &Path, page: usize, xml_path: &Path) {
-    if std::fs::create_dir_all(cache_dir).is_ok() {
-        let _ = std::fs::copy(
-            xml_path,
-            cache_dir.join(format!("page-{:03}.xml", page + 1)),
-        );
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let final_path = cache_dir.join(format!("page-{:03}.xml", page + 1));
+    let tmp_path = cache_dir.join(format!(
+        ".page-{:03}.{}.{}.tmp",
+        page + 1,
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    if std::fs::copy(xml_path, &tmp_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    if std::fs::rename(&tmp_path, &final_path).is_err() {
+        // Windows cannot rename over an existing file; drop the old
+        // entry and retry. (Unix replaces atomically on the first try.)
+        let _ = std::fs::remove_file(&final_path);
+        if std::fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
     }
 }
 
@@ -913,6 +965,59 @@ mod tests {
 
         let _ = std::fs::remove_file(&pdf);
         let _ = std::fs::remove_file(&other);
+    }
+
+    #[test]
+    fn scratch_dirs_are_unique_and_removed_on_drop() {
+        let a = ScratchDir::new().expect("scratch a");
+        let b = ScratchDir::new().expect("scratch b");
+        assert_ne!(a.path(), b.path(), "concurrent runs must not share scratch");
+        let path_a = a.path().to_path_buf();
+        let path_b = b.path().to_path_buf();
+        drop(a);
+        drop(b);
+        assert!(!path_a.exists(), "scratch is cleaned up on drop");
+        assert!(!path_b.exists(), "scratch is cleaned up on drop");
+    }
+
+    #[test]
+    fn omr_cache_round_trips_atomically_and_ignores_empty_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "scoreline-omr-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache = dir.join("cache");
+        let source = dir.join("result.xml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&source, b"<score-partwise/>").unwrap();
+
+        assert!(cached_xml(&cache, 0).is_none());
+        store_xml(&cache, 0, &source);
+        let hit = cached_xml(&cache, 0).expect("stored page is a cache hit");
+        assert_eq!(std::fs::read(&hit).unwrap(), b"<score-partwise/>");
+
+        // Rewriting replaces the entry without leaving temp files behind.
+        std::fs::write(&source, b"<score-partwise version=\"4.0\"/>").unwrap();
+        store_xml(&cache, 0, &source);
+        assert_eq!(
+            std::fs::read(cached_xml(&cache, 0).unwrap()).unwrap(),
+            b"<score-partwise version=\"4.0\"/>"
+        );
+        let names: Vec<String> = std::fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(names, vec!["page-001.xml".to_string()]);
+
+        // A zero-byte leftover from an older writer is a miss, not a hit.
+        std::fs::write(cache.join("page-002.xml"), b"").unwrap();
+        assert!(cached_xml(&cache, 1).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
     fn empty_score_with_pages(images: Vec<Option<PageImage>>) -> TranscribedScore {
         TranscribedScore {
