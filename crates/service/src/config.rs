@@ -48,6 +48,11 @@ pub struct Config {
     /// in the signed-in user's name/email). Refresh tokens are issued
     /// automatically by GHL — there is no `offline_access` scope.
     pub ghl_scope: String,
+    /// Optional GHL app version id (`version_id`) pinned on the authorize
+    /// URL. When unset, GHL's chooselocation page picks the app's live
+    /// version. Copy it from the portal's Install Link if the app has
+    /// multiple/no live versions.
+    pub ghl_version_id: Option<String>,
     /// Where the browser lands after a successful GHL login. Dev
     /// default is the Vite dev server; production is the app's origin.
     pub app_url: String,
@@ -125,6 +130,9 @@ impl Config {
             ),
             ghl_api_base: env_or("GHL_API_BASE", "https://services.leadconnectorhq.com"),
             ghl_scope: env_or("GHL_SCOPE", "locations.readonly"),
+            ghl_version_id: std::env::var("GHL_VERSION_ID")
+                .ok()
+                .filter(|value| !value.is_empty()),
             app_url: env_or("SCORELINE_APP_URL", "http://localhost:5173"),
             cookie_secure,
             static_dir: std::env::var("SCORELINE_STATIC_DIR")

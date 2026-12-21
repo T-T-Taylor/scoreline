@@ -64,7 +64,8 @@ sheet-band loops are many times slower in a debug build:
 | `GHL_AUTHORIZE_URL` | `https://marketplace.gohighlevel.com` | chooselocation base (use `marketplace.leadconnectorhq.com` for white-label) |
 | `GHL_TOKEN_URL` | `https://services.leadconnectorhq.com/oauth/token` | |
 | `GHL_API_BASE` | `https://services.leadconnectorhq.com` | `GET /locations/{id}` and `GET /users/{id}` |
-| `GHL_SCOPE` | `locations.readonly` | add `users.readonly` for real user names/emails (also enable it on the app) |
+| `GHL_SCOPE` | `locations.readonly` | must be enabled on the app's live version; add `users.readonly` for real user names/emails |
+| `GHL_VERSION_ID` | — | optional `version_id` pin for the authorize URL (from the portal Install Link) |
 | `SCORELINE_PDFIUM_LIB` | — | path to `libpdfium.so` (pipeline) |
 
 Health reports the auth posture:

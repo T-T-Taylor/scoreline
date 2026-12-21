@@ -211,6 +211,7 @@ pub async fn login(State(state): State<AppState>) -> Result<Response, ApiError> 
         &config.ghl_redirect_uri,
         &config.ghl_scope,
         &state_token,
+        config.ghl_version_id.as_deref(),
     )?;
 
     let mut response = Json(json!({ "url": url.as_str() })).into_response();
@@ -227,17 +228,24 @@ fn build_authorize_url(
     redirect_uri: &str,
     scope: &str,
     state: &str,
+    version_id: Option<&str>,
 ) -> Result<Url, ApiError> {
     let base = marketplace_base.trim_end_matches('/');
     let mut url = Url::parse(&format!("{base}/v2/oauth/chooselocation"))
         .map_err(|error| ApiError::Internal(format!("bad GHL_AUTHORIZE_URL: {error}")))?;
-    url.query_pairs_mut()
-        .append_pair("response_type", "code")
-        .append_pair("client_id", client_id)
-        .append_pair("redirect_uri", redirect_uri)
-        .append_pair("scope", scope)
-        .append_pair("state", state)
-        .append_pair("loginWindowOpenMode", "self");
+    {
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("response_type", "code")
+            .append_pair("client_id", client_id)
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("scope", scope)
+            .append_pair("state", state)
+            .append_pair("loginWindowOpenMode", "self");
+        if let Some(version_id) = version_id.map(str::trim).filter(|value| !value.is_empty()) {
+            query.append_pair("version_id", version_id);
+        }
+    }
     Ok(url)
 }
 
@@ -901,6 +909,7 @@ mod tests {
             "http://localhost:8080/api/auth/callback/scoreline",
             "locations.readonly",
             "state-xyz",
+            None,
         )
         .expect("url");
         assert_eq!(url.host_str(), Some("marketplace.gohighlevel.com"));
@@ -926,6 +935,23 @@ mod tests {
         assert_eq!(
             params.get("loginWindowOpenMode").map(String::as_str),
             Some("self")
+        );
+        assert_eq!(params.get("version_id"), None);
+
+        let pinned = build_authorize_url(
+            "https://marketplace.gohighlevel.com",
+            "client-123",
+            "http://localhost:8080/api/auth/callback/scoreline",
+            "locations.readonly",
+            "state-xyz",
+            Some("version-42"),
+        )
+        .expect("url");
+        let pinned_params: std::collections::HashMap<_, _> =
+            pinned.query_pairs().into_owned().collect();
+        assert_eq!(
+            pinned_params.get("version_id").map(String::as_str),
+            Some("version-42")
         );
     }
 
