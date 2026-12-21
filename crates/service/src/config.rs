@@ -88,6 +88,34 @@ pub struct Config {
     /// older than this. Lets render workers scale out and recover
     /// crashed peers without stealing live jobs.
     pub render_lease_secs: u64,
+    /// How many non-terminal renders one tenant may have queued/running
+    /// at once. Stops one workspace from filling the global render queue.
+    pub max_active_renders_per_tenant: usize,
+    /// How many unfinished chunked-upload sessions one tenant may keep
+    /// open at once (abandoned sessions expire after
+    /// `upload_retention_hours`).
+    pub max_active_uploads_per_tenant: usize,
+    /// Per-tenant budget for mutating API actions (project/upload/render/
+    /// feedback creation) in one minute; 0 disables the limiter. Chunk
+    /// PUTs are not rate-limited (they are bounded by the upload quota).
+    pub mutation_rate_per_minute: u32,
+    /// Abandoned uploads, crashed-render temp files, stale OMR scratch
+    /// dirs and stale preview progress/error markers older than this are
+    /// cleaned up hourly.
+    pub upload_retention_hours: u64,
+    /// Delete completed render outputs older than this many days; 0
+    /// keeps them forever (default).
+    pub output_retention_days: u64,
+    /// Delete cached preview bundles (and masks) untouched for this many
+    /// days; 0 keeps them forever (default).
+    pub preview_retention_days: u64,
+    /// Video encoder choice: `auto` (h264_nvenc when it opens, otherwise
+    /// libx264), `libx264`, or `h264_nvenc`.
+    pub video_encoder: String,
+    /// Thread cap for a single encode (libx264); `None` lets the encoder
+    /// pick. Defaults to `cores / worker_concurrency` when concurrency > 1
+    /// so concurrent x264 encodes don't oversubscribe the CPU.
+    pub encode_threads: Option<u32>,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -138,6 +166,33 @@ impl Config {
                 );
             }
         }
+        let worker_concurrency: usize =
+            env_clamped("SCORELINE_WORKER_CONCURRENCY", 1, 1, 32);
+        let encode_threads = match std::env::var("SCORELINE_ENCODE_THREADS") {
+            Ok(raw) => raw.trim().parse::<u32>().ok().and_then(|threads| {
+                if threads == 0 {
+                    None
+                } else {
+                    Some(threads.clamp(1, 64))
+                }
+            }),
+            Err(_) if worker_concurrency > 1 => {
+                let cores = std::thread::available_parallelism()
+                    .map(|cores| cores.get())
+                    .unwrap_or(4);
+                Some((cores / worker_concurrency).clamp(2, 8) as u32)
+            }
+            Err(_) => None,
+        };
+        let video_encoder = match env_or("SCORELINE_VIDEO_ENCODER", "auto")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "libx264" => "libx264".to_string(),
+            "h264_nvenc" | "nvenc" => "h264_nvenc".to_string(),
+            _ => "auto".to_string(),
+        };
         Config {
             database_url: env_or(
                 "SCORELINE_DATABASE_URL",
@@ -180,8 +235,41 @@ impl Config {
                 .map(PathBuf::from),
             db_max_connections: env_clamped("SCORELINE_DB_MAX_CONNECTIONS", 10, 1, 100),
             preview_concurrency: env_clamped("SCORELINE_PREVIEW_CONCURRENCY", 2, 1, 16),
-            worker_concurrency: env_clamped("SCORELINE_WORKER_CONCURRENCY", 1, 1, 32),
+            worker_concurrency,
             render_lease_secs: env_clamped("SCORELINE_RENDER_LEASE_SECS", 120, 30, 3600),
+            max_active_renders_per_tenant: env_clamped(
+                "SCORELINE_MAX_ACTIVE_RENDERS_PER_TENANT",
+                20,
+                1,
+                1000,
+            ),
+            max_active_uploads_per_tenant: env_clamped(
+                "SCORELINE_MAX_ACTIVE_UPLOADS",
+                8,
+                1,
+                100,
+            ),
+            mutation_rate_per_minute: env_clamped(
+                "SCORELINE_MUTATION_RATE_PER_MINUTE",
+                120,
+                0,
+                100_000,
+            ),
+            upload_retention_hours: env_clamped(
+                "SCORELINE_UPLOAD_RETENTION_HOURS",
+                24,
+                1,
+                720,
+            ),
+            output_retention_days: env_clamped("SCORELINE_OUTPUT_RETENTION_DAYS", 0, 0, 3650),
+            preview_retention_days: env_clamped(
+                "SCORELINE_PREVIEW_RETENTION_DAYS",
+                0,
+                0,
+                3650,
+            ),
+            video_encoder,
+            encode_threads,
         }
     }
 }
@@ -205,12 +293,21 @@ mod tests {
 
     #[test]
     fn capacity_knobs_parse_clamp_and_default() {
-        for key in [
+        let keys = [
             "SCORELINE_DB_MAX_CONNECTIONS",
             "SCORELINE_PREVIEW_CONCURRENCY",
             "SCORELINE_WORKER_CONCURRENCY",
             "SCORELINE_RENDER_LEASE_SECS",
-        ] {
+            "SCORELINE_MAX_ACTIVE_RENDERS_PER_TENANT",
+            "SCORELINE_MAX_ACTIVE_UPLOADS",
+            "SCORELINE_MUTATION_RATE_PER_MINUTE",
+            "SCORELINE_UPLOAD_RETENTION_HOURS",
+            "SCORELINE_OUTPUT_RETENTION_DAYS",
+            "SCORELINE_PREVIEW_RETENTION_DAYS",
+            "SCORELINE_VIDEO_ENCODER",
+            "SCORELINE_ENCODE_THREADS",
+        ];
+        for key in keys {
             std::env::remove_var(key);
         }
         let defaults = Config::from_env();
@@ -218,6 +315,14 @@ mod tests {
         assert_eq!(defaults.preview_concurrency, 2);
         assert_eq!(defaults.worker_concurrency, 1);
         assert_eq!(defaults.render_lease_secs, 120);
+        assert_eq!(defaults.max_active_renders_per_tenant, 20);
+        assert_eq!(defaults.max_active_uploads_per_tenant, 8);
+        assert_eq!(defaults.mutation_rate_per_minute, 120);
+        assert_eq!(defaults.upload_retention_hours, 24);
+        assert_eq!(defaults.output_retention_days, 0);
+        assert_eq!(defaults.preview_retention_days, 0);
+        assert_eq!(defaults.video_encoder, "auto");
+        assert_eq!(defaults.encode_threads, None);
 
         std::env::set_var("SCORELINE_DB_MAX_CONNECTIONS", "24");
         std::env::set_var("SCORELINE_PREVIEW_CONCURRENCY", "3");
@@ -240,12 +345,26 @@ mod tests {
         assert_eq!(clamped.db_max_connections, 10);
         assert_eq!(clamped.render_lease_secs, 30);
 
-        for key in [
-            "SCORELINE_DB_MAX_CONNECTIONS",
-            "SCORELINE_PREVIEW_CONCURRENCY",
-            "SCORELINE_WORKER_CONCURRENCY",
-            "SCORELINE_RENDER_LEASE_SECS",
-        ] {
+        std::env::remove_var("SCORELINE_WORKER_CONCURRENCY");
+        std::env::remove_var("SCORELINE_ENCODE_THREADS");
+        std::env::set_var("SCORELINE_VIDEO_ENCODER", "NVENC");
+        std::env::set_var("SCORELINE_OUTPUT_RETENTION_DAYS", "30");
+        std::env::set_var("SCORELINE_ENCODE_THREADS", "4");
+        let knobs = Config::from_env();
+        assert_eq!(knobs.video_encoder, "h264_nvenc");
+        assert_eq!(knobs.output_retention_days, 30);
+        assert_eq!(knobs.encode_threads, Some(4));
+
+        // Zero means automatic thread choice; 3 workers on this host derive
+        // a bounded per-encode cap instead of x264's many threads each.
+        std::env::set_var("SCORELINE_ENCODE_THREADS", "0");
+        assert_eq!(Config::from_env().encode_threads, None);
+        std::env::remove_var("SCORELINE_ENCODE_THREADS");
+        std::env::set_var("SCORELINE_WORKER_CONCURRENCY", "3");
+        let derived = Config::from_env().encode_threads.expect("derived thread cap");
+        assert!((2..=8).contains(&derived));
+
+        for key in keys {
             std::env::remove_var(key);
         }
     }

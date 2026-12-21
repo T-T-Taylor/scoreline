@@ -135,6 +135,53 @@ const SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS projects_tenant_idx ON projects (tenant_id, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS assets_project_idx ON assets (project_id, tenant_id, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS renders_project_idx ON renders (project_id, tenant_id, created_at DESC)",
+    // Chunked/resumable upload sessions: the client appends byte ranges to
+    // a scratch file, then finalizes into an assets row. Completed rows keep
+    // their asset_id so a retried complete request is idempotent.
+    "CREATE TABLE IF NOT EXISTS uploads (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        extension TEXT NOT NULL DEFAULT '',
+        size_bytes BIGINT NOT NULL,
+        received_bytes BIGINT NOT NULL DEFAULT 0,
+        asset_id TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )",
+    "CREATE INDEX IF NOT EXISTS uploads_tenant_idx ON uploads (tenant_id, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS uploads_project_idx ON uploads (project_id, updated_at DESC)",
+    // Cross-process live-preview build leases: only the holder builds a
+    // pair; other API replicas report "building". Expired leases are
+    // reclaimed automatically, so a crashed API never wedges a pair.
+    "CREATE TABLE IF NOT EXISTS preview_leases (
+        cache_key TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        expires_at TIMESTAMPTZ NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )",
+    // Render change notifications for SSE: triggers publish the render id on
+    // one channel; the API's single PgListener fans out to watchers.
+    "CREATE OR REPLACE FUNCTION scoreline_notify_render() RETURNS trigger AS $$
+     DECLARE rid TEXT;
+     BEGIN
+       IF TG_TABLE_NAME = 'renders' THEN
+         rid := NEW.id;
+       ELSE
+         rid := NEW.render_id;
+       END IF;
+       PERFORM pg_notify('scoreline_renders', rid);
+       RETURN NEW;
+     END;
+     $$ LANGUAGE plpgsql",
+    "CREATE OR REPLACE TRIGGER renders_notify
+        AFTER INSERT OR UPDATE OF status, progress_json ON renders
+        FOR EACH ROW EXECUTE FUNCTION scoreline_notify_render()",
+    "CREATE OR REPLACE TRIGGER render_events_notify
+        AFTER INSERT ON render_events
+        FOR EACH ROW EXECUTE FUNCTION scoreline_notify_render()",
 ];
 
 /// Connects and ensures the schema exists, seeding the Phase-1 tenant.

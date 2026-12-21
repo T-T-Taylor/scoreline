@@ -316,6 +316,78 @@ impl Drop for PreviewClaim {
     }
 }
 
+/// How long a preview build lease lives without a heartbeat. The build
+/// refreshes it every 10 s; a crashed API's lease expires within this
+/// window and another replica (or a restarted process) can take over.
+pub const PREVIEW_LEASE_SECS: u64 = 45;
+
+/// Claims the cross-process build lease for `cache_key`. Returns `true`
+/// when this process inserted a fresh lease or took over an expired one,
+/// `false` when another live API replica is already building the pair.
+pub async fn try_acquire_lease(
+    db: &sqlx::PgPool,
+    cache_key: &str,
+    owner: &str,
+) -> anyhow::Result<bool> {
+    let claimed: Option<String> = sqlx::query_scalar(
+        "INSERT INTO preview_leases (cache_key, owner, expires_at)
+         VALUES ($1, $2, now() + make_interval(secs => $3))
+         ON CONFLICT (cache_key) DO UPDATE
+           SET owner = EXCLUDED.owner,
+               expires_at = EXCLUDED.expires_at,
+               created_at = now()
+         WHERE preview_leases.expires_at < now()
+         RETURNING cache_key",
+    )
+    .bind(cache_key)
+    .bind(owner)
+    .bind(PREVIEW_LEASE_SECS as f64)
+    .fetch_optional(db)
+    .await?;
+    Ok(claimed.is_some())
+}
+
+/// Extends a lease this process still owns (no-op if lost).
+pub async fn refresh_lease(
+    db: &sqlx::PgPool,
+    cache_key: &str,
+    owner: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE preview_leases
+            SET expires_at = now() + make_interval(secs => $3)
+          WHERE cache_key = $1 AND owner = $2",
+    )
+    .bind(cache_key)
+    .bind(owner)
+    .bind(PREVIEW_LEASE_SECS as f64)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Releases a lease this process owns (best-effort on finish/failure).
+pub async fn release_lease(db: &sqlx::PgPool, cache_key: &str, owner: &str) {
+    let _ = sqlx::query("DELETE FROM preview_leases WHERE cache_key = $1 AND owner = $2")
+        .bind(cache_key)
+        .bind(owner)
+        .execute(db)
+        .await;
+}
+
+/// Whether any API replica holds a live build lease for `cache_key`.
+pub async fn lease_active(db: &sqlx::PgPool, cache_key: &str) -> anyhow::Result<bool> {
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM preview_leases WHERE cache_key = $1 AND expires_at > now()
+         )",
+    )
+    .bind(cache_key)
+    .fetch_one(db)
+    .await?;
+    Ok(active)
+}
+
 /// Sidecar stored next to `bundle.json` so cache hits can verify the
 /// bundle's schema version without reading and parsing the whole
 /// (tens-of-MB) JSON document.

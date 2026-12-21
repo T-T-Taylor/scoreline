@@ -1,0 +1,23 @@
+[Unit]
+Description=Scoreline web API
+Documentation=https://github.com/scoreline
+After=network-online.target
+Wants=network-online.target
+# Keep retrying forever while Postgres/Docker finishes coming up after a boot.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h/scoreline
+EnvironmentFile=%h/scoreline/.env
+Environment=PATH=/opt/omr/bin:%h/.venvs/omr/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=SCORELINE_PDFIUM_LIB=%h/scoreline/testdata/lib/libpdfium.so
+Environment=AUDIVERIS_BIN=/opt/audiveris/bin/Audiveris
+Environment=SCORELINE_STATIC_DIR=%h/scoreline/frontend/dist
+ExecStart=%h/scoreline/target/release/api
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

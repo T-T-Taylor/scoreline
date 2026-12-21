@@ -21,21 +21,26 @@ use crate::probe::ff;
 use crate::VideoError;
 
 /// Encoder options; `None` fields fall back to codec defaults.
-/// `preset`/`crf` are libx264 private options — they only matter when the
-/// selected codec understands them.
+/// `preset`/`crf` are translated per encoder: libx264 gets its native
+/// options, NVENC gets the equivalent `p1`–`p7` preset plus VBR/CQ.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VideoEncoderOptions {
-    /// Codec name (e.g. `"libx264"`); `None` → FFmpeg's default encoder
-    /// for H.264.
+    /// Codec name (e.g. `"libx264"`, `"h264_nvenc"`), or `"auto"` to try
+    /// `h264_nvenc` first and silently fall back to FFmpeg's default
+    /// H.264 encoder when the GPU encoder cannot be opened. `None` →
+    /// FFmpeg's default encoder for H.264.
     pub codec: Option<String>,
     /// Output frame rate (Hz); `None` → 30.
     pub fps: Option<f64>,
-    /// x264 speed/quality preset ("ultrafast" … "veryslow"); `None` →
-    /// codec default ("medium").
+    /// x264/NVENC speed/quality preset ("ultrafast" … "veryslow"); `None`
+    /// → codec default ("medium" / NVENC "p4").
     pub preset: Option<String>,
-    /// x264 constant-rate factor (0–51, lower = better); `None` → encoder
-    /// default (23).
+    /// Constant-rate factor (0–51, lower = better); `None` → encoder
+    /// default (23). NVENC receives it as VBR `cq`.
     pub crf: Option<u32>,
+    /// Thread cap for software encoders (libx264); `None` → encoder
+    /// default. Ignored by hardware encoders.
+    pub threads: Option<u32>,
 }
 
 /// Streams an encoded video (+ optional audio passthrough) into a
@@ -76,6 +81,42 @@ pub struct VideoEncoder {
     frames_written: u64,
 }
 
+/// Builds the private codec-option dictionary for the selected encoder.
+/// libx264 takes `preset`/`crf`/`threads`; NVENC takes `preset` names
+/// `p1`–`p7`, VBR rate control and `cq` (plus `b=0` so CQ governs), and
+/// ignores thread caps.
+fn codec_options_for(options: &VideoEncoderOptions, hardware: bool) -> ffmpeg::Dictionary<'static> {
+    let mut dictionary = ffmpeg::Dictionary::new();
+    if hardware {
+        let preset = match options.preset.as_deref() {
+            Some("ultrafast") => "p1",
+            Some("superfast") => "p2",
+            Some("veryfast") | Some("faster") => "p3",
+            Some("fast") | Some("medium") | None => "p4",
+            Some("slow") => "p6",
+            Some("slower") | Some("veryslow") => "p7",
+            Some(other) => other,
+        };
+        dictionary.set("preset", preset);
+        if let Some(crf) = options.crf {
+            dictionary.set("rc", "vbr");
+            dictionary.set("cq", &crf.to_string());
+            dictionary.set("b", "0");
+        }
+    } else {
+        if let Some(preset) = &options.preset {
+            dictionary.set("preset", preset);
+        }
+        if let Some(crf) = options.crf {
+            dictionary.set("crf", &crf.to_string());
+        }
+        if let Some(threads) = options.threads {
+            dictionary.set("threads", &threads.to_string());
+        }
+    }
+    dictionary
+}
+
 struct AudioPassthrough {
     ictx: format::context::Input,
     stream_index: usize,
@@ -110,48 +151,53 @@ impl VideoEncoder {
         ffmpeg::init().map_err(ff)?;
         let mut octx = format::output(out_path.as_ref()).map_err(ff)?;
 
-        let codec = match &options.codec {
+        let requested = options.codec.as_deref();
+        let auto = requested == Some("auto");
+        let primary_name = if auto { Some("h264_nvenc") } else { requested };
+        let find_codec = |name: Option<&str>| match name {
             Some(name) => codec::encoder::find_by_name(name),
             None => codec::encoder::find(codec::Id::H264),
-        }
-        .ok_or_else(|| {
+        };
+        let primary = find_codec(primary_name).ok_or_else(|| {
             VideoError::Ffmpeg(format!(
                 "no FFmpeg encoder available for {}",
-                options.codec.as_deref().unwrap_or("H.264")
+                primary_name.unwrap_or("H.264")
             ))
         })?;
-        let codec_id = codec.id();
         let global_header =
             octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
-
-        let mut stream = octx.add_stream(codec_id).map_err(ff)?;
-        let mut settings = codec::context::Context::new_with_codec(codec)
-            .encoder()
-            .video()
-            .map_err(ff)?;
-
         let fps = options.fps.unwrap_or(30.0).clamp(1.0, 240.0);
         let time_base = Rational(1, 1000); // frame PTS in milliseconds
 
-        stream.set_parameters(&settings);
-        settings.set_width(width);
-        settings.set_height(height);
-        settings.set_format(Pixel::YUV420P);
-        settings.set_frame_rate(Some(fps_to_rational(fps)));
-        settings.set_time_base(time_base);
-        if global_header {
-            settings.set_flags(codec::Flags::GLOBAL_HEADER);
-        }
-
-        // Quality knobs arrive as private codec options.
-        let mut codec_options = ffmpeg::Dictionary::new();
-        if let Some(preset) = &options.preset {
-            codec_options.set("preset", preset);
-        }
-        if let Some(crf) = options.crf {
-            codec_options.set("crf", &crf.to_string());
-        }
-        let opened = settings.open_with(codec_options).map_err(ff)?;
+        let build_and_open = |codec_handle: ffmpeg::Codec| -> Result<codec::encoder::Video, ffmpeg::Error> {
+            let hardware = codec_handle.name().contains("nvenc");
+            let mut settings = codec::context::Context::new_with_codec(codec_handle)
+                .encoder()
+                .video()?;
+            settings.set_width(width);
+            settings.set_height(height);
+            settings.set_format(Pixel::YUV420P);
+            settings.set_frame_rate(Some(fps_to_rational(fps)));
+            settings.set_time_base(time_base);
+            if global_header {
+                settings.set_flags(codec::Flags::GLOBAL_HEADER);
+            }
+            settings.open_with(codec_options_for(&options, hardware))
+        };
+        let (codec_id, opened) = match build_and_open(primary) {
+            Ok(opened) => (primary.id(), opened),
+            Err(_) if auto => {
+                // No usable NVENC (no GPU, driver/library issue, or all
+                // encoder sessions busy): transparently use libx264.
+                let fallback = codec::encoder::find(codec::Id::H264).ok_or_else(|| {
+                    VideoError::Ffmpeg("no FFmpeg H.264 encoder available".into())
+                })?;
+                let opened = build_and_open(fallback).map_err(ff)?;
+                (fallback.id(), opened)
+            }
+            Err(error) => return Err(ff(error)),
+        };
+        let mut stream = octx.add_stream(codec_id).map_err(ff)?;
         stream.set_parameters(&opened);
         // Clear the AVStream's codec tag so the muxer stamps its own
         // (no high-level API for this yet — raw pointer, as upstream does).
@@ -710,6 +756,7 @@ mod tests {
                 fps: Some(30.0),
                 preset: Some("ultrafast".to_string()),
                 crf: Some(40),
+                ..VideoEncoderOptions::default()
             },
         )
         .expect("encoder opens");
@@ -777,6 +824,7 @@ mod tests {
                 fps: Some(30.0),
                 preset: Some("ultrafast".to_string()),
                 crf: Some(40),
+                ..VideoEncoderOptions::default()
             },
         )
         .expect("encoder opens");
@@ -815,6 +863,103 @@ mod tests {
                 "rebased burst at t={shift}s missing (peak {peak:.3})"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codec_options_map_to_hardware_and_software_names() {
+        let hardware = codec_options_for(
+            &VideoEncoderOptions {
+                preset: Some("ultrafast".into()),
+                crf: Some(28),
+                threads: Some(4),
+                ..VideoEncoderOptions::default()
+            },
+            true,
+        );
+        assert_eq!(hardware.get("preset"), Some("p1"));
+        assert_eq!(hardware.get("rc"), Some("vbr"));
+        assert_eq!(hardware.get("cq"), Some("28"));
+        assert_eq!(hardware.get("b"), Some("0"));
+        assert_eq!(hardware.get("threads"), None, "NVENC ignores thread caps");
+
+        let software = codec_options_for(
+            &VideoEncoderOptions {
+                preset: Some("medium".into()),
+                crf: Some(20),
+                threads: Some(4),
+                ..VideoEncoderOptions::default()
+            },
+            false,
+        );
+        assert_eq!(software.get("preset"), Some("medium"));
+        assert_eq!(software.get("crf"), Some("20"));
+        assert_eq!(software.get("threads"), Some("4"));
+        assert_eq!(software.get("rc"), None);
+    }
+
+    #[test]
+    fn software_codec_accepts_thread_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "scoreline-libx264-threads-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("soft.mp4");
+        let mut encoder = VideoEncoder::create(
+            &output,
+            (64, 64),
+            VideoEncoderOptions {
+                codec: Some("libx264".into()),
+                preset: Some("ultrafast".into()),
+                crf: Some(35),
+                threads: Some(2),
+                fps: Some(30.0),
+            },
+        )
+        .expect("libx264 opens with a thread cap");
+        for frame in 0..4 {
+            let rgba = vec![100_u8; 64 * 64 * 4];
+            encoder.write_frame(&rgba, frame as f64 / 30.0).unwrap();
+        }
+        encoder.finish().unwrap();
+        let info = probe(&output).expect("probe software output");
+        assert!(info.video().is_some());
+        assert!(info.duration > 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_codec_encodes_a_clip_or_falls_back() {
+        // Exercises the `auto` path end to end: NVENC when this host can
+        // open it, libx264 otherwise. Either way the output must encode.
+        let dir = std::env::temp_dir().join(format!(
+            "scoreline-auto-codec-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("auto.mp4");
+        let mut encoder = VideoEncoder::create(
+            &output,
+            (64, 64),
+            VideoEncoderOptions {
+                codec: Some("auto".into()),
+                preset: Some("ultrafast".into()),
+                crf: Some(35),
+                threads: Some(2),
+                fps: Some(30.0),
+            },
+        )
+        .expect("auto encoder opens");
+        for frame in 0..6 {
+            let rgba = vec![(frame * 30) as u8; 64 * 64 * 4];
+            encoder.write_frame(&rgba, frame as f64 / 30.0).unwrap();
+        }
+        encoder.finish().unwrap();
+        let info = probe(&output).expect("probe auto output");
+        let video = info.video().expect("video stream");
+        assert_eq!((video.width, video.height), (64, 64));
+        assert!(info.duration > 0.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

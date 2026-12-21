@@ -176,7 +176,19 @@ pub async fn process_render(
         timeout_text_color: Color::from_hex(&render.timeout_text_color).unwrap_or(Color::WHITE),
         timeout_text_x: render.timeout_text_x as f32,
         timeout_text_y: render.timeout_text_y as f32,
+        encoder_codec: match app.config.video_encoder.as_str() {
+            "libx264" => Some("libx264".to_string()),
+            "h264_nvenc" => Some("h264_nvenc".to_string()),
+            _ => Some("auto".to_string()),
+        },
+        encoder_threads: app.config.encode_threads,
     };
+    tracing::info!(
+        render = %rid,
+        encoder = ?job.encoder_codec,
+        threads = ?job.encoder_threads,
+        "running export job"
+    );
 
     // Persist progress events and watch for cancels. Each tick also
     // heartbeats `claimed_at` (the job lease) and checks cancellation,

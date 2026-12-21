@@ -337,18 +337,106 @@ export function listAssets(projectId: string): Promise<Asset[]> {
   return request<Asset[]>(`/api/projects/${projectId}/assets`);
 }
 
-export function uploadAsset(
+interface UploadSession {
+  id: string;
+  file_name: string;
+  kind: string;
+  size_bytes: number;
+  uploaded: number;
+  chunk_size: number;
+  completed: boolean;
+  asset_id: string | null;
+}
+
+export type UploadProgress = (uploaded: number, total: number) => void;
+
+const FALLBACK_CHUNK_BYTES = 4 * 1024 * 1024;
+
+async function errorFromResponse(res: Response): Promise<Error & { status?: number }> {
+  let message = `HTTP ${res.status}`;
+  try {
+    const body = await res.json();
+    if (typeof body?.error === "string") message = body.error;
+  } catch {
+    /* non-JSON error body */
+  }
+  return Object.assign(new Error(message), { status: res.status });
+}
+
+/** Resumable chunked upload. Each PUT is ~4 MiB so it stays far below
+ * Cloudflare's 100 MB request-body cap (and its proxy timeout) even for
+ * 180 MB recordings; a failed chunk reconciles with the server's byte
+ * count and continues from there instead of restarting the whole file. */
+export async function uploadAsset(
   projectId: string,
   file: File,
   kind: "score" | "recording" | "background",
+  onProgress?: UploadProgress,
 ): Promise<Asset> {
-  const form = new FormData();
-  form.append("kind", kind);
-  form.append("file", file);
-  return request<Asset>(`/api/projects/${projectId}/assets`, {
+  const session = await request<UploadSession>(`/api/projects/${projectId}/uploads`, {
     method: "POST",
-    body: form,
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ file_name: file.name, kind, size: file.size }),
   });
+  const chunkSize = session.chunk_size > 0 ? session.chunk_size : FALLBACK_CHUNK_BYTES;
+  let offset = session.uploaded;
+  onProgress?.(offset, file.size);
+  let failures = 0;
+  while (offset < file.size) {
+    const end = Math.min(offset + chunkSize, file.size);
+    try {
+      const res = await fetch(
+        `/api/projects/${projectId}/uploads/${encodeURIComponent(session.id)}/chunk?offset=${offset}`,
+        { method: "PUT", body: file.slice(offset, end) },
+      );
+      if (!res.ok) throw await errorFromResponse(res);
+      const body = (await res.json()) as UploadSession;
+      if (body.uploaded <= offset) throw new Error("upload made no progress");
+      offset = body.uploaded;
+      failures = 0;
+      onProgress?.(offset, file.size);
+    } catch (error) {
+      failures += 1;
+      if (failures > 5) {
+        // Abandon this session; a later attempt starts cleanly.
+        try {
+          await fetch(`/api/projects/${projectId}/uploads/${encodeURIComponent(session.id)}`, {
+            method: "DELETE",
+          });
+        } catch {
+          /* best-effort cleanup; housekeeping removes abandoned sessions */
+        }
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, Math.min(1000 * failures, 4000)));
+      // Reconcile: the failed PUT may have landed before the response was
+      // lost, or the offset may have been resynced by the server.
+      try {
+        const status = await request<UploadSession>(
+          `/api/projects/${projectId}/uploads/${encodeURIComponent(session.id)}`,
+        );
+        if (status.uploaded >= offset) {
+          offset = status.uploaded;
+          onProgress?.(offset, file.size);
+        }
+      } catch {
+        /* transient status failure: retry the chunk from the same offset */
+      }
+    }
+  }
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      return await request<Asset>(
+        `/api/projects/${projectId}/uploads/${encodeURIComponent(session.id)}/complete`,
+        { method: "POST" },
+      );
+    } catch (error) {
+      lastError = error;
+      await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
+    }
+  }
+  throw lastError;
 }
 
 export function assetFileUrl(assetId: string, download = false): string {

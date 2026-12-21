@@ -1,0 +1,16 @@
+[Unit]
+Description=Scoreline Cloudflare tunnel
+Documentation=https://github.com/scoreline
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h/scoreline
+ExecStart=%h/.local/bin/cloudflared tunnel --no-autoupdate --config %h/.cloudflared/config.yml run scoreline
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -25,9 +25,10 @@ use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use serde::Deserialize;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio_util::io::ReaderStream;
@@ -40,6 +41,7 @@ use scoreline_feedback::{FeedbackReport, SCHEMA_VERSION};
 
 use scoreline_service::auth::{self, AuthContext};
 use scoreline_service::error::ApiError;
+use scoreline_service::housekeeping::upload_temp_path;
 use scoreline_service::models::{
     infer_kind, is_image_extension, is_video_extension, Asset, FeedbackRow, Project, Render,
     RenderInput, KIND_BACKGROUND, KIND_RECORDING, KIND_SCORE,
@@ -49,6 +51,15 @@ use scoreline_service::AppState;
 
 /// Generous cap for one uploaded file (recording videos are large).
 const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+/// Chunk size advertised to clients for resumable uploads. 4 MiB keeps
+/// every request well under Cloudflare's 100 MB body cap (and its 100 s
+/// proxy timeout even on a slow link), while a 180 MB recording is only
+/// ~45 chunks.
+const UPLOAD_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+/// Server-side ceiling for a single chunk PUT. Larger bodies are rejected
+/// while streaming and never buffered in memory; clients should follow
+/// `chunk_size` from the upload session.
+const MAX_UPLOAD_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
 /// Upper bound on moving crop-frame keyframes in one render request.
 const MAX_CROP_KEYFRAMES: usize = 500;
 
@@ -70,6 +81,21 @@ pub fn router(state: AppState) -> Router {
             post(upload_asset)
                 .layer(axum::extract::DefaultBodyLimit::disable())
                 .get(list_assets),
+        )
+        .route("/api/projects/{project_id}/uploads", post(create_upload))
+        .route(
+            "/api/projects/{project_id}/uploads/{upload_id}",
+            get(get_upload).delete(delete_upload),
+        )
+        .route(
+            "/api/projects/{project_id}/uploads/{upload_id}/chunk",
+            // Chunk bodies are capped by the handler while streaming;
+            // never buffer a chunk in memory or apply the 2 MB JSON cap.
+            put(upload_chunk).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/projects/{project_id}/uploads/{upload_id}/complete",
+            post(complete_upload),
         )
         .route(
             "/api/projects/{project_id}/renders",
@@ -169,6 +195,7 @@ async fn main() -> anyhow::Result<()> {
 
     let config = scoreline_service::config::Config::from_env();
     let http_addr = config.http_addr.clone();
+    let database_url = config.database_url.clone();
     let db =
         scoreline_service::db::connect(&config.database_url, config.db_max_connections).await?;
     let storage = scoreline_service::storage::LocalStorage::new(config.data_dir.clone());
@@ -181,13 +208,21 @@ async fn main() -> anyhow::Result<()> {
     let preview_jobs = std::sync::Arc::new(scoreline_service::preview::PreviewCoordinator::new(
         config.preview_concurrency,
     ));
+    let render_updates = scoreline_service::notifications::channel();
+    scoreline_service::notifications::spawn_listener(database_url, render_updates.clone());
+    let rate_limiter = std::sync::Arc::new(scoreline_service::rate_limit::RateLimiter::new(
+        config.mutation_rate_per_minute,
+    ));
     let state = AppState {
         db,
         storage: std::sync::Arc::new(storage),
         http,
         config: std::sync::Arc::new(config),
         preview_jobs,
+        render_updates,
+        rate_limiter,
     };
+    scoreline_service::housekeeping::spawn(state.clone());
     serve(state, &http_addr).await
 }
 
@@ -376,6 +411,7 @@ async fn create_project(
     Extension(ctx): Extension<AuthContext>,
     Json(body): Json<CreateProject>,
 ) -> Result<(StatusCode, Json<Project>), ApiError> {
+    check_rate(&state, ctx.tenant_id(), "projects")?;
     let name = body.name.trim();
     if name.is_empty() {
         return Err(ApiError::BadRequest("project name is required".into()));
@@ -493,30 +529,9 @@ async fn upload_asset(
         let file_name = file_name
             .filter(|name| !name.is_empty())
             .ok_or_else(|| ApiError::BadRequest("missing file name".into()))?;
-        let extension = std::path::Path::new(&file_name)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .filter(|ext| !ext.is_empty() && ext.chars().all(|ch| ch.is_ascii_alphanumeric()))
-            .unwrap_or("");
-        let kind = kind.unwrap_or_else(|| infer_kind(extension).to_string());
-        if kind != KIND_SCORE && kind != KIND_RECORDING && kind != KIND_BACKGROUND {
-            return Err(ApiError::BadRequest(format!("unknown asset kind: {kind}")));
-        }
-        if kind == KIND_BACKGROUND
-            && !is_image_extension(extension)
-            && !is_video_extension(extension)
-        {
-            return Err(ApiError::BadRequest(
-                "background must be an image (png, jpg, webp, gif, bmp) or video (mp4, mov, mkv, webm)"
-                    .into(),
-            ));
-        }
+        let (extension, kind) = validate_upload_fields(&file_name, kind)?;
 
-        let storage_key = if extension.is_empty() {
-            format!("assets/{id}")
-        } else {
-            format!("assets/{id}.{extension}")
-        };
+        let storage_key = asset_storage_key(&id, &extension);
         let storage = state.storage.clone();
         let tmp = temp_path.clone();
         let key = storage_key.clone();
@@ -542,6 +557,498 @@ async fn upload_asset(
     }
     .await;
     result
+}
+
+/// Validates a file name/kind pair the same way for multipart and
+/// chunked uploads, returning `(extension, kind)`.
+fn validate_upload_fields(
+    file_name: &str,
+    kind: Option<String>,
+) -> Result<(String, String), ApiError> {
+    let extension = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| !ext.is_empty() && ext.chars().all(|ch| ch.is_ascii_alphanumeric()))
+        .unwrap_or("")
+        .to_string();
+    let kind = kind.unwrap_or_else(|| infer_kind(&extension).to_string());
+    if kind != KIND_SCORE && kind != KIND_RECORDING && kind != KIND_BACKGROUND {
+        return Err(ApiError::BadRequest(format!("unknown asset kind: {kind}")));
+    }
+    if kind == KIND_BACKGROUND
+        && !is_image_extension(&extension)
+        && !is_video_extension(&extension)
+    {
+        return Err(ApiError::BadRequest(
+            "background must be an image (png, jpg, webp, gif, bmp) or video (mp4, mov, mkv, webm)"
+                .into(),
+        ));
+    }
+    Ok((extension, kind))
+}
+
+fn asset_storage_key(asset_id: &str, extension: &str) -> String {
+    if extension.is_empty() {
+        format!("assets/{asset_id}")
+    } else {
+        format!("assets/{asset_id}.{extension}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chunked / resumable uploads
+//
+// Cloudflare's proxy rejects request bodies over 100 MB, but real
+// recording videos run 130–180 MB. The browser creates an upload
+// session, appends sequential ~4 MiB chunks to a scratch file (each PUT
+// is far below the proxy cap and can be retried independently), then
+// finalizes the session into an asset. Sessions are resumable: `GET`
+// reports how many bytes the server has, and a mismatched offset
+// answers 409 so the client can resync and continue instead of
+// restarting from zero. The legacy multipart endpoint stays available
+// for small files and tooling.
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct CreateUpload {
+    file_name: String,
+    kind: Option<String>,
+    size: i64,
+}
+
+#[derive(Deserialize)]
+struct UploadIds {
+    project_id: String,
+    upload_id: String,
+}
+
+#[derive(Deserialize)]
+struct ChunkQuery {
+    offset: Option<i64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct UploadRow {
+    id: String,
+    kind: String,
+    file_name: String,
+    extension: String,
+    size_bytes: i64,
+    received_bytes: i64,
+    asset_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct UploadSession {
+    id: String,
+    file_name: String,
+    kind: String,
+    size_bytes: i64,
+    uploaded: i64,
+    chunk_size: u64,
+    completed: bool,
+    asset_id: Option<String>,
+}
+
+impl From<UploadRow> for UploadSession {
+    fn from(row: UploadRow) -> Self {
+        Self {
+            id: row.id,
+            file_name: row.file_name,
+            kind: row.kind,
+            size_bytes: row.size_bytes,
+            uploaded: row.received_bytes,
+            chunk_size: UPLOAD_CHUNK_BYTES,
+            completed: row.asset_id.is_some(),
+            asset_id: row.asset_id,
+        }
+    }
+}
+
+const UPLOAD_SELECT: &str =
+    "SELECT id, kind, file_name, extension, size_bytes, received_bytes, asset_id FROM uploads";
+
+async fn fetch_upload_owned(
+    state: &AppState,
+    tenant_id: &str,
+    project_id: &str,
+    upload_id: &str,
+) -> Result<UploadRow, ApiError> {
+    sqlx::query_as::<_, UploadRow>(&format!(
+        "{UPLOAD_SELECT} WHERE id = $1 AND project_id = $2 AND tenant_id = $3"
+    ))
+    .bind(upload_id)
+    .bind(project_id)
+    .bind(tenant_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(ApiError::NotFound)
+}
+
+async fn create_upload(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(project): Path<ProjectId>,
+    Json(body): Json<CreateUpload>,
+) -> Result<(StatusCode, Json<UploadSession>), ApiError> {
+    ensure_project(&state, ctx.tenant_id(), &project.project_id).await?;
+    check_rate(&state, ctx.tenant_id(), "uploads")?;
+    if body.file_name.trim().is_empty() {
+        return Err(ApiError::BadRequest("file_name is required".into()));
+    }
+    if body.file_name.chars().count() > 500 {
+        return Err(ApiError::BadRequest(
+            "file_name must be at most 500 characters".into(),
+        ));
+    }
+    if body.size <= 0 || body.size as u64 > MAX_UPLOAD_BYTES {
+        return Err(ApiError::BadRequest(format!(
+            "size must be between 1 and {MAX_UPLOAD_BYTES} bytes"
+        )));
+    }
+    let (_extension, kind) = validate_upload_fields(&body.file_name, body.kind)?;
+    let id = uuid::Uuid::new_v4().to_string();
+
+    let mut tx = state.db.begin().await?;
+    // Serialize upload-session creation per tenant so concurrent requests
+    // cannot overshoot the active-upload quota.
+    let _locked: Option<String> =
+        sqlx::query_scalar("SELECT id FROM tenants WHERE id = $1 FOR UPDATE")
+            .bind(ctx.tenant_id())
+            .fetch_optional(&mut *tx)
+            .await?;
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM uploads
+          WHERE tenant_id = $1
+            AND asset_id IS NULL
+            AND updated_at > now() - make_interval(hours => $2)",
+    )
+    .bind(ctx.tenant_id())
+    .bind(state.config.upload_retention_hours as i32)
+    .fetch_one(&mut *tx)
+    .await?;
+    if active >= state.config.max_active_uploads_per_tenant as i64 {
+        return Err(ApiError::TooManyRequests(format!(
+            "too many active uploads (limit {}); finish or cancel existing uploads first",
+            state.config.max_active_uploads_per_tenant
+        )));
+    }
+    let row = sqlx::query_as::<_, UploadRow>(
+        "INSERT INTO uploads (id, tenant_id, project_id, kind, file_name, extension, size_bytes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id, kind, file_name, extension, size_bytes, received_bytes, asset_id",
+    )
+    .bind(&id)
+    .bind(ctx.tenant_id())
+    .bind(&project.project_id)
+    .bind(&kind)
+    .bind(&body.file_name)
+    .bind(&_extension)
+    .bind(body.size)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    // Create the empty scratch file; undo the session row if the volume
+    // rejects it so the client can simply retry.
+    let temp = upload_temp_path(&state.config.data_dir, &row.id);
+    let created = async {
+        if let Some(parent) = temp.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::File::create(&temp).await?;
+        Ok::<(), std::io::Error>(())
+    }
+    .await;
+    if let Err(error) = created {
+        let _ = sqlx::query("DELETE FROM uploads WHERE id = $1")
+            .bind(&row.id)
+            .execute(&state.db)
+            .await;
+        return Err(internal(error));
+    }
+    Ok((StatusCode::CREATED, Json(UploadSession::from(row))))
+}
+
+async fn get_upload(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(ids): Path<UploadIds>,
+) -> Result<Json<UploadSession>, ApiError> {
+    let row = fetch_upload_owned(
+        &state,
+        ctx.tenant_id(),
+        &ids.project_id,
+        &ids.upload_id,
+    )
+    .await?;
+    Ok(Json(UploadSession::from(row)))
+}
+
+async fn upload_chunk(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(ids): Path<UploadIds>,
+    Query(query): Query<ChunkQuery>,
+    body: axum::body::Body,
+) -> Result<Json<UploadSession>, ApiError> {
+    let mut tx = state.db.begin().await?;
+    let row = sqlx::query_as::<_, UploadRow>(&format!(
+        "{UPLOAD_SELECT} WHERE id = $1 AND project_id = $2 AND tenant_id = $3 FOR UPDATE"
+    ))
+    .bind(&ids.upload_id)
+    .bind(&ids.project_id)
+    .bind(ctx.tenant_id())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    if row.asset_id.is_some() {
+        return Err(ApiError::Conflict("upload already completed".into()));
+    }
+    let Some(offset) = query.offset else {
+        return Err(ApiError::BadRequest(
+            "offset query parameter is required".into(),
+        ));
+    };
+    if offset < 0 {
+        return Err(ApiError::BadRequest("offset must be >= 0".into()));
+    }
+    if offset != row.received_bytes {
+        return Err(ApiError::Conflict(format!(
+            "offset mismatch: upload is at {} bytes",
+            row.received_bytes
+        )));
+    }
+
+    let temp = upload_temp_path(&state.config.data_dir, &row.id);
+    if let Some(parent) = temp.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(internal)?;
+    }
+    let existing_len = tokio::fs::metadata(&temp)
+        .await
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    if existing_len != row.received_bytes as u64 {
+        // The scratch file and DB diverged (crash mid-chunk, manual
+        // cleanup). Truncate the file to the declared size if needed and
+        // resync the row so the client's next status check resumes from
+        // what actually exists on disk.
+        let actual = existing_len.min(row.size_bytes as u64);
+        if existing_len > actual {
+            if let Ok(file) = tokio::fs::OpenOptions::new().write(true).open(&temp).await {
+                let _ = file.set_len(actual).await;
+            }
+        }
+        sqlx::query("UPDATE uploads SET received_bytes = $2, updated_at = now() WHERE id = $1")
+            .bind(&row.id)
+            .bind(actual as i64)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Err(ApiError::Conflict(format!(
+            "upload state resynced to {actual} bytes"
+        )));
+    }
+
+    let offset_bytes = offset as u64;
+    let result: Result<u64, ApiError> = async {
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .open(&temp)
+            .await
+            .map_err(internal)?;
+        let mut file = file;
+        file.seek(std::io::SeekFrom::Start(offset_bytes))
+            .await
+            .map_err(internal)?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        let mut written = 0_u64;
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk
+                .map_err(|error| ApiError::BadRequest(format!("upload chunk read error: {error}")))?;
+            written += chunk.len() as u64;
+            if written > MAX_UPLOAD_CHUNK_BYTES {
+                return Err(ApiError::BadRequest(format!(
+                    "chunk is too large (max {MAX_UPLOAD_CHUNK_BYTES} bytes)"
+                )));
+            }
+            if offset_bytes + written > row.size_bytes as u64 {
+                return Err(ApiError::BadRequest(
+                    "chunk exceeds the declared file size".into(),
+                ));
+            }
+            writer.write_all(&chunk).await.map_err(internal)?;
+        }
+        writer.flush().await.map_err(internal)?;
+        Ok(written)
+    }
+    .await;
+
+    match result {
+        Ok(written) => {
+            let new_received = row.received_bytes.saturating_add(written as i64);
+            let updated = sqlx::query(
+                "UPDATE uploads SET received_bytes = $2, updated_at = now() WHERE id = $1",
+            )
+            .bind(&row.id)
+            .bind(new_received)
+            .execute(&mut *tx)
+            .await;
+            match updated {
+                Ok(_) => {
+                    tx.commit().await?;
+                    let mut session = UploadSession::from(row);
+                    session.uploaded = new_received;
+                    Ok(Json(session))
+                }
+                Err(error) => {
+                    drop(tx);
+                    truncate_upload_file(&temp, offset_bytes).await;
+                    Err(error.into())
+                }
+            }
+        }
+        Err(error) => {
+            drop(tx);
+            truncate_upload_file(&temp, offset_bytes).await;
+            Err(error)
+        }
+    }
+}
+
+async fn truncate_upload_file(path: &std::path::Path, len: u64) {
+    if let Ok(file) = tokio::fs::OpenOptions::new().write(true).open(path).await {
+        let _ = file.set_len(len).await;
+    }
+}
+
+async fn complete_upload(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(ids): Path<UploadIds>,
+) -> Result<(StatusCode, Json<Asset>), ApiError> {
+    check_rate(&state, ctx.tenant_id(), "uploads")?;
+    let mut tx = state.db.begin().await?;
+    let row = sqlx::query_as::<_, UploadRow>(&format!(
+        "{UPLOAD_SELECT} WHERE id = $1 AND project_id = $2 AND tenant_id = $3 FOR UPDATE"
+    ))
+    .bind(&ids.upload_id)
+    .bind(&ids.project_id)
+    .bind(ctx.tenant_id())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+
+    // Idempotent retry: if the asset was already created (the response was
+    // lost in transit), return it instead of failing with "not found".
+    if let Some(asset_id) = row.asset_id.as_deref() {
+        let asset = sqlx::query_as::<_, Asset>(
+            "SELECT * FROM assets WHERE id = $1 AND tenant_id = $2 AND project_id = $3",
+        )
+        .bind(asset_id)
+        .bind(ctx.tenant_id())
+        .bind(&ids.project_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return asset
+            .map(|asset| (StatusCode::CREATED, Json(asset)))
+            .ok_or(ApiError::NotFound);
+    }
+
+    if row.received_bytes != row.size_bytes {
+        return Err(ApiError::Conflict(format!(
+            "upload is incomplete: {} of {} bytes received",
+            row.received_bytes, row.size_bytes
+        )));
+    }
+    let temp = upload_temp_path(&state.config.data_dir, &row.id);
+    let actual = tokio::fs::metadata(&temp)
+        .await
+        .map(|metadata| metadata.len())
+        .map_err(|_| ApiError::Conflict("upload data is missing; restart the upload".into()))?;
+    if actual != row.size_bytes as u64 {
+        return Err(ApiError::Conflict(format!(
+            "upload data length mismatch: {actual} of {} bytes on disk",
+            row.size_bytes
+        )));
+    }
+
+    let asset_id = uuid::Uuid::new_v4().to_string();
+    let storage_key = asset_storage_key(&asset_id, &row.extension);
+    let storage = state.storage.clone();
+    let temp_clone = temp.clone();
+    let key_clone = storage_key.clone();
+    let moved = tokio::task::spawn_blocking(move || storage.put_file(&temp_clone, &key_clone))
+        .await
+        .map_err(|error| ApiError::Internal(format!("upload store task: {error}")))?
+        .map_err(internal);
+    if let Err(error) = moved {
+        return Err(error);
+    }
+    let asset = sqlx::query_as::<_, Asset>(
+        "INSERT INTO assets (id, tenant_id, project_id, kind, storage_key, original_name, size_bytes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
+    )
+    .bind(&asset_id)
+    .bind(ctx.tenant_id())
+    .bind(&ids.project_id)
+    .bind(&row.kind)
+    .bind(&storage_key)
+    .bind(&row.file_name)
+    .bind(row.size_bytes)
+    .fetch_one(&mut *tx)
+    .await;
+    let asset = match asset {
+        Ok(asset) => asset,
+        Err(error) => {
+            drop(tx);
+            let _ = state.storage.delete(&storage_key);
+            return Err(error.into());
+        }
+    };
+    if let Err(error) = sqlx::query(
+        "UPDATE uploads SET asset_id = $2, received_bytes = size_bytes, updated_at = now() WHERE id = $1",
+    )
+    .bind(&row.id)
+    .bind(&asset_id)
+    .execute(&mut *tx)
+    .await
+    {
+        drop(tx);
+        let _ = state.storage.delete(&storage_key);
+        return Err(error.into());
+    }
+    if let Err(error) = tx.commit().await {
+        let _ = state.storage.delete(&storage_key);
+        return Err(error.into());
+    }
+    Ok((StatusCode::CREATED, Json(asset)))
+}
+
+async fn delete_upload(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(ids): Path<UploadIds>,
+) -> Result<StatusCode, ApiError> {
+    let row = fetch_upload_owned(
+        &state,
+        ctx.tenant_id(),
+        &ids.project_id,
+        &ids.upload_id,
+    )
+    .await?;
+    // The scratch path is keyed by the upload session id; once completed
+    // the data lives under the asset's own key, so any leftover here is
+    // just an empty/pre-completion file. Remove it unconditionally.
+    let _ = tokio::fs::remove_file(upload_temp_path(&state.config.data_dir, &row.id)).await;
+    sqlx::query("DELETE FROM uploads WHERE id = $1")
+        .bind(&row.id)
+        .execute(&state.db)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_assets(
@@ -589,6 +1096,7 @@ async fn create_render(
     Json(body): Json<RenderInput>,
 ) -> Result<(StatusCode, Json<Render>), ApiError> {
     ensure_project(&state, ctx.tenant_id(), &project.project_id).await?;
+    check_rate(&state, ctx.tenant_id(), "renders")?;
 
     let score_kind = fetch_asset_kind(
         &state,
@@ -762,6 +1270,29 @@ async fn create_render(
         (body.start_sec, body.end_sec)
     };
 
+    // Serialize queue admission per tenant so parallel requests cannot
+    // overshoot the per-tenant active-render quota. The count includes
+    // every non-terminal render (queued, running, cancelling), keeping
+    // one workspace from monopolizing the shared FIFO.
+    let mut tx = state.db.begin().await?;
+    let _locked: Option<String> =
+        sqlx::query_scalar("SELECT id FROM tenants WHERE id = $1 FOR UPDATE")
+            .bind(ctx.tenant_id())
+            .fetch_optional(&mut *tx)
+            .await?;
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM renders
+          WHERE tenant_id = $1 AND status IN ('queued', 'running', 'cancelling')",
+    )
+    .bind(ctx.tenant_id())
+    .fetch_one(&mut *tx)
+    .await?;
+    if active >= state.config.max_active_renders_per_tenant as i64 {
+        return Err(ApiError::TooManyRequests(format!(
+            "too many active renders (limit {}); wait for or cancel an existing render",
+            state.config.max_active_renders_per_tenant
+        )));
+    }
     let row = sqlx::query_as::<_, Render>(
         "INSERT INTO renders
             (id, tenant_id, project_id, score_asset_id, recording_asset_id, style,
@@ -798,8 +1329,9 @@ async fn create_render(
     .bind(timeout_text_x)
     .bind(timeout_text_y)
     .bind(body.preview)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
@@ -991,26 +1523,46 @@ async fn read_preview_error(state: &AppState, key: &str) -> Option<String> {
         })
 }
 
-/// Starts a background build for a preview pair, or joins the one
-/// already in flight. The single-flight claim guarantees one build per
-/// pair, and `PreviewCoordinator` bounds how many run at once. Progress
-/// lands in `progress.json`; success installs the bundle + sidecar;
-/// failure writes `error.json` for `GET /preview-bundle` to report.
-fn start_preview_build(
+/// Starts a background build for a preview pair unless one is already
+/// running in this process or another API replica (cross-process lease).
+/// Returns `true` when this call owns the build. The coordinator's
+/// single-flight claim prevents duplicate builds inside one process; the
+/// `preview_leases` row prevents them across replicas. Progress lands in
+/// `progress.json`; success installs the bundle + sidecar; failure writes
+/// `error.json` for `GET /preview-bundle` to report.
+async fn start_preview_build(
     state: &AppState,
     keys: PreviewKeys,
     score_path: std::path::PathBuf,
     recording_path: std::path::PathBuf,
     ink_url: String,
     line_url: String,
-) {
+) -> bool {
     let Some(claim) = state.preview_jobs.claim(&keys.cache_key) else {
-        return;
+        return false;
+    };
+    let owner = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4());
+    let lease_acquired = match preview::try_acquire_lease(&state.db, &keys.cache_key, &owner).await
+    {
+        Ok(true) => true,
+        Ok(false) => {
+            // Another API replica is building this pair right now.
+            drop(claim);
+            return false;
+        }
+        Err(error) => {
+            // Lease storage unavailable: keep the local single-flight and
+            // build rather than stalling previews on a DB hiccup.
+            tracing::warn!(
+                cache_key = %keys.cache_key,
+                "preview lease claim failed: {error}"
+            );
+            false
+        }
     };
     let state = state.clone();
     tokio::spawn(async move {
         let _claim = claim;
-        let _permit = state.preview_jobs.acquire_slot().await;
         let storage = state.storage.clone();
         let _ = storage.delete(&keys.error);
         let _ = storage.delete(&keys.progress);
@@ -1028,45 +1580,81 @@ fn start_preview_build(
             }
         };
         let omer_cache_dir = state.config.omer_cache_dir.clone();
-        let built = tokio::task::spawn_blocking(move || {
-            preview::build_preview_bundle(
-                &score_path,
-                &recording_path,
-                &omer_cache_dir,
-                ink_url,
-                line_url,
-                &mut report_progress,
-            )
-        })
-        .await;
-        let outcome: anyhow::Result<()> = async {
-            let built = match built {
-                Ok(result) => result?,
-                Err(error) => anyhow::bail!("preview task failed: {error}"),
-            };
-            let bundle_bytes = serde_json::to_vec(&built.bundle)?;
-            let meta_bytes = serde_json::to_vec(&preview::BundleMeta {
-                version: preview::BUNDLE_VERSION,
-            })?;
-            let storage = state.storage.clone();
-            let ink_key = keys.ink.clone();
-            let line_key = keys.line.clone();
-            let bundle_key = keys.bundle.clone();
-            let meta_key = keys.meta.clone();
-            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                storage.put_bytes(&ink_key, &built.ink_png)?;
-                storage.put_bytes(&line_key, &built.line_png)?;
-                // Bundle before meta: the meta sidecar is the commit
-                // marker that cache lookups trust.
-                storage.put_bytes(&bundle_key, &bundle_bytes)?;
-                storage.put_bytes(&meta_key, &meta_bytes)?;
-                Ok(())
+        let key_for_lease = keys.cache_key.clone();
+        let owner_for_lease = owner.clone();
+        let state_for_lease = state.clone();
+
+        // The work future owns the bounded preview slot + build; the
+        // select loop below heartbeats the cross-process lease while it
+        // runs (including any time spent queued for a slot).
+        let work = async {
+            let _permit = state.preview_jobs.acquire_slot().await;
+            let built = tokio::task::spawn_blocking(move || {
+                preview::build_preview_bundle(
+                    &score_path,
+                    &recording_path,
+                    &omer_cache_dir,
+                    ink_url,
+                    line_url,
+                    &mut report_progress,
+                )
             })
-            .await
-            .map_err(|error| anyhow::anyhow!("preview store task failed: {error}"))??;
-            Ok(())
-        }
-        .await;
+            .await;
+            let outcome: anyhow::Result<()> = async {
+                let built = match built {
+                    Ok(result) => result?,
+                    Err(error) => anyhow::bail!("preview task failed: {error}"),
+                };
+                let bundle_bytes = serde_json::to_vec(&built.bundle)?;
+                let meta_bytes = serde_json::to_vec(&preview::BundleMeta {
+                    version: preview::BUNDLE_VERSION,
+                })?;
+                let storage = state.storage.clone();
+                let ink_key = keys.ink.clone();
+                let line_key = keys.line.clone();
+                let bundle_key = keys.bundle.clone();
+                let meta_key = keys.meta.clone();
+                tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                    storage.put_bytes(&ink_key, &built.ink_png)?;
+                    storage.put_bytes(&line_key, &built.line_png)?;
+                    // Bundle before meta: the meta sidecar is the commit
+                    // marker that cache lookups trust.
+                    storage.put_bytes(&bundle_key, &bundle_bytes)?;
+                    storage.put_bytes(&meta_key, &meta_bytes)?;
+                    Ok(())
+                })
+                .await
+                .map_err(|error| anyhow::anyhow!("preview store task failed: {error}"))??;
+                Ok(())
+            }
+            .await;
+            outcome
+        };
+        tokio::pin!(work);
+        let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(10));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat.tick().await; // consume the immediate first tick
+        let outcome = loop {
+            tokio::select! {
+                result = &mut work => break result,
+                _ = heartbeat.tick() => {
+                    if lease_acquired {
+                        if let Err(error) = preview::refresh_lease(
+                            &state_for_lease.db,
+                            &key_for_lease,
+                            &owner_for_lease,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                cache_key = %key_for_lease,
+                                "preview lease heartbeat failed: {error}"
+                            );
+                        }
+                    }
+                }
+            }
+        };
         match outcome {
             Ok(()) => {
                 let _ = state.storage.delete(&keys.error);
@@ -1084,7 +1672,11 @@ fn start_preview_build(
             }
         }
         let _ = state.storage.delete(&keys.progress);
+        if lease_acquired {
+            preview::release_lease(&state.db, &keys.cache_key, &owner).await;
+        }
     });
+    true
 }
 
 /// Starts (or joins) a background build for a score/recording pair.
@@ -1132,7 +1724,8 @@ async fn create_preview_bundle(
         recording_path,
         format!("{mask_base}/ink?{query}"),
         format!("{mask_base}/line?{query}"),
-    );
+    )
+    .await;
     Ok((
         StatusCode::ACCEPTED,
         Json(serde_json::json!({ "state": "building" })),
@@ -1163,7 +1756,22 @@ async fn get_preview_bundle(
     if let Some(response) = serve_cached_preview_bundle(&state, &keys).await {
         return Ok(response);
     }
-    if !state.preview_jobs.is_in_flight(&keys.cache_key) {
+    let locally_building = state.preview_jobs.is_in_flight(&keys.cache_key);
+    let remotely_building = if locally_building {
+        false
+    } else {
+        match preview::lease_active(&state.db, &keys.cache_key).await {
+            Ok(active) => active,
+            Err(error) => {
+                tracing::warn!(
+                    cache_key = %keys.cache_key,
+                    "preview lease lookup failed: {error}"
+                );
+                false
+            }
+        }
+    };
+    if !locally_building && !remotely_building {
         if let Some(message) = read_preview_error(&state, &keys.error).await {
             return Err(ApiError::Internal(message));
         }
@@ -1192,7 +1800,8 @@ async fn get_preview_bundle(
             recording_path,
             format!("{mask_base}/ink?{query}"),
             format!("{mask_base}/line?{query}"),
-        );
+        )
+        .await;
     }
     let progress = read_preview_progress(&state, &keys.progress).await;
     Ok((
@@ -1370,6 +1979,7 @@ async fn create_feedback(
     Extension(ctx): Extension<AuthContext>,
     Json(mut report): Json<FeedbackReport>,
 ) -> Result<(StatusCode, Json<FeedbackRow>), ApiError> {
+    check_rate(&state, ctx.tenant_id(), "feedback")?;
     if report.schema > SCHEMA_VERSION {
         return Err(ApiError::BadRequest(format!(
             "feedback schema {} is newer than this server supports ({SCHEMA_VERSION})",
@@ -1651,6 +2261,7 @@ async fn render_events(
 
     let db = state.db.clone();
     let rid = ids.render_id.clone();
+    let mut updates = state.render_updates.subscribe();
 
     let stream = stream! {
         let mut cursor = after.after.unwrap_or(0);
@@ -1714,7 +2325,26 @@ async fn render_events(
                 _ => {}
             }
 
-            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+            // Wait for a NOTIFY for this render (progress/status updates
+            // trigger one, including cancels from this API), with a 5 s
+            // fallback poll in case a notification was missed.
+            let wait_for_update = async {
+                loop {
+                    match updates.recv().await {
+                        Ok(id) if id == rid => break,
+                        Ok(_) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            break;
+                        }
+                    }
+                }
+            };
+            tokio::select! {
+                _ = wait_for_update => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+            }
         }
     };
 
@@ -1975,6 +2605,18 @@ fn percent_encoded(name: &str) -> String {
 // Small helpers
 // ---------------------------------------------------------------------------
 
+/// Enforces the per-tenant mutation budget; returns 429 with a retry hint.
+fn check_rate(state: &AppState, tenant_id: &str, action: &str) -> Result<(), ApiError> {
+    state
+        .rate_limiter
+        .check(tenant_id, action)
+        .map_err(|retry_after| {
+            ApiError::TooManyRequests(format!(
+                "rate limit exceeded; try again in {retry_after}s"
+            ))
+        })
+}
+
 /// Every project-scoped handler checks the project is the tenant's —
 /// foreign rows read as "not found", never as a leak.
 async fn ensure_project(
@@ -2151,6 +2793,34 @@ mod tests {
         );
         assert_eq!(parse_range(Some("bytes=0-"), 0), ByteRange::Unsatisfiable);
         assert_eq!(parse_range(Some("bytes=-0"), 100), ByteRange::Unsatisfiable);
+    }
+
+    #[test]
+    fn upload_validation_infers_kind_and_rejects_bad_backgrounds() {
+        assert_eq!(
+            validate_upload_fields("Score.PDF", None).unwrap(),
+            ("PDF".to_string(), "score".to_string())
+        );
+        assert_eq!(
+            validate_upload_fields("recording.mp4", Some("recording".into()))
+                .unwrap()
+                .1,
+            "recording"
+        );
+        assert_eq!(
+            validate_upload_fields("cover.png", Some("background".into()))
+                .unwrap()
+                .1,
+            "background"
+        );
+        assert!(matches!(
+            validate_upload_fields("song.pdf", Some("background".into())),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            validate_upload_fields("song.mp3", Some("bogus".into())),
+            Err(ApiError::BadRequest(_))
+        ));
     }
 
     #[test]

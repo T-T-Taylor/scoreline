@@ -93,6 +93,11 @@ pub struct ExportJob {
     pub timeout_text_x: f32,
     /// Normalized vertical centre of the promo card (`0.5` = centered).
     pub timeout_text_y: f32,
+    /// Video encoder override: `"auto"` (NVENC if usable, else libx264),
+    /// `"libx264"`, or `"h264_nvenc"`. `None` keeps the FFmpeg default.
+    pub encoder_codec: Option<String>,
+    /// Thread cap per software encode; `None` lets the encoder choose.
+    pub encoder_threads: Option<u32>,
 }
 
 impl Default for ExportJob {
@@ -124,6 +129,8 @@ impl Default for ExportJob {
             timeout_text_color: Color::WHITE,
             timeout_text_x: DEFAULT_TIMEOUT_TEXT_X,
             timeout_text_y: DEFAULT_TIMEOUT_TEXT_Y,
+            encoder_codec: None,
+            encoder_threads: None,
         }
     }
 }
@@ -406,13 +413,17 @@ pub fn run_job(
         config,
         sheet,
         window: job.window,
-        encoder: match job.preview {
-            Some(_) => scoreline_video_io::VideoEncoderOptions {
-                preset: Some("ultrafast".into()),
-                crf: Some(28),
-                ..scoreline_video_io::VideoEncoderOptions::default()
-            },
-            None => scoreline_video_io::VideoEncoderOptions::default(),
+        encoder: scoreline_video_io::VideoEncoderOptions {
+            codec: job.encoder_codec.clone(),
+            threads: job.encoder_threads,
+            ..match job.preview {
+                Some(_) => scoreline_video_io::VideoEncoderOptions {
+                    preset: Some("ultrafast".into()),
+                    crf: Some(28),
+                    ..scoreline_video_io::VideoEncoderOptions::default()
+                },
+                None => scoreline_video_io::VideoEncoderOptions::default(),
+            }
         },
         decode_size: job.preview,
         output_size: job.output_size,

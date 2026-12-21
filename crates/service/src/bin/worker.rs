@@ -39,6 +39,8 @@ async fn main() -> anyhow::Result<()> {
         http,
         config: std::sync::Arc::new(config),
         preview_jobs,
+        render_updates: scoreline_service::notifications::channel(),
+        rate_limiter: std::sync::Arc::new(scoreline_service::rate_limit::RateLimiter::new(0)),
     };
 
     // Crash recovery: re-queue renders whose worker stopped

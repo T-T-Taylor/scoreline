@@ -132,6 +132,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         timeout_text_color: cli.timeout_text_color,
         timeout_text_x: cli.timeout_text_x,
         timeout_text_y: cli.timeout_text_y,
+        encoder_codec: None,
+        encoder_threads: None,
     };
     let stats = run_job(
         &job,

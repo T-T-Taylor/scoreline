@@ -12,8 +12,10 @@ serves the built Svelte app when `SCORELINE_STATIC_DIR` is set. The Phase-1
 `local` tenant. GHL login uses the marketplace chooselocation flow, exchanges
 the code for a Location token, and reads workspace/user names from the
 `/locations/{id}` and `/users/{id}` APIs (best-effort). Quick preview renders
-(480p draft of a short window) are part of the render queue. Still ahead:
-presigned uploads/S3 and a true live stream.
+(480p draft of a short window) are part of the render queue. Large
+recordings upload in resumable chunks (so they pass proxy body caps), and
+the stack runs under user-level systemd units. Still ahead: S3/MinIO
+storage with presigned uploads (the `Storage` trait is ready for it).
 
 ## Running locally
 
@@ -62,6 +64,14 @@ sheet-band loops are many times slower in a debug build:
 | `SCORELINE_PREVIEW_CONCURRENCY` | `2` | live-preview bundle builds the API runs at once (others queue) |
 | `SCORELINE_WORKER_CONCURRENCY` | `1` | renders each worker process runs in parallel |
 | `SCORELINE_RENDER_LEASE_SECS` | `120` | re-queue a render whose worker stopped heartbeating after this |
+| `SCORELINE_VIDEO_ENCODER` | `auto` | `auto` (try `h264_nvenc`, fall back to libx264), `libx264`, or `h264_nvenc` |
+| `SCORELINE_ENCODE_THREADS` | derived | libx264 thread cap per encode; when worker concurrency > 1 and unset: `cores / concurrency` (clamped 2–8); `0` = encoder default |
+| `SCORELINE_MAX_ACTIVE_RENDERS_PER_TENANT` | `20` | non-terminal renders (`queued`+`running`+`cancelling`) a tenant may hold at once |
+| `SCORELINE_MAX_ACTIVE_UPLOADS` | `8` | unfinished chunked-upload sessions per tenant |
+| `SCORELINE_MUTATION_RATE_PER_MINUTE` | `120` | per-tenant budget for project/upload/render/feedback creation; `0` disables |
+| `SCORELINE_UPLOAD_RETENTION_HOURS` | `24` | age at which abandoned uploads/temp files/stale OMR scratch dirs are cleaned |
+| `SCORELINE_OUTPUT_RETENTION_DAYS` | `0` | delete completed render outputs older than N days (`0` keeps forever) |
+| `SCORELINE_PREVIEW_RETENTION_DAYS` | `0` | delete preview cache dirs untouched for N days (`0` keeps forever) |
 | `SCORELINE_APP_URL` | `http://localhost:5173` | where the browser lands post-login |
 | `GHL_CLIENT_ID` / `GHL_CLIENT_SECRET` | — | marketplace app — set to enable GHL login |
 | `GHL_REDIRECT_URI` | `http://localhost:5173/api/auth/callback/scoreline` | |
@@ -98,9 +108,14 @@ POST  /api/auth/logout                      → clears session cookie
 GET   /api/auth/me                          → { auth, user, tenant } — 401 when logged out
 POST  /api/projects                         { name } → project
 GET   /api/projects                         → [project]
-POST  /api/projects/{p}/assets              multipart (file[, kind]) → asset
+POST  /api/projects/{p}/assets              multipart (file[, kind]) → asset (legacy/small files)
 GET   /api/projects/{p}/assets              → [asset]
 GET   /api/assets/{id}/file                 → bytes (inline; ?download=1 saves; supports Range)
+POST  /api/projects/{p}/uploads             { file_name, kind?, size } → 201 upload session
+GET   /api/projects/{p}/uploads/{u}         → session { uploaded, chunk_size, completed, asset_id }
+PUT   /api/projects/{p}/uploads/{u}/chunk?offset=N  raw bytes → append a chunk (≤ 32 MiB; 409 on offset mismatch)
+POST  /api/projects/{p}/uploads/{u}/complete → asset (idempotent; 409 while incomplete)
+DELETE /api/projects/{p}/uploads/{u}        → 204, drops the session and scratch file
 POST  /api/projects/{p}/renders             { score_asset_id, recording_asset_id,
                                               style: "sheet"|"falling",
                                               falling_style?: "classic"|"neon"|"minimal",
@@ -197,6 +212,39 @@ served media supports single-range requests so `<video>` seeking works.
    redirects back to `SCORELINE_APP_URL/?login_error=…`; the login page
    shows the message and strips the query param.
 
+### Chunked uploads
+
+Recordings are routinely 130–180 MB, which is over Cloudflare's 100 MB
+proxy request-body cap (and long single-request uploads also risk its
+100 s timeout). The web client therefore uploads in resumable chunks via
+`/api/projects/{p}/uploads`:
+
+1. `POST .../uploads { file_name, kind?, size }` validates the
+   file name/kind/size (same rules as multipart, 4 GiB max), enforces the
+   per-tenant active-upload quota, creates a scratch file under
+   `SCORELINE_DATA_DIR/tmp/uploads/<upload-id>.upload`, and returns
+   `chunk_size` (4 MiB). `uploaded` starts at 0.
+2. `PUT .../uploads/{u}/chunk?offset=N` appends raw bytes at `N`. `N`
+   must equal the session's current `uploaded` byte count, otherwise the
+   server answers `409` with the actual offset; `GET .../uploads/{u}`
+   reports `uploaded` so a retried client resumes from what the server
+   actually has instead of starting over. Each chunk is capped at 32 MiB
+   (4 MiB × 8) and may not exceed the declared `size`; oversized chunks
+   are rejected while streaming and the scratch file is truncated back
+   to the last committed offset.
+3. `POST .../uploads/{u}/complete` verifies all bytes arrived, moves the
+   scratch file into `assets/`, inserts the `assets` row, and returns
+   `201` with the asset. Calling complete again returns the same asset
+   (idempotent retry after a lost response).
+4. `DELETE .../uploads/{u}` cancels an in-progress session and removes
+   its scratch file. Sessions idle for `SCORELINE_UPLOAD_RETENTION_HOURS`
+   are removed by the hourly housekeeping task (along with orphaned
+   scratch files).
+
+The legacy multipart `POST .../assets` endpoint remains for small files
+and tooling. The browser always uses the chunked path and reports upload
+progress in the project workspace.
+
 ### Live preview bundles
 
 `POST /api/projects/{p}/preview-bundle { score_asset_id, recording_asset_id }`
@@ -211,6 +259,15 @@ finished bundle, and 500 `{ "error": "…" }` reports a failed build. The
 older `GET /preview-progress`, `GET /preview-version` and mask endpoints
 remain available.
 
+Build ownership is also coordinated across API replicas through the
+`preview_leases` table: a build inserts a lease for its cache key (owner =
+`<pid>-<uuid>`, 45 s TTL, refreshed every 10 s while running). A second
+API process seeing that lease answers `202 building` and polls the shared
+`progress.json` instead of starting duplicate OMR/DTW work. If the API
+crashes mid-build, the lease expires within 45 s and the next poll claims
+it and restarts the build. A finished/failed build releases its lease (and
+writes `error.json` on failure); expired rows are swept by housekeeping.
+
 ### Render workers and scaling
 
 Queued renders are claimed with `FOR UPDATE SKIP LOCKED`, so several worker
@@ -223,6 +280,73 @@ are guarded by the claiming `worker_id`, so a reclaimed render can never be
 overwritten by its old worker. OMR page results are cached atomically under
 `SCORELINE_DATA_DIR/cache/omr`; every transcription uses its own temporary
 scratch directory.
+
+**Notifications:** triggers on `renders` (`INSERT`/status/progress changes)
+and `render_events` call `pg_notify('scoreline_renders', <render id>)`. The
+API keeps one reconnecting `PgListener` connection and fans IDs out over a
+broadcast channel; each SSE watcher waits for its render ID and then queries
+events/status, with a 5 s fallback poll for missed notifications. Progress
+and terminal events arrive immediately instead of on a 750 ms poll loop.
+
+**Per-tenant limits:** creating a render takes a per-tenant row lock and
+rejects with `429` when the tenant already has
+`SCORELINE_MAX_ACTIVE_RENDERS_PER_TENANT` non-terminal renders; active
+upload sessions are limited the same way (`SCORELINE_MAX_ACTIVE_UPLOADS`).
+Project, upload-session, render and feedback creation also pass through an
+in-process per-tenant sliding-window limiter
+(`SCORELINE_MUTATION_RATE_PER_MINUTE`, `429` with a retry hint). With a
+single API process this is the whole deployment; if you run several API
+replicas, move the limiter to a shared store or enforce it at the edge.
+
+**Video encoding:** `SCORELINE_VIDEO_ENCODER=auto` (default) tries FFmpeg's
+`h264_nvenc` (GPU NVENC) for each encoder instance and silently falls back
+to libx264 if NVENC cannot be opened (no GPU/driver, or all NVENC sessions
+busy); `libx264` forces software, `h264_nvenc` requires the GPU encoder.
+Presets and CRF map to NVENC's `p1`–`p7` and VBR/CQ settings. With
+`SCORELINE_WORKER_CONCURRENCY > 1`, `SCORELINE_ENCODE_THREADS` (default
+`cores / concurrency`, clamped 2–8) caps libx264 threads per job so
+concurrent encodes do not oversubscribe the CPU. NVENC works in WSL when
+`/usr/lib/wsl/lib/libnvidia-encode.so.1` is present; the falling-notes wgpu
+renderer still falls back to lavapipe because WSL has no NVIDIA Vulkan ICD.
+
+### Housekeeping, retention and supervision
+
+The API runs a housekeeping pass at startup and hourly:
+
+- deletes chunked-upload sessions older than `SCORELINE_UPLOAD_RETENTION_HOURS`
+  and orphaned `tmp/uploads/*.upload` files not referenced by a live session;
+- removes crashed-render staging files under `tmp/` and stale
+  `scoreline-omr-*` scratch directories in the system temp dir older than
+  the retention window;
+- removes preview `error.json` markers older than one hour and stale
+  `progress.json` files, dropping empty preview directories;
+- deletes preview cache directories untouched for
+  `SCORELINE_PREVIEW_RETENTION_DAYS` (when non-zero);
+- deletes outputs whose completed render is older than
+  `SCORELINE_OUTPUT_RETENTION_DAYS` (when non-zero), clearing `result_key`
+  on the render row; both retention knobs default to `0` (keep forever);
+- deletes expired `preview_leases` rows older than a day.
+
+`deploy/systemd/` contains user-level units for `scoreline-api`,
+`scoreline-worker` and `scoreline-tunnel` (working directory
+`~/scoreline`, environment from `~/scoreline/.env`, plus the OMR/pdfium
+paths the binaries need, and `Restart=always` with no start-rate limit).
+Install them with:
+
+```console
+$ bash deploy/install-systemd.sh
+$ systemctl --user status scoreline-api scoreline-worker scoreline-tunnel
+$ journalctl --user -u scoreline-api -u scoreline-worker -u scoreline-tunnel -f
+```
+
+The units need `systemd=true` in `/etc/wsl.conf` (already configured) and
+user lingering (`loginctl enable-linger $USER`, which the script tries to
+enable) so they start at boot without an interactive login. The Postgres
+container uses `--restart unless-stopped`; if Postgres is not ready yet when
+the units start, both services keep retrying (`RestartSec=3`). Stop any
+manually started `api`/`worker`/`cloudflared` processes before enabling the
+units the first time, or port 8080/tunnel will conflict. The older helper
+scripts under `/tmp` are superseded by `systemctl --user restart ...`.
 
 ### Dev login
 
@@ -240,11 +364,15 @@ Compose defaults the flag to `false`.
 ## How it fits together
 
 ```
-api (axum) ──┬── Postgres: tenants · users · projects · assets · renders · render_events
-             └── SSE: replays render_events for one render
+api (axum) ──┬── Postgres: tenants · users · projects · assets · renders ·
+             │            render_events · uploads · preview_leases
+             ├── SSE: replays render_events for one render, woken by
+             │        PgListener on pg_notify('scoreline_renders', …)
+             └── housekeeping: hourly cleanup of stale uploads/temp/previews
 worker ──────┴── claims renders (FOR UPDATE SKIP LOCKED), runs
                  scoreline-export::run_job, persists Progress events
-shared volume ─ assets/ (uploads) · outputs/ · cache/omr (warm OMR cache)
+shared volume ─ assets/ (uploads) · outputs/ · tmp/uploads (chunk sessions) ·
+                previews/ (bundles + masks) · cache/omr (warm OMR cache)
 ```
 
 - `tenants` is keyed by GHL `location_id` (`local` in dev) and carries the

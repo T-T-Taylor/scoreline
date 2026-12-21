@@ -11,8 +11,11 @@ pub mod auth;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod housekeeping;
 pub mod models;
+pub mod notifications;
 pub mod preview;
+pub mod rate_limit;
 pub mod storage;
 pub mod worker;
 
@@ -35,4 +38,9 @@ pub struct AppState {
     /// Single-flight + bounded-concurrency gate for live-preview bundle
     /// builds (API process; unused by the worker).
     pub preview_jobs: Arc<preview::PreviewCoordinator>,
+    /// Cross-process fan-out of `scoreline_renders` NOTIFY payloads (API
+    /// process; the worker gets an unused channel).
+    pub render_updates: tokio::sync::broadcast::Sender<String>,
+    /// Per-tenant mutation rate limiter (API process).
+    pub rate_limiter: Arc<rate_limit::RateLimiter>,
 }

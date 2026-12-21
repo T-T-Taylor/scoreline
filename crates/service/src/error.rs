@@ -14,6 +14,10 @@ pub enum ApiError {
     NotFound,
     #[error("unauthorized")]
     Unauthorized,
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    TooManyRequests(String),
     #[error("internal: {0}")]
     Internal(String),
 }
@@ -40,6 +44,8 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(message) => (StatusCode::BAD_REQUEST, message.clone()),
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
             ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".into()),
+            ApiError::Conflict(message) => (StatusCode::CONFLICT, message.clone()),
+            ApiError::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message.clone()),
             ApiError::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message.clone()),
         };
         (status, Json(serde_json::json!({ "error": message, "status": status.as_u16() })))

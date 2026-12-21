@@ -1,0 +1,24 @@
+[Unit]
+Description=Scoreline render worker
+Documentation=https://github.com/scoreline
+After=network-online.target
+Wants=network-online.target
+# Keep retrying forever while Postgres/Docker finishes coming up after a boot.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h/scoreline
+EnvironmentFile=%h/scoreline/.env
+Environment=PATH=/opt/omr/bin:%h/.venvs/omr/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=SCORELINE_PDFIUM_LIB=%h/scoreline/testdata/lib/libpdfium.so
+Environment=AUDIVERIS_BIN=/opt/audiveris/bin/Audiveris
+ExecStart=%h/scoreline/target/release/worker
+Restart=always
+RestartSec=3
+# A terminated worker's running render is re-queued by the lease sweeper
+# once SCORELINE_RENDER_LEASE_SECS has elapsed.
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

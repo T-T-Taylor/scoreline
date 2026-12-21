@@ -77,6 +77,7 @@
   let scoreAssetId = $state("");
   let recordingAssetId = $state("");
   let busy = $state(false);
+  let uploadProgress = $state<{ name: string; percent: number } | null>(null);
   let liveEventsByRender = $state<Record<string, { at: string; text: string }[]>>({});
   let scoreInput = $state<HTMLInputElement | null>(null);
   let recordingInput = $state<HTMLInputElement | null>(null);
@@ -286,8 +287,13 @@
     if (!file || !project) return;
     message = "";
     busy = true;
+    uploadProgress = { name: file.name, percent: 0 };
     try {
-      const asset = await uploadAsset(project.id, file, kind);
+      const asset = await uploadAsset(project.id, file, kind, (uploaded, total) => {
+        const percent =
+          total > 0 ? Math.min(100, Math.round((uploaded / total) * 100)) : 100;
+        uploadProgress = { name: file.name, percent };
+      });
       assets = [asset, ...assets];
       if (kind === "score") {
         scoreAssetId = scoreAssetId || asset.id;
@@ -305,6 +311,7 @@
       message = error instanceof Error ? error.message : String(error);
     } finally {
       busy = false;
+      uploadProgress = null;
     }
   }
 
@@ -772,6 +779,11 @@
             </button>
           </div>
         </div>
+        {#if uploadProgress}
+          <p class="hint upload-progress" role="status">
+            Uploading {uploadProgress.name}… {uploadProgress.percent}%
+          </p>
+        {/if}
         {#if assets.length > 0}
           <table class="assets">
             <thead>
