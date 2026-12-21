@@ -138,7 +138,7 @@ GET   /api/projects/{p}/renders/{r}/output  → annotated MP4 (when completed; i
 POST  /api/feedback                         { FeedbackReport } → feedback row
 GET   /api/feedback?project_id=&kind=       → [feedback row]
 GET   /api/feedback/{id}                    → { row, report }
-POST  /api/feedback/{id}/status             { status: open|reviewed|planned|declined }
+POST  /api/feedback/{id}/status             { status: open|reviewed|planned|declined|fixed }
 GET   /api/feedback/{id}/report             → report.json
 GET   /api/feedback/{id}/markdown           → report.md
 GET   /api/feedback/{id}/screenshot         → screenshot.png (when attached)
@@ -147,7 +147,11 @@ GET   /api/feedback/{id}/screenshot         → screenshot.png (when attached)
 Feedback rows are tenant-scoped and live in `feedback`, with the full
 bundle under `feedback/<id>/` on the shared volume. External clients
 post the same `FeedbackReport` JSON with a bearer API key; the web app
-posts from the browser session. `preview: true` asks for a 480p
+posts from the browser session. The local `scoreline-feedback-agent`
+systemd unit watches that shared volume, screens new reports, moves
+accepted items to `planned`, completed fixes to `fixed`, rejected items
+to `declined`, and items needing clarification to `reviewed` (see
+`scripts/feedback_agent.py`). `preview: true` asks for a 480p
 `ultrafast` draft — the worker still runs the same OMR and alignment, so
 progress events are indistinguishable.
 

@@ -7,7 +7,7 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-SERVICES=(scoreline-api.service scoreline-worker.service scoreline-tunnel.service)
+SERVICES=(scoreline-api.service scoreline-worker.service scoreline-tunnel.service scoreline-feedback-agent.service)
 
 if [[ "$(id -u)" -eq 0 ]]; then
   echo "Run this as the normal scoreline user, not root (user systemd units)." >&2
@@ -23,6 +23,9 @@ if [[ "$REPO_DIR" != "$HOME/scoreline" ]]; then
 fi
 if [[ ! -x "$HOME/.local/bin/cloudflared" ]]; then
   echo "Warning: $HOME/.local/bin/cloudflared is not executable; tunnel unit will fail." >&2
+fi
+if [[ ! -x "$HOME/.opencode/bin/opencode" ]] && ! command -v opencode >/dev/null 2>&1; then
+  echo "Warning: opencode is not installed; scoreline-feedback-agent cannot screen or work on feedback." >&2
 fi
 
 mkdir -p "$UNIT_DIR"
@@ -48,5 +51,5 @@ for unit in "${SERVICES[@]}"; do
   printf '%-28s %s\n' "$unit" "$state"
 done
 echo
-echo "Logs: journalctl --user -u scoreline-api -u scoreline-worker -u scoreline-tunnel -f"
+echo "Logs: journalctl --user -u scoreline-api -u scoreline-worker -u scoreline-tunnel -u scoreline-feedback-agent -f"
 echo "If a manually started api/worker/tunnel still holds port 8080 or the tunnel, stop it and rerun."

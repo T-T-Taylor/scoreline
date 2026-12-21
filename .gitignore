@@ -28,3 +28,7 @@ Thumbs.db
 
 # Persistent local service data (uploads, outputs, OMR cache)
 /service-data
+
+# Python cache
+__pycache__/
+*.pyc

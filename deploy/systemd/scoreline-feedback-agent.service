@@ -1,0 +1,27 @@
+[Unit]
+Description=Scoreline autonomous feedback intake and fix worker
+Documentation=https://github.com/scoreline
+After=network-online.target scoreline-api.service
+Wants=network-online.target
+# A provider credit outage can park the queue for a long time; never let
+# systemd give up restarting the worker.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h/scoreline
+EnvironmentFile=%h/scoreline/.env
+Environment=PATH=%h/.opencode/bin:/opt/omr/bin:%h/.venvs/omr/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+Environment=SCORELINE_PDFIUM_LIB=%h/scoreline/testdata/lib/libpdfium.so
+Environment=AUDIVERIS_BIN=/opt/audiveris/bin/Audiveris
+ExecStart=/usr/bin/python3 %h/scoreline/scripts/feedback_agent.py run
+Restart=always
+RestartSec=5
+# Stop the whole process group (including the active opencode run) cleanly;
+# state is saved with the item requeued and its session resumed later.
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

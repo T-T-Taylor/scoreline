@@ -372,6 +372,49 @@ the `report.json` / `report.md` / `screenshot.png` bundle under
 `feedback/<id>/`. See `crates/service/README.md` for running the stack
 locally.
 
+### Autonomous feedback worker
+
+`scripts/feedback_agent.py` runs as the `scoreline-feedback-agent` user
+systemd unit and watches `service-data/feedback/`. On first start it
+baselines reports already on disk (so historical feedback is not replayed);
+after that every new report is picked up within a couple of seconds:
+
+1. **Screen** — an OpenCode agent reads the report and decides `accept`
+   (valid and in scope), `decline` (retraction, spam, duplicate/already
+   fixed, out of scope) or `needs_info` (too vague or needs a human
+   decision). Accepted items become `planned`, declined `declined`, and
+   needs-info `reviewed` in the `feedback` table.
+2. **Wait list** — only one item is screened or implemented at a time.
+   Reports arriving while a fix is running are discovered by the watcher
+   thread, persisted in `service-data/feedback-agent/state.json`, and
+   processed FIFO afterwards (pending reports are screened before queued
+   work starts, so a retraction can cancel an older queued item). An
+   interrupted run keeps its OpenCode session id and is resumed rather
+   than restarted.
+3. **Work** — an accepted item launches an autonomous engineer session
+   that reads the report, fixes/implement the request, adds regression
+   tests, runs the workspace checks, commits, and (with
+   `SCORELINE_AGENT_DEPLOY=1`, the default) rebuilds/restarts affected
+   services and verifies public `/health`. Completed items become `fixed`.
+4. **Credit wait** — if the provider reports insufficient credits/quota or
+   a rate limit, the active item is parked in `needs_credits_*` and every
+   queued item waits with it. The worker probes again every
+   `SCORELINE_AGENT_CREDIT_RETRY_SECS` (default 300 s); when a refresh
+   succeeds it resumes the interrupted session and drains the wait list.
+
+Inspect or steer it with:
+
+```console
+$ python3 scripts/feedback_agent.py status          # active item, wait list, credit wait
+$ python3 scripts/feedback_agent.py enqueue <id>    # queue an older report deliberately
+$ journalctl --user -u scoreline-feedback-agent -f  # live log
+```
+
+State, agent verdicts/results and per-item JSON/stderr transcripts live in
+`service-data/feedback-agent/`. Tuning knobs are documented in
+`.env.example`; `deploy/install-systemd.sh` installs the unit alongside the
+API, worker and tunnel.
+
 ## Conventions
 
 * **Times are seconds, `f64`**, everywhere; MIDI ticks convert through the
