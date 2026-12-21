@@ -497,6 +497,14 @@ export interface SheetPreview {
   default_band: [number, number, number, number];
 }
 
+/** Where the recording's performance sits on the printed score when it
+ * covers only a contiguous excerpt; notes/strip cover just that excerpt. */
+export interface PreviewExcerpt {
+  score_start: number;
+  score_end: number;
+  notes: number;
+}
+
 export interface PreviewBundle {
   version: number;
   audio_duration: number;
@@ -511,6 +519,7 @@ export interface PreviewBundle {
   music_end: number;
   notes: PreviewNote[];
   sheet: SheetPreview;
+  excerpt?: PreviewExcerpt | null;
 }
 
 /** Live progress of a preview-bundle build. */

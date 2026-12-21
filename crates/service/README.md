@@ -266,11 +266,21 @@ alignment must pass the note-level reliability guard in
 confidence, the share of distinct printed onsets landing within 60 ms of a
 detected recording attack, and the share of notes whose pitch class is among
 the recording's three strongest chroma bins at their aligned time. A wrong
-piece or a recording that performs only an excerpt fails with a 500 whose
-error names the metrics (e.g. `could not reliably align the score to the
-recording (confidence 0.53, median note confidence 0.30, …) — …`) instead of
-producing highlights that run ahead of the recording. Passing bundles record
-the same metrics in `alignment_qa` (schema version 41).
+piece that does not match anywhere fails with a 500 whose error names the
+metrics (e.g. `could not reliably align the score to the recording
+(confidence 0.53, median note confidence 0.30, …) — …`).
+
+When the whole-score alignment fails but the recording performs a contiguous
+excerpt of the score (an ad clip, a demo of the last page, etc.),
+`find_score_excerpt` nominates the matching score span over the same coarse
+chroma/attack costs and the slice is aligned on its own; padded boundary
+notes are trimmed by note-level evidence and the usual reliability guard must
+still pass. Passing excerpt previews carry notes/highlights/masks only for
+that excerpt, a strip cropped to the excerpt's measures, a `score_time_offset`
+in the timeline, and `excerpt: { score_start, score_end, notes }` in the
+bundle (schema version 42+; current bundle version 43). A recording that
+matches neither the whole score nor any excerpt is rejected exactly as
+before; passing full bundles keep their old shape with `excerpt` absent.
 
 Build ownership is also coordinated across API replicas through the
 `preview_leases` table: a build inserts a lease for its cache key (owner =

@@ -35,7 +35,7 @@ use scoreline_sheet::{SheetLayer, StripOptions, DEFAULT_BAND, PLAYHEAD_FRACTION}
 /// Bundle schema revision: bumped whenever the bundle's fields change
 /// meaning (new QA fields, geometry semantics) so cached bundles from
 /// an older build are rebuilt instead of served.
-pub const BUNDLE_VERSION: u32 = 41;
+pub const BUNDLE_VERSION: u32 = 43;
 
 /// One aligned note in audio time — everything the falling-notes layout
 /// needs and the sheet view's timing checks use.
@@ -105,6 +105,15 @@ pub struct PreviewAlignmentQa {
     pub audio_span_seconds: f64,
 }
 
+/// Where the recording's performance sits on the printed score when it
+/// covers only a contiguous excerpt (schema 42+; bundles are version 43+).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewExcerptInfo {
+    pub score_start: f64,
+    pub score_end: f64,
+    pub notes: usize,
+}
+
 /// The complete preview bundle returned by the API and cached on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewBundle {
@@ -125,6 +134,10 @@ pub struct PreviewBundle {
     /// bundles built before this existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alignment_qa: Option<PreviewAlignmentQa>,
+    /// Present when the recording performs only a contiguous excerpt of
+    /// the printed score; the notes/strip cover just that excerpt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<PreviewExcerptInfo>,
 }
 
 /// Everything one bundle build produced.
@@ -369,11 +382,7 @@ pub async fn try_acquire_lease(
 }
 
 /// Extends a lease this process still owns (no-op if lost).
-pub async fn refresh_lease(
-    db: &sqlx::PgPool,
-    cache_key: &str,
-    owner: &str,
-) -> anyhow::Result<()> {
+pub async fn refresh_lease(db: &sqlx::PgPool, cache_key: &str, owner: &str) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE preview_leases
             SET expires_at = now() + make_interval(secs => $3)
@@ -466,6 +475,18 @@ pub fn build_preview_bundle(
     let score = prepared.score;
     let strip = prepared.strip;
     let aligned = prepared.aligned;
+    let excerpt = prepared.excerpt;
+    if let Some(excerpt) = excerpt {
+        tracing::info!(
+            score_start = excerpt.score_start,
+            score_end = excerpt.score_end,
+            notes = excerpt.notes,
+            "recording performs a score excerpt ({:.2}s–{:.2}s, {} notes); notes and strip cropped to it",
+            excerpt.score_start,
+            excerpt.score_end,
+            excerpt.notes
+        );
+    }
     let confidence = aligned.overall_confidence();
     let quality = aligned.quality(&chroma);
     tracing::info!("alignment QA: {}", quality.summary());
@@ -547,6 +568,11 @@ pub fn build_preview_bundle(
             pitch_top3_rate: quality.pitch_top3_rate,
             score_span_seconds: quality.score_span_seconds,
             audio_span_seconds: quality.audio_span_seconds,
+        }),
+        excerpt: excerpt.map(|excerpt| PreviewExcerptInfo {
+            score_start: excerpt.score_start,
+            score_end: excerpt.score_end,
+            notes: excerpt.notes,
         }),
     };
     // The build audits itself: a bundle whose notes do not light says

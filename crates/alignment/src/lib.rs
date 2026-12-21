@@ -85,7 +85,8 @@ pub const MIN_RELIABLE_ONSET_ALIGNMENT: f64 = 0.70;
 pub const MIN_RELIABLE_PITCH_TOP3: f64 = 0.70;
 
 pub use dtw::{
-    align, align_with_movements, audio_attacks, audio_attacks_with_onsets, chroma_flux, AlignmentError, AlignmentOptions,
-    AlignmentQuality, AlignmentResult,
+    align, align_with_movements, audio_attacks, audio_attacks_with_onsets, chroma_flux,
+    find_score_excerpt, AlignmentError, AlignmentOptions, AlignmentQuality, AlignmentResult,
+    ScoreExcerpt,
 };
 pub use score_chroma::{box_smooth, note_chroma_pattern, synthesized_score_chroma};

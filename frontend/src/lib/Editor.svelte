@@ -3270,7 +3270,7 @@
     </label>
     {#if bundle}
       <span class="editor-meta">
-        {bundle.notes.length} notes · {bundle.sheet.highlights.length} noteheads · confidence {bundle.confidence.toFixed(2)}
+        {bundle.excerpt ? "score excerpt · " : ""}{bundle.notes.length} notes · {bundle.sheet.highlights.length} noteheads · confidence {bundle.confidence.toFixed(2)}
       </span>
     {/if}
   </div>

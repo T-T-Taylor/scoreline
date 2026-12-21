@@ -84,8 +84,11 @@ impl AlignmentResult {
             .iter()
             .map(|note| note.confidence.clamp(0.0, 1.0))
             .collect();
-        let mean_note_confidence =
-            confidences.iter().map(|value| f64::from(*value)).sum::<f64>() / count as f64;
+        let mean_note_confidence = confidences
+            .iter()
+            .map(|value| f64::from(*value))
+            .sum::<f64>()
+            / count as f64;
         confidences.sort_by(|a, b| a.total_cmp(b));
         let median_note_confidence = f64::from(confidences[count / 2]);
         let weak_note_fraction = confidences
@@ -144,8 +147,7 @@ impl AlignmentResult {
                     if !(value > 0.0) {
                         return false;
                     }
-                    frame.iter().filter(|&&other| other > value).count()
-                        < PITCH_PRESENT_TOP_BINS
+                    frame.iter().filter(|&&other| other > value).count() < PITCH_PRESENT_TOP_BINS
                 })
                 .count();
             Some(hits as f64 / count as f64)
@@ -249,7 +251,8 @@ impl AlignmentQuality {
         if self.median_note_confidence < crate::MIN_RELIABLE_MEDIAN_NOTE_CONFIDENCE {
             failures.push(format!(
                 "median note confidence {:.2} is below {:.2}",
-                self.median_note_confidence, crate::MIN_RELIABLE_MEDIAN_NOTE_CONFIDENCE
+                self.median_note_confidence,
+                crate::MIN_RELIABLE_MEDIAN_NOTE_CONFIDENCE
             ));
         }
         if let Some(rate) = self.onset_alignment_rate {
@@ -649,7 +652,8 @@ pub fn align_with_movements(
         .segments
         .as_ref()
         .map(|segments| {
-            let mut bounds: Vec<usize> = segments.iter().map(|segment| segment.score_start).collect();
+            let mut bounds: Vec<usize> =
+                segments.iter().map(|segment| segment.score_start).collect();
             if let Some(last) = segments.last() {
                 bounds.push(last.score_end);
             }
@@ -742,6 +746,399 @@ pub fn align_with_movements(
         .with_audio_attacks(attack_times)
         .with_music_span(music_start, music_end),
         mean_path_cost: fit.mean_cost,
+    })
+}
+
+/// A contiguous run of notes (indices into the caller's sorted note
+/// list) that a recording performs when it covers only an excerpt of
+/// the printed score.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoreExcerpt {
+    /// Inclusive first note index in the caller's note slice. Includes
+    /// one coarse block of padding at each edge when such padding
+    /// contains notes.
+    pub first_note: usize,
+    /// Exclusive end note index.
+    pub end_note: usize,
+    /// First included note's score-time start.
+    pub score_start: f64,
+    /// Latest score-time end among the included notes.
+    pub score_end: f64,
+    /// Start of the unpadded coarse path window (score seconds); notes
+    /// starting before it are padding candidates the full-resolution
+    /// pass decides whether to keep.
+    pub core_start_time: f64,
+    /// End of the unpadded coarse path window (score seconds); notes
+    /// starting at or after it are padding candidates.
+    pub core_end_time: f64,
+}
+
+/// Locates which contiguous stretch of the score a partial recording
+/// performs. This is a coarse, global, open-begin/open-end search over
+/// the same block-level chroma/attack costs as the full alignment: the
+/// score may start and end anywhere, while the recording's music span
+/// is consumed end to end. It only nominates a candidate span — callers
+/// must still align that slice at full resolution and run the normal
+/// reliability guard, because same-key wrong music can nominate a span
+/// that does not actually explain the recording.
+///
+/// `notes` must be in ascending start-time order (transcription's
+/// order), and `options` should match the full alignment's smoothing.
+pub fn find_score_excerpt(
+    notes: &[NoteEvent],
+    audio: &ChromaFeatures,
+    options: AlignmentOptions,
+) -> Option<ScoreExcerpt> {
+    let hop = audio.hop_time;
+    if notes.len() < 4
+        || audio.frames.is_empty()
+        || hop <= 0.0
+        || audio.energies.len() != audio.frames.len()
+        || notes
+            .windows(2)
+            .any(|pair| pair[1].start_time < pair[0].start_time)
+    {
+        return None;
+    }
+    let score_duration = notes
+        .iter()
+        .map(|note| note.end_time)
+        .fold(0.0_f64, f64::max);
+    if score_duration <= 0.0 {
+        return None;
+    }
+    let score_frames = ((score_duration / hop).ceil() as usize).max(1);
+    let mut score = synthesized_score_chroma(notes, hop, score_frames);
+    box_smooth(&mut score, options.score_smoothing_half_frames);
+    let mut score_onsets = vec![false; score_frames];
+    for note in notes {
+        let frame = frame_of(note.start_time, hop, score_frames);
+        score_onsets[frame] = true;
+    }
+
+    // The recording's music span: the same trimming the full alignment
+    // uses so spoken intros/outros cannot consume the excerpt search.
+    let (region_start_frame, region_end_frame, _) = detect_music_region(audio, hop);
+    let region_len = region_end_frame.saturating_sub(region_start_frame);
+    if region_len < 8 {
+        return None;
+    }
+    let slice_frames = &audio.frames[region_start_frame..region_end_frame];
+    let slice_energies = &audio.energies[region_start_frame..region_end_frame];
+    let slice_onset_strength = if audio.onset_strength.len() == audio.frames.len() {
+        &audio.onset_strength[region_start_frame..region_end_frame]
+    } else {
+        &[][..]
+    };
+    let final_span = notes
+        .iter()
+        .map(|note| (note.end_time - note.start_time).max(0.0))
+        .fold(0.0_f64, f64::max)
+        .min(4.0);
+    let audio_end_frame = alignment_end_frame(slice_frames, slice_energies, hop, final_span);
+    let frames = &slice_frames[..audio_end_frame];
+    let energies = &slice_energies[..audio_end_frame];
+    let onset_strength = if slice_onset_strength.len() == slice_frames.len() {
+        &slice_onset_strength[..audio_end_frame]
+    } else {
+        &[][..]
+    };
+    if frames.is_empty() || energies.len() != frames.len() {
+        return None;
+    }
+    let attack_times = audio_attacks_with_onsets(frames, energies, onset_strength, hop);
+    let attack_frames: Vec<usize> = attack_times
+        .iter()
+        .map(|time| ((time / hop).round().max(0.0) as usize).min(frames.len().saturating_sub(1)))
+        .collect();
+    let attack_flags = attack_flags_for(frames.len(), &attack_frames);
+    let peak_block = peak_block_energy(energies);
+
+    // Block-level features, at the same resolution and weighting as the
+    // full coarse path.
+    let n = frames.len();
+    let m = score.len();
+    let na = n.div_ceil(COARSE_BLOCK);
+    let ns = m.div_ceil(COARSE_BLOCK);
+    if na == 0 || ns == 0 {
+        return None;
+    }
+    let mut ca = vec![[0.0_f32; 12]; na];
+    let mut ca_energy = vec![0.0_f32; na];
+    let mut ca_attack = vec![false; na];
+    for b in 0..na {
+        let lo = b * COARSE_BLOCK;
+        let hi = (lo + COARSE_BLOCK).min(n);
+        let mut sum = [0.0_f32; 12];
+        let mut weight = 0.0_f32;
+        let mut energy_sum = 0.0_f32;
+        let mut attacked = false;
+        for i in lo..hi {
+            let w = energies[i].max(1e-3);
+            for k in 0..12 {
+                sum[k] += frames[i][k] * w;
+            }
+            weight += w;
+            energy_sum += energies[i];
+            if attack_flags[i] {
+                attacked = true;
+            }
+        }
+        if weight > 0.0 {
+            for value in &mut sum {
+                *value /= weight;
+            }
+        }
+        ca[b] = unit(&sum);
+        ca_energy[b] = energy_sum / (hi - lo) as f32;
+        ca_attack[b] = attacked;
+    }
+    let mut cs = vec![[0.0_f32; 12]; ns];
+    let mut cs_onset = vec![false; ns];
+    let mut cs_nonzero = vec![false; ns];
+    for b in 0..ns {
+        let lo = b * COARSE_BLOCK;
+        let hi = (lo + COARSE_BLOCK).min(m);
+        let mut sum = [0.0_f32; 12];
+        for j in lo..hi {
+            for k in 0..12 {
+                sum[k] += score[j][k];
+            }
+            if score_onsets[j] {
+                cs_onset[b] = true;
+            }
+        }
+        let u = unit(&sum);
+        if u.iter().any(|value| *value != 0.0) {
+            cs_nonzero[b] = true;
+        }
+        cs[b] = u;
+    }
+    let silent_floor = peak_block * COARSE_SILENT_FRACTION;
+    let silent: Vec<bool> = ca_energy.iter().map(|e| *e < silent_floor).collect();
+    let advance_cost = |i: usize, j: usize| -> f32 {
+        if silent[i] {
+            return if cs_nonzero[j] { 1.0 } else { 0.0 };
+        }
+        if !cs_nonzero[j] {
+            return 0.5;
+        }
+        let sum_s: f32 = cs[j].iter().map(|x| x.abs()).sum();
+        if sum_s <= 0.0 {
+            return 0.5;
+        }
+        let mut coverage = 0.0_f32;
+        for k in 0..12 {
+            let w = cs[j][k].abs() / sum_s;
+            coverage += w * (ca[i][k] / COARSE_PRESENCE_SATURATION).min(1.0);
+        }
+        let mut cost = 1.0 - coverage;
+        if cs_onset[j] && !ca_attack[i] {
+            cost += COARSE_ONSET_PENALTY;
+        }
+        cost
+    };
+    let hold_cost = |i: usize, j: usize| -> f32 {
+        if silent[i] {
+            if cs_onset[j] {
+                1.0
+            } else {
+                0.0
+            }
+        } else if !cs_nonzero[j] {
+            // The full alignment's rest-hold cost is deliberately cheap
+            // for real rests, but a free-start search could park on a
+            // silent score block for the entire recording. Price it
+            // like a non-match instead.
+            1.0
+        } else {
+            let sum_s: f32 = cs[j].iter().map(|x| x.abs()).sum();
+            let mut cost = if sum_s <= 0.0 {
+                0.05
+            } else {
+                let mut coverage = 0.0_f32;
+                for k in 0..12 {
+                    let w = cs[j][k].abs() / sum_s;
+                    coverage += w * (ca[i][k] / COARSE_PRESENCE_SATURATION).min(1.0);
+                }
+                1.0 - coverage
+            };
+            if cs_onset[j] && !ca_attack[i] {
+                cost += COARSE_ONSET_PENALTY;
+            }
+            cost + COARSE_HOLD_PENALTY
+        }
+    };
+
+    const DIAG: u8 = 1;
+    const AUDIO2: u8 = 2;
+    const SCORE2: u8 = 3;
+    const HOLD: u8 = 4;
+    const START: u8 = 5;
+    let mut from = vec![255_u8; na * ns];
+    let mut row_m2 = vec![f32::INFINITY; ns];
+    let mut row_m1 = vec![f32::INFINITY; ns];
+    let mut row_cur = vec![f32::INFINITY; ns];
+    for i in 0..na {
+        row_cur.fill(f32::INFINITY);
+        for j in 0..ns {
+            let cost = advance_cost(i, j);
+            let idx = i * ns + j;
+            if i == 0 {
+                if cs_nonzero[j] {
+                    row_cur[j] = cost;
+                    from[idx] = START;
+                }
+                continue;
+            }
+            let mut best = f32::INFINITY;
+            let mut dir = 255_u8;
+            let v = row_m1[j];
+            if v.is_finite() {
+                let cand = v + hold_cost(i, j);
+                if cand < best {
+                    best = cand;
+                    dir = HOLD;
+                }
+            }
+            if j >= 1 {
+                let v = row_m1[j - 1];
+                if v.is_finite() {
+                    let cand = v + cost;
+                    if cand < best {
+                        best = cand;
+                        dir = DIAG;
+                    }
+                }
+            }
+            if j >= 2 {
+                let v = row_m1[j - 2];
+                if v.is_finite() {
+                    let cand = v + advance_cost(i, j - 1) + cost;
+                    if cand < best {
+                        best = cand;
+                        dir = SCORE2;
+                    }
+                }
+            }
+            if i >= 2 && j >= 1 {
+                let v = row_m2[j - 1];
+                if v.is_finite() {
+                    let cand = v + advance_cost(i - 1, j) + cost;
+                    if cand < best {
+                        best = cand;
+                        dir = AUDIO2;
+                    }
+                }
+            }
+            if best.is_finite() {
+                row_cur[j] = best;
+                from[idx] = dir;
+            }
+        }
+        std::mem::swap(&mut row_m2, &mut row_m1);
+        std::mem::swap(&mut row_m1, &mut row_cur);
+    }
+
+    let mut end_j = None;
+    let mut best_end = f32::INFINITY;
+    for j in 0..ns {
+        if cs_nonzero[j] && row_m1[j] < best_end {
+            best_end = row_m1[j];
+            end_j = Some(j);
+        }
+    }
+    let mut j = end_j?;
+    let mut i = na - 1;
+    let mut path: Vec<(usize, usize)> = Vec::new();
+    loop {
+        path.push((i, j));
+        let dir = from[i * ns + j];
+        match dir {
+            START => break,
+            HOLD => {
+                if i == 0 {
+                    return None;
+                }
+                i -= 1;
+            }
+            DIAG => {
+                if i == 0 || j == 0 {
+                    return None;
+                }
+                i -= 1;
+                j -= 1;
+            }
+            AUDIO2 => {
+                if i < 2 || j == 0 {
+                    return None;
+                }
+                i -= 2;
+                j -= 1;
+            }
+            SCORE2 => {
+                if i == 0 || j < 2 {
+                    return None;
+                }
+                i -= 1;
+                j -= 2;
+            }
+            _ => return None,
+        }
+        if path.len() > na + ns + na {
+            return None;
+        }
+    }
+    path.reverse();
+    let start_j = path.first()?.1;
+    let end_j = path.last()?.1;
+    if end_j < start_j {
+        return None;
+    }
+    let block_seconds = COARSE_BLOCK as f64 * hop;
+    let core_start_time = start_j as f64 * block_seconds;
+    let core_end_time = (end_j + 1) as f64 * block_seconds;
+    // One block of margin on each side: a note starting mid-block can
+    // lose its coarse match to the following block (the next block has
+    // the same sustained pitch without the preceding note's tail), so
+    // the candidate span is deliberately over-inclusive and the
+    // full-resolution pass trims unsupported boundary notes.
+    let low = start_j.saturating_sub(1) as f64 * block_seconds - 1e-6;
+    let high = (end_j + 2) as f64 * block_seconds;
+    let first = notes
+        .iter()
+        .position(|note| note.start_time >= low && note.start_time < high)?;
+    let end = notes
+        .iter()
+        .rposition(|note| note.start_time >= low && note.start_time < high)?
+        + 1;
+    if end.saturating_sub(first) < 4 {
+        return None;
+    }
+    let mut distinct_onsets = 0_usize;
+    let mut last_onset: Option<i64> = None;
+    for note in &notes[first..end] {
+        let onset = (note.start_time * 1e4).round() as i64;
+        if last_onset != Some(onset) {
+            last_onset = Some(onset);
+            distinct_onsets += 1;
+        }
+    }
+    if distinct_onsets < 3 {
+        return None;
+    }
+    let score_start = notes[first].start_time;
+    let score_end = notes[first..end]
+        .iter()
+        .map(|note| note.end_time)
+        .fold(score_start, f64::max);
+    Some(ScoreExcerpt {
+        first_note: first,
+        end_note: end,
+        score_start,
+        score_end,
+        core_start_time,
+        core_end_time,
     })
 }
 
@@ -844,12 +1241,8 @@ fn detect_music_region(audio: &ChromaFeatures, hop: f64) -> (usize, usize, bool)
         // Refine to the first real strike around the mask boundary so the
         // trimmed slice opens on the performance itself. Fall back to the
         // boundary frame when no attack is found.
-        let attacks = audio_attacks_with_onsets(
-            &audio.frames,
-            &audio.energies,
-            &audio.onset_strength,
-            hop,
-        );
+        let attacks =
+            audio_attacks_with_onsets(&audio.frames, &audio.energies, &audio.onset_strength, hop);
         let window_lo = (smooth_start_time - 0.12).max(0.0);
         let window_hi = smooth_start_time + 1.0;
         if let Some(&attack) = attacks
@@ -882,10 +1275,33 @@ fn detect_music_region(audio: &ChromaFeatures, hop: f64) -> (usize, usize, bool)
             index += 1;
         }
     }
-    let mut last_music = total;
-    while last_music > 0 && closed[last_music - 1] {
-        last_music -= 1;
-    }
+    // Only a sustained music-like run counts as the performance end: a
+    // speech pause or room-tone dip after the outro can look tonal for
+    // ~1 s (a consonant, a breath, a tonal blip). Treating the last such
+    // blip as music would swallow the entire spoken outro between the
+    // real performance and the blip into the aligned region, stretching
+    // the score's final measures across speech. Pick the end of the last
+    // run that meets the same minimum-duration bar as the start.
+    let last_sustained_end = {
+        let mut run_start = 0_usize;
+        let mut end = None;
+        while run_start < total {
+            if !closed[run_start] {
+                let mut run_end = run_start;
+                while run_end < total && !closed[run_end] {
+                    run_end += 1;
+                }
+                if run_end - run_start >= min_music_run {
+                    end = Some(run_end);
+                }
+                run_start = run_end;
+            } else {
+                run_start += 1;
+            }
+        }
+        end
+    };
+    let last_music = last_sustained_end.unwrap_or(total);
     let tail_frames = total.saturating_sub(last_music);
     let mut end_frame = total;
     let mut trailing_non_music = false;
@@ -896,23 +1312,22 @@ fn detect_music_region(audio: &ChromaFeatures, hop: f64) -> (usize, usize, bool)
         // Broadband level tells an active spoken/noisy outro from a
         // quiet decay or silence tail. Hand-built features without the
         // level curve fall back to the chroma salience energies.
-        let (peak_level, tail_mean, tail_peak) = if audio.levels.len() == total
-            && audio.levels.iter().any(|value| *value > 0.0)
-        {
-            let levels = &audio.levels;
-            let peak = levels.iter().copied().fold(0.0_f32, f32::max);
-            let tail = &levels[last_music..];
-            let sum: f64 = tail.iter().map(|value| f64::from(*value)).sum();
-            let mean = (sum / tail.len().max(1) as f64) as f32;
-            let tail_peak = tail.iter().copied().fold(0.0_f32, f32::max);
-            (peak, mean, tail_peak)
-        } else {
-            let tail = &audio.energies[last_music..];
-            let sum: f64 = tail.iter().map(|value| f64::from(*value)).sum();
-            let mean = (sum / tail.len().max(1) as f64) as f32;
-            let tail_peak = tail.iter().copied().fold(0.0_f32, f32::max);
-            (peak_energy, mean, tail_peak)
-        };
+        let (peak_level, tail_mean, tail_peak) =
+            if audio.levels.len() == total && audio.levels.iter().any(|value| *value > 0.0) {
+                let levels = &audio.levels;
+                let peak = levels.iter().copied().fold(0.0_f32, f32::max);
+                let tail = &levels[last_music..];
+                let sum: f64 = tail.iter().map(|value| f64::from(*value)).sum();
+                let mean = (sum / tail.len().max(1) as f64) as f32;
+                let tail_peak = tail.iter().copied().fold(0.0_f32, f32::max);
+                (peak, mean, tail_peak)
+            } else {
+                let tail = &audio.energies[last_music..];
+                let sum: f64 = tail.iter().map(|value| f64::from(*value)).sum();
+                let mean = (sum / tail.len().max(1) as f64) as f32;
+                let tail_peak = tail.iter().copied().fold(0.0_f32, f32::max);
+                (peak_energy, mean, tail_peak)
+            };
         let active = peak_level > 0.0
             && (tail_mean >= peak_level * ACTIVE_OUTRO_MEAN_FRACTION
                 || tail_peak >= peak_level * ACTIVE_OUTRO_PEAK_FRACTION);
@@ -1097,11 +1512,7 @@ fn coarse_path(
 ) -> Option<CoarsePath> {
     let n = audio.len();
     let m = score.len();
-    if n == 0
-        || m == 0
-        || energies.len() != n
-        || attack_flags.len() != n
-        || score_onsets.len() != m
+    if n == 0 || m == 0 || energies.len() != n || attack_flags.len() != n || score_onsets.len() != m
     {
         return None;
     }
@@ -1429,9 +1840,7 @@ fn run_dtw_guided(
     // printed).
     let onset_mismatch_penalty = ONSET_MISMATCH_PENALTY;
     let hold_penalty = GUIDED_HOLD_PENALTY;
-    let score_onset_at = |j: usize| -> bool {
-        score_onsets.get(j).copied().unwrap_or(false)
-    };
+    let score_onset_at = |j: usize| -> bool { score_onsets.get(j).copied().unwrap_or(false) };
     let attack_at = |i: usize| -> bool { attack_flags.get(i).copied().unwrap_or(false) };
     let band = band_half_width.max(1);
     let window = (2 * band + 1).min(m).max(1);
@@ -1618,13 +2027,25 @@ fn align_frames_to_score(
     peak_block: f32,
     base_band: usize,
 ) -> Option<Warp> {
-    let coarse = coarse_path(audio, energies, attack_flags, score, score_onsets, peak_block)?;
+    let coarse = coarse_path(
+        audio,
+        energies,
+        attack_flags,
+        score,
+        score_onsets,
+        peak_block,
+    )?;
     let targets = coarse_targets(&coarse.path, coarse.na, coarse.ns, audio.len(), score.len());
     for multiplier in [1_usize, 2, 4] {
         let band = base_band.max(1).saturating_mul(multiplier);
-        if let Some(warp) =
-            run_dtw_guided(audio, score, score_onsets, detail_attack_flags, &targets, band)
-        {
+        if let Some(warp) = run_dtw_guided(
+            audio,
+            score,
+            score_onsets,
+            detail_attack_flags,
+            &targets,
+            band,
+        ) {
             return Some(warp);
         }
     }
@@ -1721,7 +2142,14 @@ fn try_segmented_warp(
         // clock — even a boundary-stealing warp keeps the bulk of a
         // movement in its true slice, so a median vote assigns groups
         // without trusting the exact boundary note.
-        let coarse = coarse_path(audio, energies, attack_flags, score, score_onsets, peak_block)?;
+        let coarse = coarse_path(
+            audio,
+            energies,
+            attack_flags,
+            score,
+            score_onsets,
+            peak_block,
+        )?;
         let mut sums = vec![0.0_f64; coarse.ns];
         let mut counts = vec![0_u32; coarse.ns];
         for &(ai, sj) in &coarse.path {
@@ -1801,8 +2229,7 @@ fn try_segmented_warp(
         let search_half = (2.5 / hop).round() as usize;
         let mut extra_cuts = Vec::new();
         for mv in 1..k {
-            let prev_slice = cuts
-                .partition_point(|&cut| cut as f64 * hop <= medians[mv - 1]);
+            let prev_slice = cuts.partition_point(|&cut| cut as f64 * hop <= medians[mv - 1]);
             let cur_slice = cuts.partition_point(|&cut| cut as f64 * hop <= medians[mv]);
             if prev_slice != cur_slice {
                 continue;
@@ -2241,9 +2668,7 @@ fn refine_note_timing(
                     .map(|f| f64::from(audio_frames[f][pc]))
                     .fold(f64::MIN, f64::max)
             };
-            let voiced_here = pcs
-                .iter()
-                .all(|&pc| present_at(position, pc) >= 0.08);
+            let voiced_here = pcs.iter().all(|&pc| present_at(position, pc) >= 0.08);
             if voiced_here {
                 continue;
             }
@@ -2274,11 +2699,9 @@ fn refine_note_timing(
                 if score_segments.len() < 2 {
                     return 0;
                 }
-                let position = score_segments
-                    .partition_point(|&bound| bound <= score_time + hop * 0.5);
-                position
-                    .saturating_sub(1)
-                    .min(score_segments.len() - 2)
+                let position =
+                    score_segments.partition_point(|&bound| bound <= score_time + hop * 0.5);
+                position.saturating_sub(1).min(score_segments.len() - 2)
             };
             let next_group = groups.get(gi + 1);
             // The un-printed-flourish rule is a within-movement rule.
@@ -2339,9 +2762,7 @@ fn refine_note_timing(
             let attack_near_position = attacks
                 .iter()
                 .any(|&attack| (attack - position).abs() <= 0.15);
-            let handover = if !attack_near_position
-                && first_ahead - position <= 0.5
-                && first_voiced
+            let handover = if !attack_near_position && first_ahead - position <= 0.5 && first_voiced
             {
                 first_ahead
             } else {
@@ -2393,7 +2814,10 @@ fn refine_note_timing(
         let group_onsets: Vec<(usize, f64)> = groups
             .iter()
             .map(|(first_position, _, _)| {
-                (order[*first_position], aligned[order[*first_position]].audio_start)
+                (
+                    order[*first_position],
+                    aligned[order[*first_position]].audio_start,
+                )
             })
             .collect();
         for gi in 0..groups.len() {
@@ -2449,19 +2873,13 @@ fn refine_note_timing(
                     .map(|f| f64::from(audio_frames[f][pc]))
                     .fold(f64::MIN, f64::max)
             };
-            let voiced_at = |t: f64| {
-                pcs.iter()
-                    .all(|&pc| present_at(t, pc) >= ABSENT_FLOOR)
-            };
+            let voiced_at = |t: f64| pcs.iter().all(|&pc| present_at(t, pc) >= ABSENT_FLOOR);
             // A confident re-strike: EVERY pitch of the group clearly
             // sounding. A weak return is the next chord's onset
             // transient smearing a bin back over the floor (the
             // 33.36s chord's D read 0.24 at 34.93 — transient), not
             // the note returning.
-            let strong_at = |t: f64| {
-                pcs.iter()
-                    .all(|&pc| present_at(t, pc) >= 0.5)
-            };
+            let strong_at = |t: f64| pcs.iter().all(|&pc| present_at(t, pc) >= 0.5);
             let in_window: Vec<f64> = attacks
                 .iter()
                 .copied()
@@ -2485,8 +2903,7 @@ fn refine_note_timing(
                     attack > dip_t
                         && strong_at(attack)
                         && !group_onsets.iter().any(|(other_first, other_onset)| {
-                            *other_first != first_index
-                                && (*other_onset - attack).abs() <= 0.06
+                            *other_first != first_index && (*other_onset - attack).abs() <= 0.06
                         })
                 })
                 .find(|&attack| attack < window_end);
@@ -3699,10 +4116,7 @@ fn assign_onsets_to_attacks(
         let lo = attack_frame;
         let hi = (attack_frame + 8).min(total - 1);
         let count = (hi - lo + 1) as f64;
-        (lo..=hi)
-            .map(|f| f64::from(audio[f][pc]))
-            .sum::<f64>()
-            / count
+        (lo..=hi).map(|f| f64::from(audio[f][pc])).sum::<f64>() / count
     };
     let foreign_at = |pcs: &[usize], attack_frame: usize| -> f64 {
         // Only a foreign pitch class that RISES across the attack is
@@ -3785,8 +4199,7 @@ fn assign_onsets_to_attacks(
         // tail) earns no reward: a note cannot begin where nothing
         // sounds.
         let in_silence = peak_energy > 0.0
-            && f64::from(local_energy(current_frame))
-                < f64::from(peak_energy) * 0.0005;
+            && f64::from(local_energy(current_frame)) < f64::from(peak_energy) * 0.0005;
         let silence_skip_penalty = if in_silence { 0.3 } else { 0.0 };
         let voiced = |attack_frame: usize| -> bool {
             if pcs.len() >= 3 {
@@ -4847,6 +5260,51 @@ mod tests {
     }
 
     #[test]
+    fn excerpt_search_finds_the_played_span_and_slice_aligns_cleanly() {
+        // 20-note score; the recording performs only notes 6..16.
+        let pitches = [
+            60u8, 62, 64, 65, 67, 69, 71, 72, 74, 76, 77, 79, 81, 79, 77, 76, 74, 72, 71, 69,
+        ];
+        let score: Vec<NoteEvent> = pitches
+            .iter()
+            .enumerate()
+            .map(|(k, &pitch)| note(pitch, 0.45 * k as f64, 0.45 * k as f64 + 0.45))
+            .collect();
+        // Audio is only the middle excerpt, on the excerpt's own clock
+        // (the recognisable case: a promo clip of part of the piece).
+        let excerpt_notes: Vec<NoteEvent> = score[6..16]
+            .iter()
+            .map(|n| {
+                note(
+                    n.pitch,
+                    n.start_time - score[6].start_time,
+                    n.end_time - score[6].start_time,
+                )
+            })
+            .collect();
+        let chroma = chroma_of(&render_harmonic(&excerpt_notes, RATE));
+
+        let span = find_score_excerpt(&score, &chroma, AlignmentOptions::default())
+            .expect("the played span must be nominated");
+        assert!(
+            span.first_note <= 6 && span.end_note >= 16,
+            "candidate must cover the played notes (with padding): {span:?}"
+        );
+        let offset = score[6].start_time;
+        let shifted: Vec<NoteEvent> = score[6..16]
+            .iter()
+            .map(|n| note(n.pitch, n.start_time - offset, n.end_time - offset))
+            .collect();
+        let aligned = align(&shifted, &chroma, AlignmentOptions::default()).unwrap();
+        let quality = aligned.quality(&chroma);
+        assert!(
+            quality.failures().is_empty(),
+            "the nominated excerpt must pass the reliability guard: {}",
+            quality.summary()
+        );
+    }
+
+    #[test]
     fn reliability_gate_catches_weak_note_onset_and_pitch_evidence() {
         let good = AlignmentQuality {
             confidence: 0.78,
@@ -4871,7 +5329,9 @@ mod tests {
             audio_span_seconds: 35.3,
         };
         let failures = bad.failures();
-        assert!(failures.iter().any(|f| f.contains("median note confidence")));
+        assert!(failures
+            .iter()
+            .any(|f| f.contains("median note confidence")));
         assert!(failures.iter().any(|f| f.contains("printed onsets")));
         assert!(failures.iter().any(|f| f.contains("pitch class")));
     }
@@ -5259,7 +5719,13 @@ mod tests {
             note(62, 2.10, 2.100),
         ];
 
-        let knots = assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &audio_attacks(&frames, &[], HOP));
+        let knots = assign_onsets_to_attacks(
+            &aligned,
+            &frames,
+            &[],
+            HOP,
+            &audio_attacks(&frames, &[], HOP),
+        );
         let target = |score: f64| -> f64 {
             let (_, delta) = knots
                 .iter()
@@ -5357,10 +5823,20 @@ mod tests {
             knots
                 .iter()
                 .find(|(s, _)| (s - score).abs() < 1e-9)
-                .map(|(_, delta)| aligned.iter().find(|n| (n.score_start - score).abs() < 1e-9).unwrap().audio_start + delta)
+                .map(|(_, delta)| {
+                    aligned
+                        .iter()
+                        .find(|n| (n.score_start - score).abs() < 1e-9)
+                        .unwrap()
+                        .audio_start
+                        + delta
+                })
         };
         let first = target(0.50).expect("the attack pins one group");
-        assert!((first - 0.50).abs() < 0.03, "first onset at 0.50: {first:.3}");
+        assert!(
+            (first - 0.50).abs() < 0.03,
+            "first onset at 0.50: {first:.3}"
+        );
         if let Some(second) = target(0.60) {
             assert!(
                 (second - 0.50).abs() > 0.03,
@@ -5417,13 +5893,8 @@ mod tests {
         ];
         // 1.10 is beyond ordinary reach (0.557 s) but inside clean
         // rescue reach (0.836 s); note span ends at 1.20.
-        let knots = assign_onsets_to_attacks(
-            &aligned,
-            &frames,
-            &[],
-            HOP,
-            &[0.40, 1.10, 1.60, 2.10, 2.60],
-        );
+        let knots =
+            assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &[0.40, 1.10, 1.60, 2.10, 2.60]);
         let (_, delta) = knots
             .iter()
             .find(|(s, _)| (s - 0.50).abs() < 1e-9)
@@ -5637,7 +6108,11 @@ mod tests {
             "final highlight must stop at the music end ({music_end:.3}), got {last_end:.3}"
         );
         assert!(
-            result.timeline.audio_attack_times.iter().all(|t| *t >= music_start - 0.2 && *t <= music_end + 0.05),
+            result
+                .timeline
+                .audio_attack_times
+                .iter()
+                .all(|t| *t >= music_start - 0.2 && *t <= music_end + 0.05),
             "attacks from the spoken intro/outro must be dropped: {:?}",
             result.timeline.audio_attack_times
         );
@@ -5645,6 +6120,40 @@ mod tests {
             result.overall_confidence() > 0.6,
             "trimmed alignment should be confident, got {:.3}",
             result.overall_confidence()
+        );
+    }
+
+    #[test]
+    fn a_tonal_blip_inside_a_spoken_outro_does_not_extend_the_music_end() {
+        // Performance 3–7 s, spoken outro 7–15 s, then a brief (~1.3 s)
+        // tonal speech-pause blip at ~13–14 s followed by more speech.
+        // The old trailing scan took the last music-like frame anywhere,
+        // so the blip dragged music_end past 14 s and the score's final
+        // measures got stretched across seconds of speech. The end must
+        // stay on the sustained performance run.
+        let score = melody();
+        let mut samples = white_noise(3.0, 0.08, 0x5eed_1234);
+        samples.extend(render_sines(&score));
+        samples.extend(white_noise(5.0, 0.06, 0xabcd_9876));
+        let blip = render_sines(&[note(72, 0.0, 1.3)]);
+        samples.extend(blip);
+        samples.extend(white_noise(3.0, 0.06, 0x1234_5678));
+        let chroma = chroma_of(&samples);
+        let result = align(&score, &chroma, AlignmentOptions::default()).unwrap();
+        let music_end = result.timeline.music_end;
+        assert!(
+            (music_end - 7.0).abs() < 0.35,
+            "music must end with the performance (~7 s), not the speech blip: {music_end:.3}"
+        );
+        let last_end = result
+            .timeline
+            .notes
+            .iter()
+            .map(|note| note.audio_end)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            last_end <= music_end + 0.05,
+            "final light must stop at the music end ({music_end:.3}), got {last_end:.3}"
         );
     }
 
@@ -5669,18 +6178,18 @@ mod tests {
         let split = 300_usize;
         onset[split] = 1.1;
         onset[split + 3] = 1.25;
-        let attacks = audio_attacks_with_onsets(
-            &vec![[0.0; 12]; frames],
-            &vec![0.0; frames],
-            &onset,
-            hop,
-        );
+        let attacks =
+            audio_attacks_with_onsets(&vec![[0.0; 12]; frames], &vec![0.0; frames], &onset, hop);
         assert!(
-            attacks.iter().any(|t| (t - soft as f64 * hop).abs() < hop * 0.6),
+            attacks
+                .iter()
+                .any(|t| (t - soft as f64 * hop).abs() < hop * 0.6),
             "soft attack must be detected: {attacks:?}"
         );
         assert!(
-            attacks.iter().any(|t| (t - (split + 3) as f64 * hop).abs() < hop * 0.6),
+            attacks
+                .iter()
+                .any(|t| (t - (split + 3) as f64 * hop).abs() < hop * 0.6),
             "merged strike should keep its strongest peak: {attacks:?}"
         );
         assert!(
@@ -5690,10 +6199,7 @@ mod tests {
             "decay ripples must not become attacks: {attacks:?}"
         );
         assert_eq!(
-            attacks
-                .iter()
-                .filter(|t| **t > 3.3 && **t < 3.7)
-                .count(),
+            attacks.iter().filter(|t| **t > 3.3 && **t < 3.7).count(),
             1,
             "near-simultaneous flux peaks merge into one strike: {attacks:?}"
         );
@@ -5707,12 +6213,12 @@ mod tests {
         let shifted = timeline.with_music_span(5.0, 12.0);
         assert_eq!(shifted.music_start, 5.0);
         assert_eq!(shifted.music_end, 12.0);
-        let clamped = AlignedTimeline::new(Vec::new(), 20.0, RATE, Vec::new())
-            .with_music_span(-3.0, 99.0);
+        let clamped =
+            AlignedTimeline::new(Vec::new(), 20.0, RATE, Vec::new()).with_music_span(-3.0, 99.0);
         assert_eq!(clamped.music_start, 0.0);
         assert_eq!(clamped.music_end, 20.0);
-        let reversed = AlignedTimeline::new(Vec::new(), 20.0, RATE, Vec::new())
-            .with_music_span(15.0, 4.0);
+        let reversed =
+            AlignedTimeline::new(Vec::new(), 20.0, RATE, Vec::new()).with_music_span(15.0, 4.0);
         assert!(reversed.music_end >= reversed.music_start);
     }
 
@@ -5728,9 +6234,7 @@ mod tests {
             (absolute_attack_interpolation(2.0, &knots, 4.0).unwrap() - 12.0).abs() < 1e-9,
             "midpoint of a close gap is absolute, not relative to the raw warp"
         );
-        assert!(
-            (absolute_attack_interpolation(2.5, &knots, 4.0).unwrap() - 13.0).abs() < 1e-9
-        );
+        assert!((absolute_attack_interpolation(2.5, &knots, 4.0).unwrap() - 13.0).abs() < 1e-9);
         assert_eq!(absolute_attack_interpolation(3.0, &knots, 4.0), Some(14.0));
         assert_eq!(
             absolute_attack_interpolation(5.0, &knots, 4.0),
@@ -5956,7 +6460,15 @@ mod tests {
         // A vertical run of HOLD cells keeps score frame 1 on audio
         // frames 11..14 while the chord rings. Its onset is frame 11,
         // not the 12.5 mean (which would light the chord ~70 ms late).
-        let warp = [(10_usize, 0_usize), (11, 1), (12, 1), (13, 1), (14, 1), (15, 2), (16, 3)];
+        let warp = [
+            (10_usize, 0_usize),
+            (11, 1),
+            (12, 1),
+            (13, 1),
+            (14, 1),
+            (15, 2),
+            (16, 3),
+        ];
         let map = build_note_map(&warp, 4, 0.5);
         assert_eq!(map.audio_frames[1], 11.0);
         assert_eq!(map.audio_frames[2], 15.0);

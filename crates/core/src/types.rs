@@ -165,6 +165,13 @@ pub struct AlignedTimeline {
     /// by. 0.0 when the map is absent.
     #[serde(default)]
     pub score_hop_time: f64,
+    /// Score-clock offset for `score_to_audio`: when a recording performs
+    /// only an excerpt, the alignment runs on the excerpt's notes shifted
+    /// to start at 0 while the timeline stays on the printed score's
+    /// clock. [`AlignedTimeline::audio_at_score`] subtracts this before
+    /// indexing the map. 0.0 for a whole-score alignment.
+    #[serde(default)]
+    pub score_time_offset: f64,
     /// Audio attack times, in seconds. The score says which notes are
     /// printed; this says when the recording actually struck something.
     /// The sheet uses them to time printed heads the transcription
@@ -199,10 +206,7 @@ impl AlignedTimeline {
                 .partial_cmp(&b.audio_start)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        let max_note_duration = notes
-            .iter()
-            .map(|n| n.duration())
-            .fold(0.0_f64, f64::max);
+        let max_note_duration = notes.iter().map(|n| n.duration()).fold(0.0_f64, f64::max);
         Self {
             notes,
             audio_duration,
@@ -211,6 +215,7 @@ impl AlignedTimeline {
             max_note_duration,
             score_to_audio: Vec::new(),
             score_hop_time: 0.0,
+            score_time_offset: 0.0,
             audio_attack_times: Vec::new(),
             music_start: 0.0,
             music_end: audio_duration,
@@ -225,6 +230,14 @@ impl AlignedTimeline {
     pub fn with_score_map(mut self, score_to_audio: Vec<f64>, score_hop_time: f64) -> Self {
         self.score_to_audio = score_to_audio;
         self.score_hop_time = score_hop_time;
+        self
+    }
+
+    /// Declares that the score map's clock starts at `offset` seconds on
+    /// the printed score timeline (an excerpt-only performance; see
+    /// [`Self::score_time_offset`]).
+    pub fn with_score_offset(mut self, offset: f64) -> Self {
+        self.score_time_offset = offset;
         self
     }
 
@@ -261,7 +274,8 @@ impl AlignedTimeline {
         if self.score_to_audio.is_empty() || self.score_hop_time <= 0.0 {
             return None;
         }
-        let frame = ((score_time / self.score_hop_time).round() as usize)
+        let local_time = (score_time - self.score_time_offset).max(0.0);
+        let frame = ((local_time / self.score_hop_time).round() as usize)
             .min(self.score_to_audio.len() - 1);
         Some(self.score_to_audio[frame])
     }
@@ -343,7 +357,13 @@ mod tests {
             vec![],
         );
 
-        let active = |t: f64| timeline.active_at(t).iter().map(|n| n.pitch).collect::<Vec<_>>();
+        let active = |t: f64| {
+            timeline
+                .active_at(t)
+                .iter()
+                .map(|n| n.pitch)
+                .collect::<Vec<_>>()
+        };
         assert!(active(4.9).is_empty());
         assert_eq!(active(5.0), [60]);
         assert_eq!(active(5.45), [60, 62]);

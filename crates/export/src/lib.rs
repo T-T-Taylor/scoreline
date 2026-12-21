@@ -16,7 +16,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use scoreline_alignment::AlignmentError;
-use scoreline_audio_features::AudioError;
+use scoreline_audio_features::{AudioError, ChromaFeatures};
 use scoreline_compositing::{compose_video, ComposeParams, ComposeStats, CompositingError};
 use scoreline_core::{
     Color, CropKeyframe, FallingStyle, Rect, RenderConfig, StyleType, Theme, TimeoutTextStyle,
@@ -24,10 +24,11 @@ use scoreline_core::{
 };
 use scoreline_pdf_input::{
     default_omr_backend, transcribe_score_variants, PdfInputError, ScoreVariants,
-    TranscribedScore, TranscribeOptions,
+    TranscribeOptions, TranscribedScore,
 };
 use scoreline_sheet::{
-    notes_with_printed_durations_with, SheetError, SheetLayer, SheetStrip, StripOptions, DEFAULT_BAND,
+    notes_with_printed_durations_with, SheetError, SheetLayer, SheetStrip, StripOptions,
+    DEFAULT_BAND,
 };
 
 /// One export: score PDF + recording → annotated video at `output`.
@@ -227,24 +228,53 @@ fn check_alignment_quality(
     })
 }
 
+/// Where a recording that performs only an excerpt sits on the printed
+/// score. Stored alongside a prepared alignment so callers can tell the
+/// user (and their logs) that the whole PDF is not being performed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScoreExcerptInfo {
+    /// Score-time start of the first played note.
+    pub score_start: f64,
+    /// Score-time end of the last played note.
+    pub score_end: f64,
+    /// How many score notes the excerpt contains.
+    pub notes: usize,
+}
+
 /// The final score timeline, sheet strip and alignment after repeat-
-/// variant selection and the reliability guard.
+/// variant selection and the reliability guard. When the recording
+/// performs only a contiguous excerpt of the score, `notes`, `strip`,
+/// and `aligned` are narrowed to that excerpt and `excerpt` says where
+/// it sits; `score` remains the full chosen transcription so note/ink
+/// identity lookups and measure metadata stay intact.
 pub struct PreparedAlignment {
     /// The chosen score (repeat-expanded or straight-through written
     /// order), with page images attached.
     pub score: TranscribedScore,
-    /// Notes with printed durations, ready for alignment/sheet lighting.
+    /// Notes with printed durations, ready for alignment/sheet lighting
+    /// (only the played excerpt when `excerpt` is set).
     pub notes: Vec<scoreline_core::NoteEvent>,
-    /// Sheet strip built for the chosen score.
+    /// Sheet strip built for the chosen score (cropped to the played
+    /// measures when `excerpt` is set).
     pub strip: SheetStrip,
-    /// The final alignment of `notes` to the recording.
+    /// The final alignment of `notes` to the recording, on the printed
+    /// score's clock (`score_time_offset` carries an excerpt's rebase).
     pub aligned: scoreline_alignment::AlignmentResult,
+    /// Set when the recording performs only a contiguous excerpt of the
+    /// score rather than the whole piece.
+    pub excerpt: Option<ScoreExcerptInfo>,
 }
 
 /// Chooses between a score's repeat-expanded and straight-through
 /// timelines by aligning each candidate to the recording and comparing
 /// confidence, then builds the printed-duration notes/strip for the
-/// winner, aligns it, and enforces the minimum-confidence guard.
+/// winner, aligns it, and enforces the note-level reliability guard.
+///
+/// When the whole-score alignment fails the guard, a recording that
+/// performs only a contiguous excerpt of the score is detected and
+/// aligned on its own (cropped strip, excerpt-only notes). If no
+/// excerpt explains the recording either, the whole-score failure is
+/// returned.
 ///
 /// Sheet music frequently marks repeats "optional"; a recording may play
 /// the repeat or skip it. Aligning the wrong timeline stretches or
@@ -253,7 +283,7 @@ pub struct PreparedAlignment {
 /// comparison pass.
 pub fn prepare_alignment(
     variants: ScoreVariants,
-    chroma: &scoreline_audio_features::ChromaFeatures,
+    chroma: &ChromaFeatures,
     strip_options: &StripOptions,
 ) -> Result<PreparedAlignment, ExportError> {
     let best_straight = choose_straight_variant(&variants, chroma)?;
@@ -266,20 +296,361 @@ pub fn prepare_alignment(
     if notes.is_empty() {
         return Err(ExportError::NoNotes);
     }
-    let aligned = scoreline_alignment::align_with_movements(
-        &notes,
+    let movements = score.movement_starts();
+    let aligned =
+        scoreline_alignment::align_with_movements(&notes, chroma, Default::default(), &movements)?;
+    let quality = aligned.quality(chroma);
+    let Some(ExportError::UnreliableAlignment {
+        details: full_details,
+    }) = check_alignment_quality(&quality).err()
+    else {
+        return Ok(PreparedAlignment {
+            score,
+            notes,
+            strip,
+            aligned,
+            excerpt: None,
+        });
+    };
+    match prepare_excerpt(&score, &notes, strip, chroma, &movements)? {
+        Some((excerpt_notes, strip, aligned, excerpt)) => Ok(PreparedAlignment {
+            score,
+            notes: excerpt_notes,
+            strip,
+            aligned,
+            excerpt: Some(excerpt),
+        }),
+        None => Err(ExportError::UnreliableAlignment {
+            details: full_details,
+        }),
+    }
+}
+
+/// Result of aligning one candidate excerpt slice (still on the
+/// excerpt's shifted clock; `prepare_excerpt` rebases it).
+struct ExcerptFit {
+    first_note: usize,
+    end_note: usize,
+    offset: f64,
+    aligned: scoreline_alignment::AlignmentResult,
+}
+
+/// Confidence floor below which a boundary onset in the *untrimmed*
+/// padded candidate is treated as padding to try trimming.
+const EXCERPT_BOUNDARY_WEAK_CONFIDENCE: f32 = 0.25;
+/// At most this many onset groups are tried for trimming at each edge
+/// (one coarse block of padding can hold only a handful).
+const EXCERPT_TRIM_MAX_ONSETS: usize = 2;
+/// Trimming a weak boundary onset is kept only when it improves the
+/// combined quality score by this much over keeping it (unless keeping
+/// it fails the reliability guard outright).
+const EXCERPT_TRIM_MIN_GAIN: f64 = 0.04;
+/// Matches the highlight QA's isolated-strike audit.
+const EXCERPT_ATTACK_ISOLATION_S: f64 = 0.25;
+const EXCERPT_ATTACK_LIGHT_TOLERANCE_S: f64 = 0.15;
+
+fn onset_groups(notes: &[scoreline_core::NoteEvent]) -> Vec<(f64, usize, usize)> {
+    let mut groups: Vec<(f64, usize, usize)> = Vec::new();
+    for (index, note) in notes.iter().enumerate() {
+        match groups.last_mut() {
+            Some((start, _, end)) if (note.start_time - *start).abs() <= 1e-6 => *end = index + 1,
+            _ => groups.push((note.start_time, index, index + 1)),
+        }
+    }
+    groups
+}
+
+fn count_distinct_onsets(notes: &[scoreline_core::NoteEvent]) -> usize {
+    onset_groups(notes).len()
+}
+
+fn isolated_unlit_attacks(timeline: &scoreline_core::AlignedTimeline) -> usize {
+    let attacks = &timeline.audio_attack_times;
+    let mut unlit = 0_usize;
+    for (index, &attack) in attacks.iter().enumerate() {
+        let isolated = attacks.iter().enumerate().all(|(other_index, &other)| {
+            other_index == index || (other - attack).abs() > EXCERPT_ATTACK_ISOLATION_S
+        });
+        if !isolated {
+            continue;
+        }
+        if !timeline
+            .notes
+            .iter()
+            .any(|note| (note.audio_start - attack).abs() <= EXCERPT_ATTACK_LIGHT_TOLERANCE_S)
+        {
+            unlit += 1;
+        }
+    }
+    unlit
+}
+
+/// Combined ranking for candidate excerpt slices: all four reliability
+/// metrics count positively, uncovered isolated strikes count against.
+fn excerpt_fit_score(
+    quality: &scoreline_alignment::AlignmentQuality,
+    aligned: &scoreline_alignment::AlignmentResult,
+) -> f64 {
+    quality.confidence
+        + quality.median_note_confidence
+        + quality.onset_alignment_rate.unwrap_or(0.0)
+        + quality.pitch_top3_rate.unwrap_or(0.0)
+        - 0.25 * isolated_unlit_attacks(&aligned.timeline) as f64
+}
+
+fn align_shifted_slice(
+    slice: &[scoreline_core::NoteEvent],
+    offset: f64,
+    chroma: &ChromaFeatures,
+    movements: &[f64],
+) -> Result<scoreline_alignment::AlignmentResult, ExportError> {
+    let shifted: Vec<scoreline_core::NoteEvent> = slice
+        .iter()
+        .map(|note| {
+            let mut shifted = note.clone();
+            shifted.start_time -= offset;
+            shifted.end_time -= offset;
+            shifted
+        })
+        .collect();
+    let last_end = slice
+        .iter()
+        .map(|note| note.end_time)
+        .fold(offset, f64::max);
+    let mut shifted_movements: Vec<f64> = movements
+        .iter()
+        .copied()
+        .filter(|&time| time >= offset - 1e-6 && time <= last_end + 1e-6)
+        .map(|time| (time - offset).max(0.0))
+        .collect();
+    shifted_movements.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    shifted_movements.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
+    Ok(scoreline_alignment::align_with_movements(
+        &shifted,
         chroma,
         Default::default(),
-        &score.movement_starts(),
-    )?;
-    let quality = aligned.quality(chroma);
-    check_alignment_quality(&quality)?;
-    Ok(PreparedAlignment {
-        score,
-        notes,
+        &shifted_movements,
+    )?)
+}
+
+/// Picks the best full-resolution alignment among the padded excerpt
+/// candidate and (when the outer padded onsets are unsupported by the
+/// recording) trims of up to two boundary onset groups at either edge.
+fn fit_excerpt(
+    notes: &[scoreline_core::NoteEvent],
+    chroma: &ChromaFeatures,
+    movements: &[f64],
+    span: &scoreline_alignment::ScoreExcerpt,
+) -> Result<Option<ExcerptFit>, ExportError> {
+    let candidate = &notes[span.first_note..span.end_note];
+    if candidate.len() < 4 {
+        return Ok(None);
+    }
+    let groups = onset_groups(candidate);
+    if groups.len() < 3 {
+        return Ok(None);
+    }
+    let baseline_offset = candidate[0].start_time;
+    let baseline_aligned = align_shifted_slice(candidate, baseline_offset, chroma, movements)?;
+    let baseline_quality = baseline_aligned.quality(chroma);
+    let baseline_ok = baseline_quality.failures().is_empty();
+    let baseline_score = if baseline_ok {
+        excerpt_fit_score(&baseline_quality, &baseline_aligned)
+    } else {
+        f64::NEG_INFINITY
+    };
+    let mut boundary_confidence: std::collections::HashMap<u64, f32> =
+        std::collections::HashMap::new();
+    for note in &baseline_aligned.timeline.notes {
+        let entry = boundary_confidence
+            .entry(note.score_start.to_bits())
+            .or_insert(0.0);
+        if note.confidence > *entry {
+            *entry = note.confidence;
+        }
+    }
+    let weak = |start_time: f64| -> bool {
+        let local = start_time - baseline_offset;
+        boundary_confidence
+            .get(&local.to_bits())
+            .copied()
+            .unwrap_or(0.0)
+            < EXCERPT_BOUNDARY_WEAK_CONFIDENCE
+    };
+    let mut start_trim_onsets = 0_usize;
+    for (start_time, _, _) in groups.iter().take(EXCERPT_TRIM_MAX_ONSETS) {
+        if *start_time < span.core_start_time - 1e-9 && weak(*start_time) {
+            start_trim_onsets += 1;
+        } else {
+            break;
+        }
+    }
+    let mut end_trim_onsets = 0_usize;
+    for (start_time, _, _) in groups.iter().rev().take(EXCERPT_TRIM_MAX_ONSETS) {
+        if *start_time >= span.core_end_time - 1e-9 && weak(*start_time) {
+            end_trim_onsets += 1;
+        } else {
+            break;
+        }
+    }
+
+    struct Candidate {
+        fit: ExcerptFit,
+        score: f64,
+    }
+    let mut best: Option<Candidate> = baseline_ok.then(|| Candidate {
+        fit: ExcerptFit {
+            first_note: span.first_note,
+            end_note: span.end_note,
+            offset: baseline_offset,
+            aligned: baseline_aligned.clone(),
+        },
+        score: baseline_score,
+    });
+
+    if start_trim_onsets > 0 || end_trim_onsets > 0 {
+        for trim_start in 0..=start_trim_onsets {
+            for trim_end in 0..=end_trim_onsets {
+                if trim_start == 0 && trim_end == 0 {
+                    continue;
+                }
+                let start_rel = if trim_start == 0 {
+                    0
+                } else {
+                    groups[trim_start - 1].2
+                };
+                let end_rel = if trim_end == 0 {
+                    candidate.len()
+                } else {
+                    groups[groups.len() - trim_end].1
+                };
+                if end_rel <= start_rel || end_rel - start_rel < 4 {
+                    continue;
+                }
+                let first_note = span.first_note + start_rel;
+                let end_note = span.first_note + end_rel;
+                let slice = &notes[first_note..end_note];
+                if count_distinct_onsets(slice) < 3 {
+                    continue;
+                }
+                let offset = slice[0].start_time;
+                let aligned = align_shifted_slice(slice, offset, chroma, movements)?;
+                let quality = aligned.quality(chroma);
+                if !quality.failures().is_empty() {
+                    continue;
+                }
+                let score = excerpt_fit_score(&quality, &aligned);
+                if best.as_ref().is_none_or(|current| score > current.score) {
+                    best = Some(Candidate {
+                        fit: ExcerptFit {
+                            first_note,
+                            end_note,
+                            offset,
+                            aligned,
+                        },
+                        score,
+                    });
+                }
+            }
+        }
+    }
+    let Some(best) = best else {
+        return Ok(None);
+    };
+    let trimmed = best.fit.first_note != span.first_note || best.fit.end_note != span.end_note;
+    if trimmed && baseline_ok && best.score < baseline_score + EXCERPT_TRIM_MIN_GAIN {
+        return Ok(Some(ExcerptFit {
+            first_note: span.first_note,
+            end_note: span.end_note,
+            offset: baseline_offset,
+            aligned: baseline_aligned,
+        }));
+    }
+    Ok(Some(best.fit))
+}
+
+/// Aligns a recording against just the contiguous excerpt of the score
+/// it performs. Returns `None` when no excerpt candidate matches the
+/// recording reliably, leaving the caller's whole-score failure intact.
+fn prepare_excerpt(
+    score: &TranscribedScore,
+    notes: &[scoreline_core::NoteEvent],
+    mut strip: SheetStrip,
+    chroma: &ChromaFeatures,
+    movements: &[f64],
+) -> Result<
+    Option<(
+        Vec<scoreline_core::NoteEvent>,
+        SheetStrip,
+        scoreline_alignment::AlignmentResult,
+        ScoreExcerptInfo,
+    )>,
+    ExportError,
+> {
+    let Some(span) = scoreline_alignment::find_score_excerpt(notes, chroma, Default::default())
+    else {
+        return Ok(None);
+    };
+    let Some(fit) = fit_excerpt(notes, chroma, movements, &span)? else {
+        return Ok(None);
+    };
+    let slice = &notes[fit.first_note..fit.end_note];
+    let offset = fit.offset;
+    let mut aligned = fit.aligned;
+    // Rebase the excerpt alignment onto the printed score's clock so
+    // strip measure boxes, spot identity, and the scroll map all share
+    // one coordinate system.
+    let original_start: std::collections::HashMap<(u64, u8, u16), f64> = slice
+        .iter()
+        .map(|note| {
+            (
+                ((note.start_time - offset).to_bits(), note.pitch, note.track),
+                note.start_time,
+            )
+        })
+        .collect();
+    for note in &mut aligned.timeline.notes {
+        let key = (note.score_start.to_bits(), note.pitch, note.track);
+        if let Some(&start) = original_start.get(&key) {
+            note.score_start = start;
+        } else {
+            note.score_start += offset;
+        }
+        note.score_end += offset;
+    }
+    aligned.timeline.score_time_offset = offset;
+
+    let first_start = slice[0].start_time;
+    let last_start = slice
+        .iter()
+        .map(|note| note.start_time)
+        .fold(first_start, f64::max);
+    let measure_ids: Vec<u32> = score
+        .measures
+        .iter()
+        .filter(|measure| {
+            measure.start_time + measure.duration > first_start + 1e-9
+                && measure.start_time <= last_start + 1e-6
+        })
+        .map(|measure| measure.measure)
+        .collect();
+    if !measure_ids.is_empty() {
+        let _ = strip.crop_to_measures(&measure_ids);
+    }
+    let score_end = slice
+        .iter()
+        .map(|note| note.end_time)
+        .fold(first_start, f64::max);
+    Ok(Some((
+        slice.to_vec(),
         strip,
         aligned,
-    })
+        ScoreExcerptInfo {
+            score_start: first_start,
+            score_end,
+            notes: slice.len(),
+        },
+    )))
 }
 
 /// Compares a score's repeat-expanded and straight-through candidates
@@ -371,6 +742,7 @@ pub fn run_job(
         notes: _notes,
         strip,
         aligned,
+        excerpt: _excerpt,
     } = prepare_alignment(variants, &chroma, &strip_options)?;
     let confidence = aligned.overall_confidence();
     on_progress(Progress::Aligned { confidence });
@@ -491,8 +863,7 @@ mod tests {
                 let envelope = attack.min(release);
                 let mut value = 0.0;
                 for k in 1..=5 {
-                    value += (std::f64::consts::TAU * frequency * k as f64 * t).sin()
-                        / k as f64;
+                    value += (std::f64::consts::TAU * frequency * k as f64 * t).sin() / k as f64;
                 }
                 *sample += (envelope * value) as f32;
             }
@@ -557,6 +928,47 @@ mod tests {
         assert!(
             !choose_straight_variant(&variants_twice, &twice_chroma).unwrap(),
             "a performance that plays the repeat must keep the expanded score"
+        );
+    }
+
+    #[test]
+    fn excerpt_fit_trims_padded_boundary_notes_but_keeps_played_ones() {
+        let pitches = [
+            60u8, 62, 64, 65, 67, 69, 71, 72, 74, 76, 77, 79, 81, 79, 77, 76, 74, 72, 71, 69,
+        ];
+        let score: Vec<NoteEvent> = pitches
+            .iter()
+            .enumerate()
+            .map(|(k, &pitch)| note(pitch, 0.45 * k as f64, 0.45 * k as f64 + 0.45))
+            .collect();
+        let excerpt_notes: Vec<NoteEvent> = score[6..16]
+            .iter()
+            .map(|n| {
+                note(
+                    n.pitch,
+                    n.start_time - score[6].start_time,
+                    n.end_time - score[6].start_time,
+                )
+            })
+            .collect();
+        let chroma = extract_chroma(
+            &render_harmonic(&excerpt_notes),
+            RATE,
+            ChromaOptions::default(),
+        );
+        let span = scoreline_alignment::find_score_excerpt(&score, &chroma, Default::default())
+            .expect("candidate span");
+        let fit = fit_excerpt(&score, &chroma, &[], &span)
+            .unwrap()
+            .expect("excerpt must fit");
+        assert_eq!(
+            (fit.first_note, fit.end_note),
+            (6, 16),
+            "padding must be trimmed to the played notes"
+        );
+        assert!(
+            fit.aligned.quality(&chroma).failures().is_empty(),
+            "trimmed excerpt must pass the reliability guard"
         );
     }
 
