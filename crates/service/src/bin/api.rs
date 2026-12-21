@@ -20,7 +20,7 @@ use std::convert::Infallible;
 
 use axum::extract::multipart::Multipart;
 use axum::extract::{Extension, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -218,14 +218,19 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
 // Health
 // ---------------------------------------------------------------------------
 
-async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
+async fn health(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Json<serde_json::Value> {
     let config = &state.config;
+    let dev_login = config.auth_dev && auth::is_loopback_request(&headers, &uri);
     Json(serde_json::json!({
         "ok": true,
         "service": "scoreline",
         "phase": 2,
         "auth": {
-            "dev": config.auth_dev,
+            "dev": dev_login,
             "ghl": config.ghl_client_id.is_some() && config.ghl_client_secret.is_some(),
         },
     }))

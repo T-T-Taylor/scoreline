@@ -272,8 +272,9 @@ export interface AuthConfig {
   ghl: boolean;
 }
 
-/** Reads the server's auth posture; defaults to showing both buttons if
- * the health check is transiently unreachable. */
+/** Reads the server's auth posture. Defaults to GHL only if the health
+ * check is transiently unreachable, so the dev login never flashes on a
+ * public origin. */
 export async function fetchAuthConfig(): Promise<AuthConfig> {
   try {
     const body = await request<{ auth?: Partial<AuthConfig> }>("/health");
@@ -282,7 +283,7 @@ export async function fetchAuthConfig(): Promise<AuthConfig> {
       ghl: body.auth?.ghl === true,
     };
   } catch {
-    return { dev: true, ghl: true };
+    return { dev: false, ghl: true };
   }
 }
 
@@ -292,7 +293,7 @@ export async function ghlLoginUrl(): Promise<string> {
   return body.url;
 }
 
-/** Non-GHL dev login (only functional when SCORELINE_AUTH_DEV=true). */
+/** Non-GHL dev login (needs SCORELINE_AUTH_DEV=true and a loopback host). */
 export async function devLogin(): Promise<void> {
   await request("/api/auth/dev", { method: "POST" });
 }

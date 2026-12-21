@@ -43,7 +43,7 @@
   let view = $state<View>("login");
   let booting = $state(true);
   let message = $state("");
-  let authConfig = $state({ dev: true, ghl: true });
+  let authConfig = $state({ dev: false, ghl: true });
 
   // Dashboard
   let projects = $state<Project[]>([]);

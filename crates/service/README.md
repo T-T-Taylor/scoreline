@@ -56,7 +56,7 @@ sheet-band loops are many times slower in a debug build:
 | `SCORELINE_HTTP_ADDR` | `0.0.0.0:8080` | API bind address |
 | `SCORELINE_SESSION_SECRET` | dev default | signs session JWTs; ≥ 32 bytes in prod |
 | `SCORELINE_COOKIE_SECURE` | `false` | add `Secure` to cookies (set behind TLS) |
-| `SCORELINE_AUTH_DEV` | `false` | expose `POST /api/auth/dev` — never in prod |
+| `SCORELINE_AUTH_DEV` | `false` | expose `POST /api/auth/dev` on loopback requests only — off in prod |
 | `SCORELINE_STATIC_DIR` | — | if set, API serves the built frontend `dist/` |
 | `SCORELINE_APP_URL` | `http://localhost:5173` | where the browser lands post-login |
 | `GHL_CLIENT_ID` / `GHL_CLIENT_SECRET` | — | marketplace app — set to enable GHL login |
@@ -86,7 +86,7 @@ two.
 ```
 GET   /api/auth/login                       → { url } (GHL authorize URL; sets CSRF state cookie)
 GET   /api/auth/callback/scoreline          ← code+state+location → session cookie, redirect to app
-POST  /api/auth/dev                         (SCORELINE_AUTH_DEV=true) → session cookie
+POST  /api/auth/dev                         (SCORELINE_AUTH_DEV=true, loopback only) → session cookie
 POST  /api/auth/logout                      → clears session cookie
 GET   /api/auth/me                          → { auth, user, tenant } — 401 when logged out
 POST  /api/projects                         { name } → project
@@ -192,10 +192,16 @@ served media supports single-range requests so `<video>` seeking works.
 
 ### Dev login
 
-`POST /api/auth/dev` (only when `SCORELINE_AUTH_DEV=true`) upserts a
-`dev-user` under the `local` tenant and issues a session, so the whole
-stack except the real OAuth consent can be exercised without a marketplace
-app. Production keeps the flag off.
+`POST /api/auth/dev` (only when `SCORELINE_AUTH_DEV=true` **and** the
+request is a direct loopback request — `Host` is `localhost`,
+`*.localhost`, `127.0.0.1`, or `::1`, with no `X-Forwarded-For` /
+`Forwarded` / `CF-Connecting-IP` / `CF-Ray` headers) upserts a `dev-user`
+under the `local` tenant and issues a session, so the whole stack except
+the real OAuth consent can be exercised without a marketplace app. On a
+public hostname (Cloudflare tunnel, Caddy, any reverse proxy) `/health`
+reports `auth.dev: false` and the endpoint returns 404, so the login page
+never shows the dev button there — even if local runs keep the flag on.
+Compose defaults the flag to `false`.
 
 ## How it fits together
 

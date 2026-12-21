@@ -16,7 +16,7 @@
 //! trip can be exercised.
 
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap};
+use axum::http::{header, HeaderMap, Uri};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Json;
 use chrono::{TimeDelta, Utc};
@@ -99,6 +99,39 @@ impl AuthContext {
             Self::ApiKey => None,
         }
     }
+}
+
+/// True when a request came directly from a loopback origin
+/// (`localhost`, `*.localhost`, `127.0.0.1`, or `::1`) and carries no
+/// forwarding headers. This keeps the dev login local-only even when
+/// `SCORELINE_AUTH_DEV=true` is set for development: on the public
+/// hostname (Cloudflare tunnel, Caddy, any reverse proxy) `/health`
+/// reports `dev: false` and `POST /api/auth/dev` returns 404.
+pub fn is_loopback_request(headers: &HeaderMap, uri: &Uri) -> bool {
+    if ["x-forwarded-for", "forwarded", "cf-connecting-ip", "cf-ray"]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+    {
+        return false;
+    }
+    let raw = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| uri.authority().map(|authority| authority.as_str()));
+    let Some(raw) = raw else {
+        return false;
+    };
+    let host = if let Some(rest) = raw.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if raw.matches(':').count() == 1 {
+        raw.split(':').next().unwrap_or("")
+    } else {
+        raw
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost") || host == "127.0.0.1" || host == "::1"
 }
 
 /// Signs a session JWT.
@@ -414,10 +447,15 @@ async fn complete_callback(
 }
 
 /// Dev-only, non-GHL login. `POST /api/auth/dev` issues a session for
-/// the `local` tenant when `SCORELINE_AUTH_DEV=true`. Clients never see
-/// this endpoint; production keeps the flag off.
-pub async fn dev_login(State(state): State<AppState>) -> Result<Response, ApiError> {
-    if !state.config.auth_dev {
+/// the `local` tenant when `SCORELINE_AUTH_DEV=true` and the request is
+/// a direct loopback request. Public origins (tunnels, reverse proxies,
+/// forwarded requests) get 404 and never see the dev login button.
+pub async fn dev_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    if !state.config.auth_dev || !is_loopback_request(&headers, &uri) {
         return Err(ApiError::NotFound);
     }
     let user = sqlx::query_as::<_, User>(
@@ -953,6 +991,49 @@ async fn me_response(state: &AppState, session: &SessionClaims) -> Result<MeResp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_dev_login_detection_checks_host_and_forwarding_headers() {
+        let uri = "/health".parse::<Uri>().unwrap();
+        let with_host = |host: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, host.parse().unwrap());
+            headers
+        };
+        for host in [
+            "localhost",
+            "localhost:8080",
+            "LOCALHOST:8080",
+            "127.0.0.1:8080",
+            "[::1]:8080",
+            "app.localhost:5173",
+        ] {
+            assert!(is_loopback_request(&with_host(host), &uri), "{host}");
+        }
+        for host in [
+            "scoreline.trafficgrowthpros.com",
+            "10.0.0.5:8080",
+            "localhost.evil.com",
+            "127.0.0.2:8080",
+        ] {
+            assert!(!is_loopback_request(&with_host(host), &uri), "{host}");
+        }
+        // A request without a Host header or absolute URI is not local.
+        assert!(!is_loopback_request(&HeaderMap::new(), &uri));
+        // Forwarded requests are never local, even with Host: localhost.
+        for name in ["x-forwarded-for", "forwarded", "cf-connecting-ip", "cf-ray"] {
+            let mut headers = with_host("localhost:8080");
+            headers.insert(name, "203.0.113.5".parse().unwrap());
+            assert!(!is_loopback_request(&headers, &uri), "{name}");
+        }
+        // Absolute-form URI authority counts when the Host header is absent.
+        let local = "http://localhost:8080/health".parse::<Uri>().unwrap();
+        assert!(is_loopback_request(&HeaderMap::new(), &local));
+        let public = "https://scoreline.trafficgrowthpros.com/health"
+            .parse::<Uri>()
+            .unwrap();
+        assert!(!is_loopback_request(&HeaderMap::new(), &public));
+    }
 
     fn claims() -> SessionClaims {
         let now = Utc::now();

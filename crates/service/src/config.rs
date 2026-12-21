@@ -21,8 +21,11 @@ pub struct Config {
     /// Secret that signs session JWTs, both ways for the worker and api.
     /// At least 32 bytes — enforced at startup.
     pub session_secret: String,
-    /// When true, exposes `POST /api/auth/dev` (non-GHL dev login).
-    /// Never set in production.
+    /// When true, exposes `POST /api/auth/dev` (non-GHL dev login) on
+    /// direct loopback requests only (`localhost`, `*.localhost`,
+    /// `127.0.0.1`, `::1`, with no forwarding headers). Public origins
+    /// hide the button and get 404 from the endpoint even when this is
+    /// on. Keep it off in production.
     pub auth_dev: bool,
     /// GoHighLevel marketplace app identity. `None` until a private app
     /// exists — the GHL login routes stay disabled (the web UI + dev
