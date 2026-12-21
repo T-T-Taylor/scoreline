@@ -163,8 +163,10 @@ served media supports single-range requests so `<video>` seeking works.
 1. The app redirects the browser to
    `{GHL_AUTHORIZE_URL}/v2/oauth/chooselocation` with
    `response_type=code`, `client_id`, redirect URI, scope, a random
-   `state` (also set as the CSRF state cookie), and
-   `loginWindowOpenMode=self` so login stays in the same tab.
+   `state` (also set as the CSRF state cookie),
+   `loginWindowOpenMode=self` so login stays in the same tab, and
+   `reconnect=true` so already-installed sub-accounts remain selectable
+   (GHL's reconnect/account-picker flow).
 2. The marketplace shows the chooselocation screen; on consent it
    redirects to `GHL_REDIRECT_URI?code=…&state=…` (sometimes also
    `location=…`).

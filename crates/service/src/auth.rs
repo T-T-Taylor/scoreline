@@ -219,9 +219,14 @@ pub async fn login(State(state): State<AppState>) -> Result<Response, ApiError> 
     Ok(response)
 }
 
-/// Builds the marketplace chooselocation URL. `loginWindowOpenMode=self`
-/// keeps the consent/login flow in the same tab the app started it in
-/// (GHL otherwise opens a new tab when the user needs to log in).
+/// Builds the marketplace chooselocation URL.
+/// `loginWindowOpenMode=self` keeps the consent/login flow in the same tab
+/// the app started it in (GHL otherwise opens a new tab when the user needs
+/// to log in). `reconnect=true` selects GHL's account-picker/reconnect flow,
+/// which stays usable when the app is already installed on a sub-account
+/// (including reconnecting installed sub-accounts and installing on new
+/// ones); without it GHL's marketplace page shows the app listing with no
+/// action for an already-installed app.
 fn build_authorize_url(
     marketplace_base: &str,
     client_id: &str,
@@ -241,7 +246,8 @@ fn build_authorize_url(
             .append_pair("redirect_uri", redirect_uri)
             .append_pair("scope", scope)
             .append_pair("state", state)
-            .append_pair("loginWindowOpenMode", "self");
+            .append_pair("loginWindowOpenMode", "self")
+            .append_pair("reconnect", "true");
         if let Some(version_id) = version_id.map(str::trim).filter(|value| !value.is_empty()) {
             query.append_pair("version_id", version_id);
         }
@@ -1069,6 +1075,7 @@ mod tests {
             params.get("loginWindowOpenMode").map(String::as_str),
             Some("self")
         );
+        assert_eq!(params.get("reconnect").map(String::as_str), Some("true"));
         assert_eq!(params.get("version_id"), None);
 
         let pinned = build_authorize_url(
