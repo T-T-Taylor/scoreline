@@ -84,6 +84,8 @@
   let scoreInput = $state<HTMLInputElement | null>(null);
   let recordingInput = $state<HTMLInputElement | null>(null);
   let backgroundInput = $state<HTMLInputElement | null>(null);
+  let rendersOpen = $state(false);
+  let rendersMenuEl = $state<HTMLDivElement | null>(null);
 
   // Feedback: the frozen-frame issue form and the project's filed
   // reports. The shape matches the desktop preview's local bundle, so
@@ -119,6 +121,28 @@
   const scores = $derived(assets.filter((a) => a.kind === "score"));
   const recordings = $derived(assets.filter((a) => a.kind === "recording"));
   const backgrounds = $derived(assets.filter((a) => a.kind === "background"));
+  const activeRenderCount = $derived(renders.filter((r) => !isTerminal(r.status)).length);
+
+  // Renders dropdown behaves like a menu: clicking elsewhere or pressing
+  // Escape closes it.
+  $effect(() => {
+    if (!rendersOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (rendersMenuEl && target instanceof Node && !rendersMenuEl.contains(target)) {
+        rendersOpen = false;
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") rendersOpen = false;
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  });
 
   onMount(() => {
     void boot();
@@ -287,6 +311,7 @@
     const seq = ++navSeq;
     const historyMode = options.history ?? "push";
     view = "dashboard";
+    rendersOpen = false;
     project = null;
     assets = [];
     renders = [];
@@ -336,6 +361,7 @@
     } finally {
       session = null;
       view = "login";
+      rendersOpen = false;
       project = null;
       assets = [];
       renders = [];
@@ -395,6 +421,7 @@
     const historyMode = options.history ?? "push";
     project = target;
     view = "project";
+    rendersOpen = false;
     assets = [];
     renders = [];
     scoreAssetId = "";
@@ -878,176 +905,267 @@
     </main>
   </div>
 {:else if project}
-  <div class="shell">
-    <header class="topbar">
-      <button class="ghost small" onclick={() => void openDashboard()}>← Projects</button>
-      <strong>{project.name}</strong>
-      {#if session}
-        <span class="who">
-          {session.user.name} · {session.tenant.name}
-          {#if session.auth === "dev"}<em class="dev-badge">dev</em>{/if}
-        </span>
-      {/if}
-      <button class="ghost small" onclick={openFeatureRequest}>Request a feature</button>
-      <button class="ghost small" onclick={signOut}>Sign out</button>
-    </header>
-
-    <main class="content wide">
-      {#if message}<p class="error">{message}</p>{/if}
-
-      <section class="card">
-        <h2>Assets</h2>
-        <div class="grid-2">
-          <div class="upload-box">
-            <h3>Score <span class="muted">PDF</span></h3>
-            <input
-              type="file"
-              accept=".pdf,application/pdf"
-              bind:this={scoreInput}
-              onchange={(e: Event) => {
-                scoreFile = (e.target as HTMLInputElement).files?.[0] ?? null;
-              }}
-            />
-            <button
-              class="primary small"
-              onclick={() => void doUpload("score")}
-              disabled={!scoreFile || busy}
-            >
-              Upload score
-            </button>
-          </div>
-          <div class="upload-box">
-            <h3>Recording <span class="muted">audio/video</span></h3>
-            <input
-              type="file"
-              accept="video/*,audio/*,.mp4,.mov,.mkv,.webm,.mp3,.wav,.m4a,.flac,.ogg"
-              bind:this={recordingInput}
-              onchange={(e: Event) => {
-                recordingFile = (e.target as HTMLInputElement).files?.[0] ?? null;
-              }}
-            />
-            <button
-              class="primary small"
-              onclick={() => void doUpload("recording")}
-              disabled={!recordingFile || busy}
-            >
-              Upload recording
-            </button>
-          </div>
-          <div class="upload-box">
-            <h3>Background <span class="muted">image/video, optional</span></h3>
-            <input
-              type="file"
-              accept="image/*,video/*,.png,.jpg,.jpeg,.webp,.gif,.bmp,.mp4,.mov,.mkv,.webm,.m4v"
-              bind:this={backgroundInput}
-              onchange={(e: Event) => {
-                backgroundFile = (e.target as HTMLInputElement).files?.[0] ?? null;
-              }}
-            />
-            <button
-              class="primary small"
-              onclick={() => void doUpload("background")}
-              disabled={!backgroundFile || busy}
-            >
-              Upload background
-            </button>
-          </div>
-        </div>
-        {#if uploadProgress}
-          <p class="hint upload-progress" role="status">
-            Uploading {uploadProgress.name}… {uploadProgress.percent}%
-          </p>
-        {/if}
-        {#if assets.length > 0}
-          <table class="assets">
-            <thead>
-              <tr>
-                <th>File</th>
-                <th>Kind</th>
-                <th>Size</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each assets as a (a.id)}
-                <tr>
-                  <td>{a.original_name}</td>
-                  <td><span class="badge {a.kind}">{a.kind}</span></td>
-                  <td>{formatBytes(a.size_bytes)}</td>
-                  <td><a href={assetFileUrl(a.id)} target="_blank" rel="noreferrer">view</a></td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        {/if}
-      </section>
-
-      <div class="editor-layout">
-        <Editor
-          projectId={project.id}
-          {scores}
-          {recordings}
-          {backgrounds}
-          {scoreAssetId}
-          {recordingAssetId}
-          onSelectScore={selectScore}
-          onSelectRecording={selectRecording}
-          onRenderCreated={handleRenderCreated}
-        />
+  <div class="workspace">
+    <header class="workspace-topbar">
+      <div class="topbar-left">
+        <button class="ghost small" onclick={() => void openDashboard()} title="Back to projects">
+          ← Projects
+        </button>
+        <strong class="project-title" title={project.name}>{project.name}</strong>
       </div>
-
-      <section class="card">
-        <h2>Renders</h2>
-        {#if renders.length === 0}
-          <p class="hint">Nothing rendered yet.</p>
-        {:else}
-          <ul class="render-list">
-            {#each renders as r (r.id)}
-              <li>
-                <div class="render-row">
-                  <span class="badge {r.status}">{r.status}</span>
-                  {#if r.preview}<span class="badge preview">preview</span>{/if}
-                  <span class="render-desc">{describeRender(r)}</span>
-                  <span class="muted">{new Date(r.created_at).toLocaleString()}</span>
-                  <span class="actions">
-                    {#if r.status === "queued" || r.status === "running" || r.status === "cancelling"}
-                      <button class="ghost small" onclick={() => void doCancel(r.id)}>cancel</button>
-                    {/if}
-                    {#if r.status === "completed"}
-                      <button class="ghost small" onclick={() => openIssue(r)}>
-                        flag issue
-                      </button>
-                      <a class="primary small" href={outputUrl(project.id, r.id, true)} download>
-                        download
-                      </a>
+      <div class="topbar-right">
+        {#if session}
+          <span class="who">
+            {session.user.name} · {session.tenant.name}
+            {#if session.auth === "dev"}<em class="dev-badge">dev</em>{/if}
+          </span>
+        {/if}
+        <button class="ghost small feature-btn" onclick={openFeatureRequest}>
+          Request a feature
+        </button>
+        <div class="renders-menu" bind:this={rendersMenuEl}>
+          <button
+            class="ghost small renders-toggle"
+            class:open={rendersOpen}
+            aria-haspopup="true"
+            aria-expanded={rendersOpen}
+            aria-label={`Renders${activeRenderCount > 0 ? ` (${activeRenderCount} active)` : ""}`}
+            onclick={() => (rendersOpen = !rendersOpen)}
+          >
+            {#if activeRenderCount > 0}
+              <span class="renders-pulse" aria-hidden="true"></span>
+            {/if}
+            <span>Renders</span>
+            {#if activeRenderCount > 0}
+              <span class="renders-count active">{activeRenderCount}</span>
+            {:else if renders.length > 0}
+              <span class="renders-count">{renders.length}</span>
+            {/if}
+            <span class="renders-caret" aria-hidden="true">▾</span>
+          </button>
+          {#if rendersOpen}
+            <section class="renders-dropdown" aria-label="Renders">
+              <header class="renders-dropdown-head">
+                <div>
+                  <strong>Renders</strong>
+                  <span class="muted">
+                    {#if activeRenderCount > 0}
+                      {activeRenderCount} active · {renders.length} total
+                    {:else}
+                      {renders.length} total
                     {/if}
                   </span>
                 </div>
-                {#if r.status === "completed"}
-                  <!-- svelte-ignore a11y_media_has_caption -->
-                  <video
-                    id={`render-video-${r.id}`}
-                    class="render-video"
-                    src={outputUrl(project.id, r.id)}
-                    controls
-                    preload="metadata"
-                  ></video>
-                {/if}
-                {#if liveEventsByRender[r.id]?.length}
-                  <ul class="live">
-                    {#each liveEventsByRender[r.id] ?? [] as e, i (i)}
-                      <li><span class="muted">{e.at}</span> {e.text}</li>
+                <button class="ghost tiny" onclick={() => (rendersOpen = false)}>Close</button>
+              </header>
+              <div class="renders-dropdown-body">
+                {#if renders.length === 0}
+                  <p class="hint renders-empty">
+                    Nothing rendered yet. Open the Export panel on the left to make a quick
+                    draft or export the video.
+                  </p>
+                {:else}
+                  <ul class="render-list">
+                    {#each renders as r (r.id)}
+                      <li class="render-card">
+                        <div class="render-card-top">
+                          <span class="badge {r.status}">{r.status}</span>
+                          {#if r.preview}<span class="badge preview">preview</span>{/if}
+                          <span class="muted render-date">
+                            {new Date(r.created_at).toLocaleString()}
+                          </span>
+                        </div>
+                        <div class="render-desc">{describeRender(r)}</div>
+                        <div class="render-actions">
+                          {#if r.status === "queued" || r.status === "running" || r.status === "cancelling"}
+                            <button class="ghost small" onclick={() => void doCancel(r.id)}>
+                              cancel
+                            </button>
+                          {/if}
+                          {#if r.status === "completed"}
+                            <button class="ghost small" onclick={() => openIssue(r)}>
+                              flag issue
+                            </button>
+                            <a
+                              class="primary small"
+                              href={outputUrl(project.id, r.id, true)}
+                              download
+                            >
+                              download
+                            </a>
+                          {/if}
+                        </div>
+                        {#if r.status === "completed"}
+                          <!-- svelte-ignore a11y_media_has_caption -->
+                          <video
+                            id={`render-video-${r.id}`}
+                            class="render-video"
+                            src={outputUrl(project.id, r.id)}
+                            controls
+                            preload="metadata"
+                          ></video>
+                        {/if}
+                        {#if liveEventsByRender[r.id]?.length}
+                          <ul class="live">
+                            {#each liveEventsByRender[r.id] ?? [] as e, i (i)}
+                              <li><span class="muted">{e.at}</span> {e.text}</li>
+                            {/each}
+                          </ul>
+                        {/if}
+                      </li>
                     {/each}
                   </ul>
                 {/if}
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      </section>
+              </div>
+            </section>
+          {/if}
+        </div>
+        <button class="ghost small" onclick={signOut}>Sign out</button>
+      </div>
+    </header>
 
-    </main>
+    {#if message}<p class="error workspace-alert">{message}</p>{/if}
+
+    <Editor
+      projectId={project.id}
+      {backgrounds}
+      {scoreAssetId}
+      {recordingAssetId}
+      onRenderCreated={handleRenderCreated}
+      {assetsPanel}
+    />
   </div>
+
+  {#snippet assetsPanel()}
+    <div class="panel-section">
+      <div class="field-label"><span>Active assets</span></div>
+      <label class="inline-field compact">
+        <span>Score</span>
+        <select
+          value={scoreAssetId}
+          onchange={(event: Event) =>
+            selectScore((event.currentTarget as HTMLSelectElement).value)}
+        >
+          {#if scores.length === 0}<option value="">No scores yet</option>{/if}
+          {#each scores as score (score.id)}
+            <option value={score.id}>{score.original_name}</option>
+          {/each}
+        </select>
+      </label>
+      <label class="inline-field compact">
+        <span>Recording</span>
+        <select
+          value={recordingAssetId}
+          onchange={(event: Event) =>
+            selectRecording((event.currentTarget as HTMLSelectElement).value)}
+        >
+          {#if recordings.length === 0}<option value="">No recordings yet</option>{/if}
+          {#each recordings as recording (recording.id)}
+            <option value={recording.id}>{recording.original_name}</option>
+          {/each}
+        </select>
+      </label>
+      <p class="hint">Pick which score and recording drive the live preview.</p>
+    </div>
+
+    <div class="panel-section">
+      <div class="field-label">
+        <span>Upload</span>
+        <span class="muted">add to this project</span>
+      </div>
+      <div class="upload-box">
+        <div class="upload-head">
+          <strong>Score</strong>
+          <span class="muted">PDF</span>
+        </div>
+        <input
+          type="file"
+          accept=".pdf,application/pdf"
+          bind:this={scoreInput}
+          onchange={(e: Event) => {
+            scoreFile = (e.target as HTMLInputElement).files?.[0] ?? null;
+          }}
+        />
+        <button
+          class="primary small"
+          onclick={() => void doUpload("score")}
+          disabled={!scoreFile || busy}
+        >
+          Upload score
+        </button>
+      </div>
+      <div class="upload-box">
+        <div class="upload-head">
+          <strong>Recording</strong>
+          <span class="muted">audio/video</span>
+        </div>
+        <input
+          type="file"
+          accept="video/*,audio/*,.mp4,.mov,.mkv,.webm,.mp3,.wav,.m4a,.flac,.ogg"
+          bind:this={recordingInput}
+          onchange={(e: Event) => {
+            recordingFile = (e.target as HTMLInputElement).files?.[0] ?? null;
+          }}
+        />
+        <button
+          class="primary small"
+          onclick={() => void doUpload("recording")}
+          disabled={!recordingFile || busy}
+        >
+          Upload recording
+        </button>
+      </div>
+      <div class="upload-box">
+        <div class="upload-head">
+          <strong>Background</strong>
+          <span class="muted">image/video, optional</span>
+        </div>
+        <input
+          type="file"
+          accept="image/*,video/*,.png,.jpg,.jpeg,.webp,.gif,.bmp,.mp4,.mov,.mkv,.webm,.m4v"
+          bind:this={backgroundInput}
+          onchange={(e: Event) => {
+            backgroundFile = (e.target as HTMLInputElement).files?.[0] ?? null;
+          }}
+        />
+        <button
+          class="primary small"
+          onclick={() => void doUpload("background")}
+          disabled={!backgroundFile || busy}
+        >
+          Upload background
+        </button>
+      </div>
+      {#if uploadProgress}
+        <p class="hint upload-progress" role="status">
+          Uploading {uploadProgress.name}… {uploadProgress.percent}%
+        </p>
+      {/if}
+    </div>
+
+    <div class="panel-section">
+      <div class="field-label">
+        <span>Project files</span>
+        <span>{assets.length}</span>
+      </div>
+      {#if assets.length === 0}
+        <p class="hint">No uploads yet.</p>
+      {:else}
+        <ul class="asset-list">
+          {#each assets as a (a.id)}
+            <li class="asset-item">
+              <span class="badge {a.kind}">{a.kind}</span>
+              <span class="asset-name" title={a.original_name}>{a.original_name}</span>
+              <span class="asset-meta">
+                {formatBytes(a.size_bytes)} ·
+                <a href={assetFileUrl(a.id)} target="_blank" rel="noreferrer">view</a>
+              </span>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {/snippet}
 
   {#if feedbackForm}
     <div class="modal-backdrop">

@@ -4,7 +4,7 @@
   // real time. Theme, band, opacity and export window edits repaint
   // immediately and feed the same RenderInput the server export takes.
 
-  import { onDestroy, tick, untrack } from "svelte";
+  import { onDestroy, tick, untrack, type Snippet } from "svelte";
   import {
     assetFileUrl,
     createFeedback,
@@ -26,26 +26,20 @@
 
   interface Props {
     projectId: string;
-    scores: Asset[];
-    recordings: Asset[];
     backgrounds: Asset[];
     scoreAssetId: string;
     recordingAssetId: string;
-    onSelectScore: (id: string) => void;
-    onSelectRecording: (id: string) => void;
     onRenderCreated: (render: Render) => void;
+    assetsPanel?: Snippet;
   }
 
   let {
     projectId,
-    scores,
-    recordings,
     backgrounds,
     scoreAssetId,
     recordingAssetId,
-    onSelectScore,
-    onSelectRecording,
     onRenderCreated,
+    assetsPanel,
   }: Props = $props();
 
   type Style = "sheet" | "falling";
@@ -154,6 +148,16 @@
     { value: "neon", label: "Neon", title: "Dark glowing keybed, haloed notes and lane guides" },
     { value: "minimal", label: "Minimal", title: "Flat keys with slimmer, quieter note bars" },
   ];
+  type Tool = "assets" | "style" | "frame" | "colors" | "background" | "teaser" | "export";
+  const TOOLS: { value: Tool; label: string; title: string }[] = [
+    { value: "assets", label: "Assets", title: "Assets & uploads" },
+    { value: "style", label: "Style", title: "Style" },
+    { value: "frame", label: "Frame", title: "Output frame & band" },
+    { value: "colors", label: "Colors", title: "Colors & light-up" },
+    { value: "background", label: "Background", title: "Background" },
+    { value: "teaser", label: "Teaser", title: "Teaser timeout" },
+    { value: "export", label: "Export", title: "Export" },
+  ];
   const BAND_HANDLES: BandHandle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
   const CROP_HANDLES: CropHandle[] = ["nw", "ne", "sw", "se"];
   const KEYFRAME_MATCH_SECONDS = 0.02;
@@ -195,6 +199,8 @@
   // Issue reporting from the live preview itself: paused frame, clock
   // and sounding notes ride along with the report, so triage starts
   // from what the user saw instead of a description from memory.
+  let activeTool = $state<Tool | null>("assets");
+  let toolInitialized = false;
   let feedbackOpen = $state(false);
   let feedbackBusy = $state(false);
   let feedbackNote = $state("");
@@ -244,6 +250,7 @@
   let videoAspect = $state(16 / 9);
 
   const canPreview = $derived(Boolean(scoreAssetId && recordingAssetId));
+  const activeToolMeta = $derived(TOOLS.find((tool) => tool.value === activeTool) ?? null);
   const backgroundAsset = $derived(
     backgrounds.find((asset) => asset.id === backgroundAssetId) ?? null,
   );
@@ -254,6 +261,21 @@
   function isBackgroundImage(asset: Asset): boolean {
     return /\.(png|jpe?g|webp|gif|bmp)$/i.test(asset.original_name);
   }
+
+  function selectTool(tool: Tool) {
+    toolInitialized = true;
+    activeTool = activeTool === tool ? null : tool;
+  }
+
+  // Open the Style panel automatically the first time a score+recording
+  // pair is ready; before that keep Assets open so uploads are in reach.
+  $effect(() => {
+    if (toolInitialized) return;
+    if (canPreview) {
+      activeTool = "style";
+      toolInitialized = true;
+    }
+  });
 
   // Background selection belongs to the open project; switching
   // projects starts from the default recording picture again.
@@ -3283,8 +3305,8 @@
       onRenderCreated(render);
       exportNote =
         mode === "preview"
-          ? "Quick draft queued — progress appears under Renders below."
-          : "Export queued — progress appears under Renders below.";
+          ? "Quick draft queued — open Renders in the top right for progress."
+          : "Export queued — open Renders in the top right for progress.";
     } catch (error) {
       editorError = error instanceof Error ? error.message : String(error);
     } finally {
@@ -3294,47 +3316,810 @@
 
 </script>
 
-<section class="card editor-stage-card">
-  <div class="editor-toolbar">
-    <label class="inline-field">
-      <span>Score</span>
-      <select
-        value={scoreAssetId}
-        onchange={(event: Event) =>
-          onSelectScore((event.currentTarget as HTMLSelectElement).value)}
+<div class="workspace-body">
+  <nav class="tool-rail" aria-label="Editor sections">
+    {#each TOOLS as tool (tool.value)}
+      <button
+        type="button"
+        class="rail-item"
+        class:active={activeTool === tool.value}
+        aria-pressed={activeTool === tool.value}
+        title={tool.title}
+        onclick={() => selectTool(tool.value)}
       >
-        {#if scores.length === 0}<option value="">No scores yet</option>{/if}
-        {#each scores as score (score.id)}
-          <option value={score.id}>{score.original_name}</option>
-        {/each}
-      </select>
-    </label>
-    <label class="inline-field">
-      <span>Recording</span>
-      <select
-        value={recordingAssetId}
-        onchange={(event: Event) =>
-          onSelectRecording((event.currentTarget as HTMLSelectElement).value)}
-      >
-        {#if recordings.length === 0}<option value="">No recordings yet</option>{/if}
-        {#each recordings as recording (recording.id)}
-          <option value={recording.id}>{recording.original_name}</option>
-        {/each}
-      </select>
-    </label>
-    {#if bundle}
-      <span class="editor-meta">
-        {bundle.excerpt ? "score excerpt · " : ""}{bundle.notes.length} notes · {bundle.sheet.highlights.length} noteheads · confidence {bundle.confidence.toFixed(2)}
-      </span>
-    {/if}
-  </div>
+        <span class="rail-icon" aria-hidden="true">
+          {#if tool.value === "assets"}
+            <svg viewBox="0 0 24 24"><path d="M12 16V4" /><path d="m8 8 4-4 4 4" /><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" /></svg>
+          {:else if tool.value === "style"}
+            <svg viewBox="0 0 24 24"><path d="M9 18V5l11-2v13" /><circle cx="6" cy="18" r="3" /><circle cx="17" cy="16" r="3" /></svg>
+          {:else if tool.value === "frame"}
+            <svg viewBox="0 0 24 24"><path d="M6 2v16a2 2 0 0 0 2 2h14" /><path d="M2 6h16a2 2 0 0 1 2 2v14" /></svg>
+          {:else if tool.value === "colors"}
+            <svg viewBox="0 0 24 24"><path d="M12 3s6 6.2 6 10.5A6 6 0 0 1 6 13.5C6 9.2 12 3 12 3Z" /><path d="M9.5 14a2.5 2.5 0 0 0 2.5 2.5" /></svg>
+          {:else if tool.value === "background"}
+            <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="8.5" cy="9.5" r="1.5" /><path d="m21 15-5-5L5 20" /></svg>
+          {:else if tool.value === "teaser"}
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8" /><path d="M12 9v4l2.5 2" /><path d="M9 2h6" /></svg>
+          {:else if tool.value === "export"}
+            <svg viewBox="0 0 24 24"><path d="M12 4v12" /><path d="m7 11 5 5 5-5" /><path d="M4 20h16" /></svg>
+          {/if}
+        </span>
+        <span class="rail-label">{tool.label}</span>
+      </button>
+    {/each}
+  </nav>
 
-  {#if !canPreview}
-    <div class="editor-placeholder hint">
-      Upload a score PDF and a recording, then pick them here to open the live preview.
-    </div>
-  {:else}
-    <div class="stage">
+  {#if activeTool}
+    <aside class="tool-panel" aria-label={activeToolMeta?.title ?? "Editor panel"}>
+      <header class="tool-panel-head">
+        <h2>{activeToolMeta?.title ?? "Editor"}</h2>
+        <button
+          type="button"
+          class="tool-panel-close"
+          onclick={() => (activeTool = null)}
+          title="Collapse panel"
+          aria-label="Collapse panel"
+        >
+          ×
+        </button>
+      </header>
+      <div class="tool-panel-scroll">
+        {#if activeTool === "assets"}
+          {@render assetsPanel?.()}
+        {:else if !canPreview}
+          <div class="panel-section">
+            <p class="hint">
+              Upload a score PDF and a recording in Assets, then pick them to open the live
+              preview.
+            </p>
+            <button
+              type="button"
+              class="ghost small"
+              onclick={() => {
+                toolInitialized = true;
+                activeTool = "assets";
+              }}
+            >
+              Open Assets
+            </button>
+          </div>
+        {:else if activeTool === "style"}
+              <div class="panel-section">
+                <div class="field-label">
+                  <span>Style</span>
+                  <button class="ghost tiny" onclick={resetLook}>Reset look</button>
+                </div>
+                <div class="segmented" role="group" aria-label="Visualization style">
+                  <button
+                    class:active={style === "sheet"}
+                    aria-pressed={style === "sheet"}
+                    onclick={() => (style = "sheet")}
+                  >
+                    Sheet scroll
+                  </button>
+                  <button
+                    class:active={style === "falling"}
+                    aria-pressed={style === "falling"}
+                    onclick={() => (style = "falling")}
+                  >
+                    Falling notes
+                  </button>
+                </div>
+                {#if style === "falling"}
+                  <div class="field-label sub-label"><span>Keyboard &amp; note look</span></div>
+                  <div class="segmented three" role="group" aria-label="Falling notes visual style">
+                    {#each FALLING_STYLES as variant (variant.value)}
+                      <button
+                        class:active={fallingStyle === variant.value}
+                        aria-pressed={fallingStyle === variant.value}
+                        title={variant.title}
+                        onclick={() => (fallingStyle = variant.value)}
+                      >
+                        {variant.label}
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+        {:else if activeTool === "frame"}
+              <div class="panel-section">
+                <div class="field-label">
+                  <span>Output frame</span>
+                  <span>
+                    {outputSize
+                      ? `${outputSize[0]}×${outputSize[1]}`
+                      : `Original (${Math.round(videoAspect * 1080)}×1080)`}
+                  </span>
+                </div>
+                <label class="inline-field compact">
+                  <span>Export size</span>
+                  <select value={outputPreset} onchange={selectOutputPreset}>
+                    {#each OUTPUT_PRESETS as preset (preset.value)}
+                      <option value={preset.value}>{preset.label}</option>
+                    {/each}
+                  </select>
+                </label>
+                {#if outputPreset === "custom"}
+                  <div class="band-inputs">
+                    <label>
+                      Width (px)
+                      <input
+                        type="number"
+                        min="2"
+                        max="8192"
+                        step="2"
+                        value={customWidth}
+                        onchange={(event: Event) => commitCustomSize("width", event)}
+                      />
+                    </label>
+                    <label>
+                      Height (px)
+                      <input
+                        type="number"
+                        min="2"
+                        max="8192"
+                        step="2"
+                        value={customHeight}
+                        onchange={(event: Event) => commitCustomSize("height", event)}
+                      />
+                    </label>
+                  </div>
+                {/if}
+                {#if outputSize}
+                  <div class="field-label">
+                    <span>Crop frame</span>
+                    <button
+                      class="ghost tiny"
+                      onclick={resetCrop}
+                      title="Reset the frame and remove all keyframes"
+                    >
+                      Reset frame
+                    </button>
+                  </div>
+                  <div class="band-inputs">
+                    <label>
+                      X
+                      <input
+                        type="number"
+                        min="0"
+                        max="1"
+                        step="0.01"
+                        value={round4(cropView.x)}
+                        onchange={(event: Event) => commitCropField("x", event)}
+                      />
+                    </label>
+                    <label>
+                      Y
+                      <input
+                        type="number"
+                        min="0"
+                        max="1"
+                        step="0.01"
+                        value={round4(cropView.y)}
+                        onchange={(event: Event) => commitCropField("y", event)}
+                      />
+                    </label>
+                    <label>
+                      W
+                      <input
+                        type="number"
+                        min="0.02"
+                        max="1"
+                        step="0.01"
+                        value={round4(cropView.width)}
+                        onchange={(event: Event) => commitCropField("width", event)}
+                      />
+                    </label>
+                    <label>
+                      H
+                      <input
+                        type="number"
+                        min="0.02"
+                        max="1"
+                        step="0.01"
+                        value={round4(cropView.height)}
+                        onchange={(event: Event) => commitCropField("height", event)}
+                      />
+                    </label>
+                  </div>
+                  <p class="hint">
+                    Drag the {outputSize[0]}×{outputSize[1]} frame (or its corners) over the
+                    recording to choose what fills the export. The sheet band and notes sit
+                    inside this frame.
+                  </p>
+                  <div class="crop-keyframes">
+                    <div class="field-label">
+                      <span>Frame keyframes</span>
+                      <span class="muted">
+                        {cropKeyframes.length === 0
+                          ? "Static frame"
+                          : `${cropKeyframes.length} keyframe${cropKeyframes.length === 1 ? "" : "s"}`}
+                      </span>
+                    </div>
+                    <div
+                      class="crop-keyframe-track"
+                      onpointerdown={handleCropKeyframeTrackClick}
+                      role="group"
+                      aria-label="Frame keyframes timeline"
+                    >
+                      <div
+                        class="crop-keyframe-playhead"
+                        style={`left:${duration > 0 ? (clamp(currentTime, 0, duration) / duration) * 100 : 0}%;`}
+                      ></div>
+                      {#each cropKeyframes as keyframe, index (keyframe.time)}
+                        <button
+                          type="button"
+                          class="crop-keyframe-marker"
+                          class:active={index === currentCropKeyframeIndex}
+                          style={`left:${duration > 0 ? (clamp(keyframe.time, 0, duration) / duration) * 100 : 0}%;`}
+                          onpointerdown={(event: PointerEvent) => event.stopPropagation()}
+                          onclick={() => seekToCropKeyframe(keyframe)}
+                          title={`Jump to keyframe at ${formatKeyframeTime(keyframe.time)}`}
+                          aria-label={`Jump to keyframe at ${formatKeyframeTime(keyframe.time)}`}
+                        ></button>
+                      {/each}
+                    </div>
+                    <div class="crop-keyframe-actions">
+                      <button
+                        type="button"
+                        class="ghost tiny"
+                        onclick={addCropKeyframe}
+                        disabled={duration <= 0 ||
+                          cropKeyframes.length >= MAX_CROP_KEYFRAMES ||
+                          currentCropKeyframeIndex >= 0}
+                      >
+                        {currentCropKeyframeIndex >= 0
+                          ? `Keyframe at ${formatKeyframeTime(currentTime)}`
+                          : `Add keyframe at ${formatKeyframeTime(currentTime)}`}
+                      </button>
+                      <button
+                        type="button"
+                        class="ghost tiny"
+                        onclick={clearCropKeyframes}
+                        disabled={cropKeyframes.length === 0}
+                      >
+                        Clear keyframes
+                      </button>
+                    </div>
+                    {#if cropKeyframes.length > 0}
+                      <div class="crop-keyframe-list" role="list">
+                        {#each cropKeyframes as keyframe, index (keyframe.time)}
+                          <div
+                            class="crop-keyframe-row"
+                            class:active={index === currentCropKeyframeIndex}
+                            role="listitem"
+                          >
+                            <button
+                              type="button"
+                              class="crop-keyframe-jump"
+                              onclick={() => seekToCropKeyframe(keyframe)}
+                              title="Jump to this keyframe"
+                            >
+                              <span class="crop-keyframe-diamond" aria-hidden="true">◆</span>
+                              <span>{formatKeyframeTime(keyframe.time)}</span>
+                              {#if index === currentCropKeyframeIndex}
+                                <span class="crop-keyframe-tag">here</span>
+                              {/if}
+                            </button>
+                            <button
+                              type="button"
+                              class="crop-keyframe-remove"
+                              onclick={() => removeCropKeyframe(index)}
+                              title="Remove this keyframe"
+                              aria-label={`Remove keyframe at ${formatKeyframeTime(keyframe.time)}`}
+                            >
+                              ×
+                            </button>
+                          </div>
+                        {/each}
+                      </div>
+                    {/if}
+                    <p class="hint">
+                      {#if cropKeyframes.length === 0}
+                        Add a keyframe where the action starts, then scrub and drag or resize the
+                        frame to add more. Between keyframes the frame glides smoothly to follow
+                        the action.
+                      {:else}
+                        Moving or resizing the frame creates or updates a keyframe at the playhead.
+                        Click a keyframe to jump to it.
+                      {/if}
+                    </p>
+                  </div>
+                {/if}
+              </div>
+              <div class="panel-section">
+                <label class="slider-field">
+                  <span class="field-label">
+                    <span>{style === "sheet" ? "Band opacity" : "Overlay opacity"}</span>
+                    <span>{opacity.toFixed(2)}</span>
+                  </span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.01"
+                    value={opacity}
+                    oninput={(event: Event) =>
+                      (opacity = Number((event.currentTarget as HTMLInputElement).value))}
+                  />
+                </label>
+              </div>
+              {#if style === "sheet"}
+                <div class="panel-section">
+                  <div class="field-label">
+                    <span>Band region</span>
+                    <button class="ghost tiny" onclick={resetBand}>Reset</button>
+                  </div>
+                  <div class="band-inputs">
+                    <label>
+                      X
+                      <input
+                        type="number"
+                        min="0"
+                        max="1"
+                        step="0.01"
+                        value={round4(bandView.x)}
+                        onchange={(event: Event) => commitBandField("x", event)}
+                      />
+                    </label>
+                    <label>
+                      Y
+                      <input
+                        type="number"
+                        min="0"
+                        max="1"
+                        step="0.01"
+                        value={round4(bandView.y)}
+                        onchange={(event: Event) => commitBandField("y", event)}
+                      />
+                    </label>
+                    <label>
+                      W
+                      <input
+                        type="number"
+                        min="0.02"
+                        max="1"
+                        step="0.01"
+                        value={round4(bandView.width)}
+                        onchange={(event: Event) => commitBandField("width", event)}
+                      />
+                    </label>
+                    <label>
+                      H
+                      <input
+                        type="number"
+                        min="0.02"
+                        max="1"
+                        step="0.01"
+                        value={round4(bandView.height)}
+                        onchange={(event: Event) => commitBandField("height", event)}
+                      />
+                    </label>
+                  </div>
+                  <p class="hint">Drag the box or its handles on the preview to reposition the sheet.</p>
+                </div>
+              {/if}
+        {:else if activeTool === "colors"}
+              <div class="panel-section">
+                <span class="field-label"><span>Track colors & light-up</span></span>
+                <label class="inline-field compact">
+                  <span>Light-up effect</span>
+                  <select
+                    value={theme.highlight_effect}
+                    onchange={(event: Event) =>
+                      (theme.highlight_effect = (event.currentTarget as HTMLSelectElement)
+                        .value as HighlightEffect)}
+                  >
+                    <option value="glow">Glow (selected colors)</option>
+                    <option value="fire">Fire</option>
+                    <option value="sparkle">Sparkle</option>
+                    <option value="rainbow">Rainbow</option>
+                  </select>
+                </label>
+                <p class="hint">
+                  Fire, Sparkle and Rainbow animate sounding notes, pressed keys, and sheet
+                  highlights; Glow uses the selected colors.
+                </p>
+                {#each trackIds as track (track)}
+                  <label class="color-field">
+                    <input
+                      type="color"
+                      value={trackColorHex(track)}
+                      oninput={(event: Event) =>
+                        setTrackColor(track, (event.currentTarget as HTMLInputElement).value)}
+                    />
+                    <span>Track {track + 1}</span>
+                    <code class="color-code">{trackColorHex(track)}</code>
+                  </label>
+                {/each}
+                <label class="color-field">
+                  <input
+                    type="color"
+                    value={theme.active_color}
+                    oninput={(event: Event) =>
+                      (theme.active_color = (event.currentTarget as HTMLInputElement).value)}
+                  />
+                  <span>{style === "falling" ? "Active note" : "Fallback active"}</span>
+                  <code class="color-code">{theme.active_color}</code>
+                </label>
+                <div class="line-setting">
+                  <label class="color-field">
+                    <input
+                      type="color"
+                      value={theme.grid_color}
+                      oninput={(event: Event) =>
+                        (theme.grid_color = (event.currentTarget as HTMLInputElement).value)}
+                    />
+                    <span>{style === "falling" ? "Strike line" : "Playhead"}</span>
+                    <code class="color-code">{theme.grid_color}</code>
+                  </label>
+                  <label class="check-field line-toggle">
+                    <input
+                      type="checkbox"
+                      checked={theme.show_line}
+                      onchange={(event: Event) =>
+                        (theme.show_line = (event.currentTarget as HTMLInputElement).checked)}
+                    />
+                    <span>Show {style === "falling" ? "strike line" : "playhead"}</span>
+                  </label>
+                </div>
+              </div>
+              {#if style === "sheet"}
+                <div class="panel-section">
+                  <span class="field-label"><span>Sheet theme</span></span>
+                  <label class="color-field">
+                    <input
+                      type="color"
+                      value={theme.paper_color}
+                      oninput={(event: Event) =>
+                        (theme.paper_color = (event.currentTarget as HTMLInputElement).value)}
+                    />
+                    <span>Paper</span>
+                    <code class="color-code">{theme.paper_color}</code>
+                  </label>
+                  <label class="color-field">
+                    <input
+                      type="color"
+                      value={theme.ink_color}
+                      oninput={(event: Event) =>
+                        (theme.ink_color = (event.currentTarget as HTMLInputElement).value)}
+                    />
+                    <span>Ink</span>
+                    <code class="color-code">{theme.ink_color}</code>
+                  </label>
+                  <label class="check-field">
+                    <input
+                      type="checkbox"
+                      checked={lineOverride}
+                      onchange={(event: Event) =>
+                        (lineOverride = (event.currentTarget as HTMLInputElement).checked)}
+                    />
+                    <span>Override staff-line color</span>
+                  </label>
+                  {#if lineOverride}
+                    <label class="color-field">
+                      <input
+                        type="color"
+                        value={lineColor}
+                        oninput={(event: Event) =>
+                          (lineColor = (event.currentTarget as HTMLInputElement).value)}
+                      />
+                      <span>Staff lines</span>
+                      <code class="color-code">{lineColor}</code>
+                    </label>
+                  {/if}
+                  <label class="slider-field">
+                    <span class="field-label">
+                      <span>Paper opacity</span><span>{theme.paper_opacity.toFixed(2)}</span>
+                    </span>
+                    <input
+                      type="range"
+                      min="0"
+                      max="1"
+                      step="0.01"
+                      value={theme.paper_opacity}
+                      oninput={(event: Event) =>
+                        (theme.paper_opacity = Number((event.currentTarget as HTMLInputElement).value))}
+                    />
+                  </label>
+                  <label class="slider-field">
+                    <span class="field-label">
+                      <span>Edge fade</span><span>{theme.edge_fade.toFixed(2)}</span>
+                    </span>
+                    <input
+                      type="range"
+                      min="0"
+                      max="0.45"
+                      step="0.01"
+                      value={theme.edge_fade}
+                      oninput={(event: Event) =>
+                        (theme.edge_fade = Number((event.currentTarget as HTMLInputElement).value))}
+                    />
+                  </label>
+                  <label class="slider-field">
+                    <span class="field-label">
+                      <span>Smoke</span><span>{theme.smoke.toFixed(2)}</span>
+                    </span>
+                    <input
+                      type="range"
+                      min="0"
+                      max="1"
+                      step="0.01"
+                      value={theme.smoke}
+                      oninput={(event: Event) =>
+                        (theme.smoke = Number((event.currentTarget as HTMLInputElement).value))}
+                    />
+                  </label>
+                </div>
+              {/if}
+        {:else if activeTool === "background"}
+              <div class="panel-section">
+                <div class="field-label">
+                  <span>Background layer</span>
+                  {#if backgroundAsset}<span>replaces recording picture</span>{/if}
+                </div>
+                <label class="inline-field compact">
+                  <span>Background</span>
+                  <select
+                    value={backgroundAssetId}
+                    onchange={(event: Event) =>
+                      (backgroundAssetId = (event.currentTarget as HTMLSelectElement).value)}
+                  >
+                    <option value="">Recording video (default)</option>
+                    {#each backgrounds as bg (bg.id)}
+                      <option value={bg.id}>{bg.original_name}</option>
+                    {/each}
+                  </select>
+                </label>
+                <p class="hint">
+                  Optional image or video shown instead of the recording's picture. Your recording
+                  still supplies timing and audio. Upload one in the Assets panel.
+                </p>
+              </div>
+        {:else if activeTool === "teaser"}
+              <div class="panel-section">
+                <div class="field-label">
+                  <span>Teaser timeout</span>
+                  {#if timeoutEnabled && previewTimeoutSec !== null}
+                    <span>fades after {previewTimeoutSec}s</span>
+                  {/if}
+                </div>
+                <label class="check-field">
+                  <input
+                    type="checkbox"
+                    checked={timeoutEnabled}
+                    onchange={(event: Event) =>
+                      setTimeoutEnabled((event.currentTarget as HTMLInputElement).checked)}
+                  />
+                  <span>Fade out the notes after a set time and show a message</span>
+                </label>
+                {#if timeoutEnabled}
+                  <label class="export-field timeout-seconds">
+                    <span>Fade after (seconds)</span>
+                    <input
+                      type="number"
+                      min="0"
+                      max="86400"
+                      step="1"
+                      value={timeoutSec}
+                      oninput={(event: Event) =>
+                        (timeoutSec = (event.currentTarget as HTMLInputElement).value)}
+                    />
+                  </label>
+                  <label class="timeout-text-field">
+                    <span>Message shown after the fade</span>
+                    <textarea
+                      rows="2"
+                      bind:value={timeoutText}
+                      placeholder="The rest of the sheet music is available at tonioli.com"
+                    ></textarea>
+                  </label>
+                  <div class="timeout-style-row">
+                    <label class="export-field timeout-style-field">
+                      <span>Text style</span>
+                      <select
+                        value={timeoutTextStyle}
+                        onchange={(event: Event) =>
+                          (timeoutTextStyle = (event.currentTarget as HTMLSelectElement)
+                            .value as TimeoutTextStyle)}
+                      >
+                        {#each TIMEOUT_TEXT_STYLES as item (item.value)}
+                          <option value={item.value}>{item.label}</option>
+                        {/each}
+                      </select>
+                    </label>
+                    <label class="color-field timeout-color-field">
+                      <input
+                        type="color"
+                        value={timeoutTextColor}
+                        oninput={(event: Event) =>
+                          (timeoutTextColor = (event.currentTarget as HTMLInputElement).value)}
+                      />
+                      <span>Text color</span>
+                      <code class="color-code">{timeoutTextColor}</code>
+                    </label>
+                  </div>
+                  <label class="timeout-scale-field">
+                    <span>Text size</span>
+                    <input
+                      type="range"
+                      min="0.5"
+                      max="2.5"
+                      step="0.05"
+                      value={timeoutTextScale}
+                      oninput={(event: Event) =>
+                        (timeoutTextScale = Number((event.currentTarget as HTMLInputElement).value))}
+                    />
+                    <output>{Math.round(timeoutTextScale * 100)}%</output>
+                  </label>
+                  <div class="timeout-position-row">
+                    <button
+                      type="button"
+                      class="ghost tiny"
+                      onclick={centerTimeoutMessage}
+                      disabled={timeoutTextX === 0.5 && timeoutTextY === 0.5}
+                    >
+                      Center message
+                    </button>
+                    <span class="hint">
+                      Scrub to when the message is showing: drag the box on the preview to move it,
+                      or double-click it to edit the text right there.
+                    </span>
+                  </div>
+                  <p class="hint">
+                    The recording keeps playing while the visualization fades over
+                    {TIMEOUT_FADE_SECONDS.toFixed(1)}s and the message appears. The message disappears
+                    when the music ends, just like the visualization. New lines start new paragraphs;
+                    leave the message empty to just fade the notes.
+                  </p>
+                {/if}
+              </div>
+        {:else if activeTool === "export"}
+          <div class="panel-section export-clip-section">
+            {#if duration > 0}
+                    <div class="clip-bar">
+                      <div class="field-label">
+                        <span>Clip selection</span>
+                        <span>
+                          {clipRange.active
+                            ? `${formatClipTime(clipRange.start)} – ${formatClipTime(clipRange.end)} (${formatClipTime(Math.max(0, clipRange.end - clipRange.start))})`
+                            : `Full clip (${formatClipTime(duration)})`}
+                        </span>
+                      </div>
+                      <div
+                        class="clip-track"
+                        bind:this={clipTrackEl}
+                        onpointerdown={handleClipTrackClick}
+                        role="group"
+                        aria-label="Clip range selection"
+                      >
+                        <!-- svelte-ignore a11y_no_static_element_interactions -->
+                        <div
+                          class="clip-selected"
+                          class:full={!clipRange.active}
+                          style={`left:${clipRange.duration > 0 ? (clipRange.start / clipRange.duration) * 100 : 0}%; width:${clipRange.duration > 0 ? ((clipRange.end - clipRange.start) / clipRange.duration) * 100 : 100}%;`}
+                          onpointerdown={(event: PointerEvent) => startClipDrag(event, "move")}
+                        >
+                          <!-- svelte-ignore a11y_no_static_element_interactions -->
+                          <span
+                            class="clip-handle start"
+                            onpointerdown={(event: PointerEvent) => startClipDrag(event, "start")}
+                          ></span>
+                          <!-- svelte-ignore a11y_no_static_element_interactions -->
+                          <span
+                            class="clip-handle end"
+                            onpointerdown={(event: PointerEvent) => startClipDrag(event, "end")}
+                          ></span>
+                        </div>
+                        <div
+                          class="clip-playhead"
+                          style={`left:${clipRange.duration > 0 ? (clamp(currentTime, 0, clipRange.duration) / clipRange.duration) * 100 : 0}%;`}
+                        ></div>
+                      </div>
+                      <div class="clip-actions">
+                        <button class="ghost tiny" onclick={setStartAtPlayhead}>Start at playhead</button>
+                        <button class="ghost tiny" onclick={setEndAtPlayhead}>End at playhead</button>
+                        <button
+                          class="ghost tiny"
+                          onclick={clearClipSelection}
+                          disabled={!startSec.trim() && !endSec.trim()}
+                        >
+                          Full clip
+                        </button>
+                        <span class="muted clip-hint">Drag the shaded range or its handles; click the track to seek.</span>
+                      </div>
+                    </div>
+            {:else}
+              <p class="hint">Load the preview to trim the clip window.</p>
+            {/if}
+          </div>
+          <div class="panel-section export-panel-controls">
+            <div class="field-label">
+              <span>Export window</span>
+              <span>
+                {clipRange.active
+                  ? `${formatClipTime(clipRange.start)} – ${formatClipTime(clipRange.end)}`
+                  : `Full clip (${formatClipTime(duration)})`}
+              </span>
+            </div>
+            <div class="export-fields">
+                    <label class="export-field">
+                      <span>Start (s)</span>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.1"
+                        placeholder="0"
+                        value={startSec}
+                        oninput={(event: Event) =>
+                          (startSec = (event.currentTarget as HTMLInputElement).value)}
+                      />
+                    </label>
+
+                    <label class="export-field">
+                      <span>End (s)</span>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.1"
+                        placeholder={duration > 0 ? duration.toFixed(1) : "full"}
+                        value={endSec}
+                        oninput={(event: Event) =>
+                          (endSec = (event.currentTarget as HTMLInputElement).value)}
+                      />
+                    </label>
+
+            </div>
+                  <div class="export-actions">
+                    <button
+                      class="ghost"
+                      onclick={() => void exportRender("preview")}
+                      disabled={!bundle || bundleLoading || exporting !== null}
+                      title="A fast 480p draft of this window (first 15 s when no window is set)"
+                    >
+                      {exporting === "preview" ? "Starting draft…" : "Quick draft"}
+                    </button>
+                    <button
+                      class="primary"
+                      onclick={() => void exportRender("full")}
+                      disabled={!bundle || bundleLoading || exporting !== null}
+                    >
+                      {exporting === "full" ? "Starting export…" : "Export video"}
+                    </button>
+                  </div>
+            {#if exportNote}<p class="hint export-note">{exportNote}</p>{/if}
+            <p class="hint">
+              The preview and the export use these same settings — style, theme, band,
+              opacity, clip selection and output frame. Leave the clip range empty for the
+              whole recording.
+            </p>
+          </div>
+        {/if}
+      </div>
+    </aside>
+  {/if}
+
+  <main class="workspace-stage">
+    {#if !canPreview}
+      <div class="editor-placeholder stage-placeholder">
+        <h2>Start with a score and a recording</h2>
+        <p class="hint">
+          Upload a score PDF and a recording, then pick them in the Assets panel to open
+          the live preview.
+        </p>
+        <button
+          type="button"
+          class="primary small"
+          onclick={() => {
+            toolInitialized = true;
+            activeTool = "assets";
+          }}
+        >
+          Open Assets
+        </button>
+      </div>
+    {:else}
+      <div class="stage-viewport">
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
         class="stage-frame"
@@ -3496,767 +4281,69 @@
           </div>
         {/if}
       </div>
-    </div>
-
-    {#if bundle}
-      <div class="transport">
-        <button
-          class="primary small play-button"
-          onclick={togglePlay}
-          aria-label={playing ? "Pause" : "Play"}
-        >
-          {playing ? "Pause" : "Play"}
-        </button>
-        <button
-          class="ghost small skip-button"
-          onclick={(event: MouseEvent) => {
-            skipBy(-SKIP_SECONDS);
-            (event.currentTarget as HTMLButtonElement).blur();
-          }}
-          title={`Rewind ${SKIP_SECONDS} seconds (←)`}
-          aria-label={`Rewind ${SKIP_SECONDS} seconds`}
-        >
-          −{SKIP_SECONDS} s
-        </button>
-        <button
-          class="ghost small skip-button"
-          onclick={(event: MouseEvent) => {
-            skipBy(SKIP_SECONDS);
-            (event.currentTarget as HTMLButtonElement).blur();
-          }}
-          title={`Fast-forward ${SKIP_SECONDS} seconds (→)`}
-          aria-label={`Fast-forward ${SKIP_SECONDS} seconds`}
-        >
-          +{SKIP_SECONDS} s
-        </button>
-        <button
-          class="ghost small"
-          onclick={openIssueReport}
-          title="Report a problem with the preview — pauses and captures the current frame"
-        >
-          ⚑ Flag issue
-        </button>
-        <span class="time-readout">{formatTime(currentTime)} / {formatTime(duration)}</span>
-        <input
-          class="scrub"
-          type="range"
-          min="0"
-          max={Math.max(0.01, duration)}
-          step="0.01"
-          value={currentTime}
-          oninput={handleScrub}
-          aria-label="Playback position"
-        />
-        <span class="muted skip-hint">Space play/pause · ← / → skip {SKIP_SECONDS} s</span>
       </div>
-    {/if}
-    {#if duration > 0}
-      <div class="clip-bar">
-        <div class="field-label">
-          <span>Clip selection</span>
-          <span>
-            {clipRange.active
-              ? `${formatClipTime(clipRange.start)} – ${formatClipTime(clipRange.end)} (${formatClipTime(Math.max(0, clipRange.end - clipRange.start))})`
-              : `Full clip (${formatClipTime(duration)})`}
+
+      {#if bundle}
+        <div class="stage-meta-row">
+          <span class="editor-meta">
+            {bundle.excerpt ? "score excerpt · " : ""}{bundle.notes.length} notes · {bundle.sheet.highlights.length} noteheads · confidence {bundle.confidence.toFixed(2)}
           </span>
         </div>
-        <div
-          class="clip-track"
-          bind:this={clipTrackEl}
-          onpointerdown={handleClipTrackClick}
-          role="group"
-          aria-label="Clip range selection"
-        >
-          <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div
-            class="clip-selected"
-            class:full={!clipRange.active}
-            style={`left:${clipRange.duration > 0 ? (clipRange.start / clipRange.duration) * 100 : 0}%; width:${clipRange.duration > 0 ? ((clipRange.end - clipRange.start) / clipRange.duration) * 100 : 100}%;`}
-            onpointerdown={(event: PointerEvent) => startClipDrag(event, "move")}
-          >
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <span
-              class="clip-handle start"
-              onpointerdown={(event: PointerEvent) => startClipDrag(event, "start")}
-            ></span>
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <span
-              class="clip-handle end"
-              onpointerdown={(event: PointerEvent) => startClipDrag(event, "end")}
-            ></span>
-          </div>
-          <div
-            class="clip-playhead"
-            style={`left:${clipRange.duration > 0 ? (clamp(currentTime, 0, clipRange.duration) / clipRange.duration) * 100 : 0}%;`}
-          ></div>
-        </div>
-        <div class="clip-actions">
-          <button class="ghost tiny" onclick={setStartAtPlayhead}>Start at playhead</button>
-          <button class="ghost tiny" onclick={setEndAtPlayhead}>End at playhead</button>
-          <button
-            class="ghost tiny"
-            onclick={clearClipSelection}
-            disabled={!startSec.trim() && !endSec.trim()}
-          >
-            Full clip
-          </button>
-          <span class="muted clip-hint">Drag the shaded range or its handles; click the track to seek.</span>
-        </div>
-      </div>
-    {/if}
-  {/if}
-
-  {#if canPreview}
-    <div class="export-bar">
-      <label class="export-field">
-        <span>Start (s)</span>
-        <input
-          type="number"
-          min="0"
-          step="0.1"
-          placeholder="0"
-          value={startSec}
-          oninput={(event: Event) =>
-            (startSec = (event.currentTarget as HTMLInputElement).value)}
-        />
-      </label>
-      <label class="export-field">
-        <span>End (s)</span>
-        <input
-          type="number"
-          min="0"
-          step="0.1"
-          placeholder={duration > 0 ? duration.toFixed(1) : "full"}
-          value={endSec}
-          oninput={(event: Event) =>
-            (endSec = (event.currentTarget as HTMLInputElement).value)}
-        />
-      </label>
-      <div class="export-actions">
-        <button
-          class="ghost"
-          onclick={() => void exportRender("preview")}
-          disabled={!bundle || bundleLoading || exporting !== null}
-          title="A fast 480p draft of this window (first 15 s when no window is set)"
-        >
-          {exporting === "preview" ? "Starting draft…" : "Quick draft"}
-        </button>
-        <button
-          class="primary"
-          onclick={() => void exportRender("full")}
-          disabled={!bundle || bundleLoading || exporting !== null}
-        >
-          {exporting === "full" ? "Starting export…" : "Export video"}
-        </button>
-      </div>
-    </div>
-    {#if exportNote}<p class="hint export-note">{exportNote}</p>{/if}
-    <p class="hint">
-      The preview and the export use these same settings — style, theme, band, opacity,
-      clip selection and output frame. Leave the clip range empty for the whole recording.
-    </p>
-  {/if}
-
-  {#if editorError}<p class="error">{editorError}</p>{/if}
-</section>
-
-{#if canPreview}
-  <section class="card editor-panel">
-    <div class="panel-section">
-      <div class="field-label">
-        <span>Style</span>
-        <button class="ghost tiny" onclick={resetLook}>Reset look</button>
-      </div>
-      <div class="segmented" role="group" aria-label="Visualization style">
-        <button
-          class:active={style === "sheet"}
-          aria-pressed={style === "sheet"}
-          onclick={() => (style = "sheet")}
-        >
-          Sheet scroll
-        </button>
-        <button
-          class:active={style === "falling"}
-          aria-pressed={style === "falling"}
-          onclick={() => (style = "falling")}
-        >
-          Falling notes
-        </button>
-      </div>
-      {#if style === "falling"}
-        <div class="field-label sub-label"><span>Keyboard &amp; note look</span></div>
-        <div class="segmented three" role="group" aria-label="Falling notes visual style">
-          {#each FALLING_STYLES as variant (variant.value)}
-            <button
-              class:active={fallingStyle === variant.value}
-              aria-pressed={fallingStyle === variant.value}
-              title={variant.title}
-              onclick={() => (fallingStyle = variant.value)}
-            >
-              {variant.label}
-            </button>
-          {/each}
-        </div>
-      {/if}
-    </div>
-
-    <div class="panel-section">
-      <div class="field-label">
-        <span>Output frame</span>
-        <span>
-          {outputSize
-            ? `${outputSize[0]}×${outputSize[1]}`
-            : `Original (${Math.round(videoAspect * 1080)}×1080)`}
-        </span>
-      </div>
-      <label class="inline-field compact">
-        <span>Export size</span>
-        <select value={outputPreset} onchange={selectOutputPreset}>
-          {#each OUTPUT_PRESETS as preset (preset.value)}
-            <option value={preset.value}>{preset.label}</option>
-          {/each}
-        </select>
-      </label>
-      {#if outputPreset === "custom"}
-        <div class="band-inputs">
-          <label>
-            Width (px)
-            <input
-              type="number"
-              min="2"
-              max="8192"
-              step="2"
-              value={customWidth}
-              onchange={(event: Event) => commitCustomSize("width", event)}
-            />
-          </label>
-          <label>
-            Height (px)
-            <input
-              type="number"
-              min="2"
-              max="8192"
-              step="2"
-              value={customHeight}
-              onchange={(event: Event) => commitCustomSize("height", event)}
-            />
-          </label>
-        </div>
-      {/if}
-      {#if outputSize}
-        <div class="field-label">
-          <span>Crop frame</span>
-          <button
-            class="ghost tiny"
-            onclick={resetCrop}
-            title="Reset the frame and remove all keyframes"
-          >
-            Reset frame
-          </button>
-        </div>
-        <div class="band-inputs">
-          <label>
-            X
-            <input
-              type="number"
-              min="0"
-              max="1"
-              step="0.01"
-              value={round4(cropView.x)}
-              onchange={(event: Event) => commitCropField("x", event)}
-            />
-          </label>
-          <label>
-            Y
-            <input
-              type="number"
-              min="0"
-              max="1"
-              step="0.01"
-              value={round4(cropView.y)}
-              onchange={(event: Event) => commitCropField("y", event)}
-            />
-          </label>
-          <label>
-            W
-            <input
-              type="number"
-              min="0.02"
-              max="1"
-              step="0.01"
-              value={round4(cropView.width)}
-              onchange={(event: Event) => commitCropField("width", event)}
-            />
-          </label>
-          <label>
-            H
-            <input
-              type="number"
-              min="0.02"
-              max="1"
-              step="0.01"
-              value={round4(cropView.height)}
-              onchange={(event: Event) => commitCropField("height", event)}
-            />
-          </label>
-        </div>
-        <p class="hint">
-          Drag the {outputSize[0]}×{outputSize[1]} frame (or its corners) over the
-          recording to choose what fills the export. The sheet band and notes sit
-          inside this frame.
-        </p>
-        <div class="crop-keyframes">
-          <div class="field-label">
-            <span>Frame keyframes</span>
-            <span class="muted">
-              {cropKeyframes.length === 0
-                ? "Static frame"
-                : `${cropKeyframes.length} keyframe${cropKeyframes.length === 1 ? "" : "s"}`}
-            </span>
-          </div>
-          <div
-            class="crop-keyframe-track"
-            onpointerdown={handleCropKeyframeTrackClick}
-            role="group"
-            aria-label="Frame keyframes timeline"
-          >
-            <div
-              class="crop-keyframe-playhead"
-              style={`left:${duration > 0 ? (clamp(currentTime, 0, duration) / duration) * 100 : 0}%;`}
-            ></div>
-            {#each cropKeyframes as keyframe, index (keyframe.time)}
-              <button
-                type="button"
-                class="crop-keyframe-marker"
-                class:active={index === currentCropKeyframeIndex}
-                style={`left:${duration > 0 ? (clamp(keyframe.time, 0, duration) / duration) * 100 : 0}%;`}
-                onpointerdown={(event: PointerEvent) => event.stopPropagation()}
-                onclick={() => seekToCropKeyframe(keyframe)}
-                title={`Jump to keyframe at ${formatKeyframeTime(keyframe.time)}`}
-                aria-label={`Jump to keyframe at ${formatKeyframeTime(keyframe.time)}`}
-              ></button>
-            {/each}
-          </div>
-          <div class="crop-keyframe-actions">
-            <button
-              type="button"
-              class="ghost tiny"
-              onclick={addCropKeyframe}
-              disabled={duration <= 0 ||
-                cropKeyframes.length >= MAX_CROP_KEYFRAMES ||
-                currentCropKeyframeIndex >= 0}
-            >
-              {currentCropKeyframeIndex >= 0
-                ? `Keyframe at ${formatKeyframeTime(currentTime)}`
-                : `Add keyframe at ${formatKeyframeTime(currentTime)}`}
-            </button>
-            <button
-              type="button"
-              class="ghost tiny"
-              onclick={clearCropKeyframes}
-              disabled={cropKeyframes.length === 0}
-            >
-              Clear keyframes
-            </button>
-          </div>
-          {#if cropKeyframes.length > 0}
-            <div class="crop-keyframe-list" role="list">
-              {#each cropKeyframes as keyframe, index (keyframe.time)}
-                <div
-                  class="crop-keyframe-row"
-                  class:active={index === currentCropKeyframeIndex}
-                  role="listitem"
+              <div class="transport">
+                <button
+                  class="primary small play-button"
+                  onclick={togglePlay}
+                  aria-label={playing ? "Pause" : "Play"}
                 >
-                  <button
-                    type="button"
-                    class="crop-keyframe-jump"
-                    onclick={() => seekToCropKeyframe(keyframe)}
-                    title="Jump to this keyframe"
-                  >
-                    <span class="crop-keyframe-diamond" aria-hidden="true">◆</span>
-                    <span>{formatKeyframeTime(keyframe.time)}</span>
-                    {#if index === currentCropKeyframeIndex}
-                      <span class="crop-keyframe-tag">here</span>
-                    {/if}
-                  </button>
-                  <button
-                    type="button"
-                    class="crop-keyframe-remove"
-                    onclick={() => removeCropKeyframe(index)}
-                    title="Remove this keyframe"
-                    aria-label={`Remove keyframe at ${formatKeyframeTime(keyframe.time)}`}
-                  >
-                    ×
-                  </button>
-                </div>
-              {/each}
-            </div>
-          {/if}
-          <p class="hint">
-            {#if cropKeyframes.length === 0}
-              Add a keyframe where the action starts, then scrub and drag or resize the
-              frame to add more. Between keyframes the frame glides smoothly to follow
-              the action.
-            {:else}
-              Moving or resizing the frame creates or updates a keyframe at the playhead.
-              Click a keyframe to jump to it.
-            {/if}
-          </p>
-        </div>
+                  {playing ? "Pause" : "Play"}
+                </button>
+                <button
+                  class="ghost small skip-button"
+                  onclick={(event: MouseEvent) => {
+                    skipBy(-SKIP_SECONDS);
+                    (event.currentTarget as HTMLButtonElement).blur();
+                  }}
+                  title={`Rewind ${SKIP_SECONDS} seconds (←)`}
+                  aria-label={`Rewind ${SKIP_SECONDS} seconds`}
+                >
+                  −{SKIP_SECONDS} s
+                </button>
+                <button
+                  class="ghost small skip-button"
+                  onclick={(event: MouseEvent) => {
+                    skipBy(SKIP_SECONDS);
+                    (event.currentTarget as HTMLButtonElement).blur();
+                  }}
+                  title={`Fast-forward ${SKIP_SECONDS} seconds (→)`}
+                  aria-label={`Fast-forward ${SKIP_SECONDS} seconds`}
+                >
+                  +{SKIP_SECONDS} s
+                </button>
+                <button
+                  class="ghost small"
+                  onclick={openIssueReport}
+                  title="Report a problem with the preview — pauses and captures the current frame"
+                >
+                  ⚑ Flag issue
+                </button>
+                <span class="time-readout">{formatTime(currentTime)} / {formatTime(duration)}</span>
+                <input
+                  class="scrub"
+                  type="range"
+                  min="0"
+                  max={Math.max(0.01, duration)}
+                  step="0.01"
+                  value={currentTime}
+                  oninput={handleScrub}
+                  aria-label="Playback position"
+                />
+                <span class="muted skip-hint">Space play/pause · ← / → skip {SKIP_SECONDS} s</span>
+              </div>
       {/if}
-    </div>
-
-    <div class="panel-section">
-      <span class="field-label"><span>Track colors & light-up</span></span>
-      <label class="inline-field compact">
-        <span>Light-up effect</span>
-        <select
-          value={theme.highlight_effect}
-          onchange={(event: Event) =>
-            (theme.highlight_effect = (event.currentTarget as HTMLSelectElement)
-              .value as HighlightEffect)}
-        >
-          <option value="glow">Glow (selected colors)</option>
-          <option value="fire">Fire</option>
-          <option value="sparkle">Sparkle</option>
-          <option value="rainbow">Rainbow</option>
-        </select>
-      </label>
-      <p class="hint">
-        Fire, Sparkle and Rainbow animate sounding notes, pressed keys, and sheet
-        highlights; Glow uses the selected colors.
-      </p>
-      {#each trackIds as track (track)}
-        <label class="color-field">
-          <input
-            type="color"
-            value={trackColorHex(track)}
-            oninput={(event: Event) =>
-              setTrackColor(track, (event.currentTarget as HTMLInputElement).value)}
-          />
-          <span>Track {track + 1}</span>
-          <code class="color-code">{trackColorHex(track)}</code>
-        </label>
-      {/each}
-      <label class="color-field">
-        <input
-          type="color"
-          value={theme.active_color}
-          oninput={(event: Event) =>
-            (theme.active_color = (event.currentTarget as HTMLInputElement).value)}
-        />
-        <span>{style === "falling" ? "Active note" : "Fallback active"}</span>
-        <code class="color-code">{theme.active_color}</code>
-      </label>
-      <div class="line-setting">
-        <label class="color-field">
-          <input
-            type="color"
-            value={theme.grid_color}
-            oninput={(event: Event) =>
-              (theme.grid_color = (event.currentTarget as HTMLInputElement).value)}
-          />
-          <span>{style === "falling" ? "Strike line" : "Playhead"}</span>
-          <code class="color-code">{theme.grid_color}</code>
-        </label>
-        <label class="check-field line-toggle">
-          <input
-            type="checkbox"
-            checked={theme.show_line}
-            onchange={(event: Event) =>
-              (theme.show_line = (event.currentTarget as HTMLInputElement).checked)}
-          />
-          <span>Show {style === "falling" ? "strike line" : "playhead"}</span>
-        </label>
-      </div>
-    </div>
-
-    <div class="panel-section">
-      <div class="field-label">
-        <span>Background layer</span>
-        {#if backgroundAsset}<span>replaces recording picture</span>{/if}
-      </div>
-      <label class="inline-field compact">
-        <span>Background</span>
-        <select
-          value={backgroundAssetId}
-          onchange={(event: Event) =>
-            (backgroundAssetId = (event.currentTarget as HTMLSelectElement).value)}
-        >
-          <option value="">Recording video (default)</option>
-          {#each backgrounds as bg (bg.id)}
-            <option value={bg.id}>{bg.original_name}</option>
-          {/each}
-        </select>
-      </label>
-      <p class="hint">
-        Optional image or video shown instead of the recording's picture. Your recording
-        still supplies timing and audio. Upload one under Assets above.
-      </p>
-    </div>
-
-    <div class="panel-section">
-      <div class="field-label">
-        <span>Teaser timeout</span>
-        {#if timeoutEnabled && previewTimeoutSec !== null}
-          <span>fades after {previewTimeoutSec}s</span>
-        {/if}
-      </div>
-      <label class="check-field">
-        <input
-          type="checkbox"
-          checked={timeoutEnabled}
-          onchange={(event: Event) =>
-            setTimeoutEnabled((event.currentTarget as HTMLInputElement).checked)}
-        />
-        <span>Fade out the notes after a set time and show a message</span>
-      </label>
-      {#if timeoutEnabled}
-        <label class="export-field timeout-seconds">
-          <span>Fade after (seconds)</span>
-          <input
-            type="number"
-            min="0"
-            max="86400"
-            step="1"
-            value={timeoutSec}
-            oninput={(event: Event) =>
-              (timeoutSec = (event.currentTarget as HTMLInputElement).value)}
-          />
-        </label>
-        <label class="timeout-text-field">
-          <span>Message shown after the fade</span>
-          <textarea
-            rows="2"
-            bind:value={timeoutText}
-            placeholder="The rest of the sheet music is available at tonioli.com"
-          ></textarea>
-        </label>
-        <div class="timeout-style-row">
-          <label class="export-field timeout-style-field">
-            <span>Text style</span>
-            <select
-              value={timeoutTextStyle}
-              onchange={(event: Event) =>
-                (timeoutTextStyle = (event.currentTarget as HTMLSelectElement)
-                  .value as TimeoutTextStyle)}
-            >
-              {#each TIMEOUT_TEXT_STYLES as item (item.value)}
-                <option value={item.value}>{item.label}</option>
-              {/each}
-            </select>
-          </label>
-          <label class="color-field timeout-color-field">
-            <input
-              type="color"
-              value={timeoutTextColor}
-              oninput={(event: Event) =>
-                (timeoutTextColor = (event.currentTarget as HTMLInputElement).value)}
-            />
-            <span>Text color</span>
-            <code class="color-code">{timeoutTextColor}</code>
-          </label>
-        </div>
-        <label class="timeout-scale-field">
-          <span>Text size</span>
-          <input
-            type="range"
-            min="0.5"
-            max="2.5"
-            step="0.05"
-            value={timeoutTextScale}
-            oninput={(event: Event) =>
-              (timeoutTextScale = Number((event.currentTarget as HTMLInputElement).value))}
-          />
-          <output>{Math.round(timeoutTextScale * 100)}%</output>
-        </label>
-        <div class="timeout-position-row">
-          <button
-            type="button"
-            class="ghost tiny"
-            onclick={centerTimeoutMessage}
-            disabled={timeoutTextX === 0.5 && timeoutTextY === 0.5}
-          >
-            Center message
-          </button>
-          <span class="hint">
-            Scrub to when the message is showing: drag the box on the preview to move it,
-            or double-click it to edit the text right there.
-          </span>
-        </div>
-        <p class="hint">
-          The recording keeps playing while the visualization fades over
-          {TIMEOUT_FADE_SECONDS.toFixed(1)}s and the message appears. The message disappears
-          when the music ends, just like the visualization. New lines start new paragraphs;
-          leave the message empty to just fade the notes.
-        </p>
-      {/if}
-    </div>
-
-    {#if style === "sheet"}
-      <div class="panel-section">
-        <span class="field-label"><span>Sheet theme</span></span>
-        <label class="color-field">
-          <input
-            type="color"
-            value={theme.paper_color}
-            oninput={(event: Event) =>
-              (theme.paper_color = (event.currentTarget as HTMLInputElement).value)}
-          />
-          <span>Paper</span>
-          <code class="color-code">{theme.paper_color}</code>
-        </label>
-        <label class="color-field">
-          <input
-            type="color"
-            value={theme.ink_color}
-            oninput={(event: Event) =>
-              (theme.ink_color = (event.currentTarget as HTMLInputElement).value)}
-          />
-          <span>Ink</span>
-          <code class="color-code">{theme.ink_color}</code>
-        </label>
-        <label class="check-field">
-          <input
-            type="checkbox"
-            checked={lineOverride}
-            onchange={(event: Event) =>
-              (lineOverride = (event.currentTarget as HTMLInputElement).checked)}
-          />
-          <span>Override staff-line color</span>
-        </label>
-        {#if lineOverride}
-          <label class="color-field">
-            <input
-              type="color"
-              value={lineColor}
-              oninput={(event: Event) =>
-                (lineColor = (event.currentTarget as HTMLInputElement).value)}
-            />
-            <span>Staff lines</span>
-            <code class="color-code">{lineColor}</code>
-          </label>
-        {/if}
-        <label class="slider-field">
-          <span class="field-label">
-            <span>Paper opacity</span><span>{theme.paper_opacity.toFixed(2)}</span>
-          </span>
-          <input
-            type="range"
-            min="0"
-            max="1"
-            step="0.01"
-            value={theme.paper_opacity}
-            oninput={(event: Event) =>
-              (theme.paper_opacity = Number((event.currentTarget as HTMLInputElement).value))}
-          />
-        </label>
-        <label class="slider-field">
-          <span class="field-label">
-            <span>Edge fade</span><span>{theme.edge_fade.toFixed(2)}</span>
-          </span>
-          <input
-            type="range"
-            min="0"
-            max="0.45"
-            step="0.01"
-            value={theme.edge_fade}
-            oninput={(event: Event) =>
-              (theme.edge_fade = Number((event.currentTarget as HTMLInputElement).value))}
-          />
-        </label>
-        <label class="slider-field">
-          <span class="field-label">
-            <span>Smoke</span><span>{theme.smoke.toFixed(2)}</span>
-          </span>
-          <input
-            type="range"
-            min="0"
-            max="1"
-            step="0.01"
-            value={theme.smoke}
-            oninput={(event: Event) =>
-              (theme.smoke = Number((event.currentTarget as HTMLInputElement).value))}
-          />
-        </label>
-      </div>
     {/if}
-
-    <div class="panel-section">
-      <label class="slider-field">
-        <span class="field-label">
-          <span>{style === "sheet" ? "Band opacity" : "Overlay opacity"}</span>
-          <span>{opacity.toFixed(2)}</span>
-        </span>
-        <input
-          type="range"
-          min="0"
-          max="1"
-          step="0.01"
-          value={opacity}
-          oninput={(event: Event) =>
-            (opacity = Number((event.currentTarget as HTMLInputElement).value))}
-        />
-      </label>
-    </div>
-
-    {#if style === "sheet"}
-      <div class="panel-section">
-        <div class="field-label">
-          <span>Band region</span>
-          <button class="ghost tiny" onclick={resetBand}>Reset</button>
-        </div>
-        <div class="band-inputs">
-          <label>
-            X
-            <input
-              type="number"
-              min="0"
-              max="1"
-              step="0.01"
-              value={round4(bandView.x)}
-              onchange={(event: Event) => commitBandField("x", event)}
-            />
-          </label>
-          <label>
-            Y
-            <input
-              type="number"
-              min="0"
-              max="1"
-              step="0.01"
-              value={round4(bandView.y)}
-              onchange={(event: Event) => commitBandField("y", event)}
-            />
-          </label>
-          <label>
-            W
-            <input
-              type="number"
-              min="0.02"
-              max="1"
-              step="0.01"
-              value={round4(bandView.width)}
-              onchange={(event: Event) => commitBandField("width", event)}
-            />
-          </label>
-          <label>
-            H
-            <input
-              type="number"
-              min="0.02"
-              max="1"
-              step="0.01"
-              value={round4(bandView.height)}
-              onchange={(event: Event) => commitBandField("height", event)}
-            />
-          </label>
-        </div>
-        <p class="hint">Drag the box or its handles on the preview to reposition the sheet.</p>
-      </div>
-    {/if}
-  </section>
-{/if}
+    {#if editorError}<p class="error stage-error-line">{editorError}</p>{/if}
+  </main>
+</div>
 
 {#if feedbackOpen}
   <div class="modal-backdrop">
