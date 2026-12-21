@@ -334,31 +334,20 @@ async fn complete_callback(
         })?;
 
     let tokens = exchange_code(state, &client_id, &client_secret, &code).await?;
+    tracing::info!(
+        user_type = ?tokens.user_type,
+        location_id = ?tokens.location_id,
+        company_id = ?tokens.company_id,
+        approved_locations = ?tokens.approved_locations,
+        is_bulk_installation = tokens.is_bulk_installation,
+        approve_all_locations = tokens.approve_all_locations,
+        install_to_future_locations = tokens.install_to_future_locations,
+        scope = ?tokens.scope,
+        "GHL OAuth token exchange succeeded"
+    );
 
-    // Location tokens carry `locationId`; older callbacks may also echo
-    // `location`. An agency (Company) token has neither — reject with a
-    // clear message instead of guessing.
-    let location_id = tokens
-        .location_id
-        .clone()
-        .filter(|value| !value.is_empty())
-        .or_else(|| params.location.clone().filter(|value| !value.is_empty()))
-        .ok_or_else(|| {
-            if tokens
-                .user_type
-                .as_deref()
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("company"))
-            {
-                ApiError::BadRequest(
-                    "GoHighLevel returned an agency-level token. Choose a sub-account when signing in."
-                        .into(),
-                )
-            } else {
-                ApiError::BadRequest(
-                    "GoHighLevel did not return a sub-account (location) for this sign-in.".into(),
-                )
-            }
-        })?;
+    let location_id =
+        resolve_location_id(state, &tokens, &client_id, params.location.as_deref()).await?;
 
     // Both profile lookups are best-effort: identity/tenancy keyed by
     // location_id already works if GHL's profile API hiccups or the app
@@ -494,8 +483,36 @@ struct TokenResponse {
     user_type: Option<String>,
     #[serde(default, rename = "locationId")]
     location_id: Option<String>,
+    #[serde(default, rename = "companyId")]
+    company_id: Option<String>,
     #[serde(default, rename = "userId")]
     user_id: Option<String>,
+    /// Sub-accounts approved in an agency/bulk install.
+    #[serde(default, rename = "approvedLocations")]
+    approved_locations: Vec<String>,
+    #[serde(default, rename = "isBulkInstallation")]
+    is_bulk_installation: bool,
+    #[serde(default, rename = "approveAllLocations")]
+    approve_all_locations: bool,
+    #[serde(default, rename = "installToFutureLocations")]
+    install_to_future_locations: bool,
+}
+
+/// One row of `GET /oauth/installed-locations`.
+#[derive(Debug, Clone, Deserialize)]
+struct InstalledLocation {
+    #[serde(rename = "_id")]
+    id: String,
+    #[serde(default, rename = "isInstalled")]
+    is_installed: Option<bool>,
+    #[serde(default, rename = "installedAt")]
+    installed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct InstalledLocationsResponse {
+    #[serde(default)]
+    items: Vec<InstalledLocation>,
 }
 
 /// `GET /locations/{locationId}` wraps the location in `{ "location": … }`.
@@ -604,6 +621,122 @@ async fn exchange_code(
     }
     serde_json::from_str(&text)
         .map_err(|error| ApiError::Internal(format!("parsing GHL token response: {error}")))
+}
+
+/// Works out which sub-account (tenant) this sign-in belongs to.
+///
+/// Direct Location tokens carry `locationId`. Agency/bulk installs return a
+/// Company token with no `locationId`: prefer the callback's `location`, then
+/// a single `approvedLocations` entry, then the app's installed sub-accounts
+/// (`GET /oauth/installed-locations`, newest install first).
+async fn resolve_location_id(
+    state: &AppState,
+    tokens: &TokenResponse,
+    client_id: &str,
+    callback_location: Option<&str>,
+) -> Result<String, ApiError> {
+    if let Some(location_id) = tokens
+        .location_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(location_id.to_string());
+    }
+    if let Some(location) = callback_location
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(location.to_string());
+    }
+    let approved: Vec<String> = tokens
+        .approved_locations
+        .iter()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect();
+    if approved.len() == 1 {
+        return Ok(approved[0].clone());
+    }
+
+    let company_id = tokens
+        .company_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(company_id) = company_id else {
+        return Err(ApiError::BadRequest(
+            "GoHighLevel did not return a sub-account (location) for this sign-in.".into(),
+        ));
+    };
+
+    // `client_id` is `<appId>-<keySuffix>`.
+    let app_id = client_id.split('-').next().unwrap_or(client_id);
+    let installed =
+        fetch_installed_locations(state, &tokens.access_token, company_id, app_id).await?;
+    let mut candidates: Vec<InstalledLocation> = installed
+        .into_iter()
+        .filter(|location| location.is_installed != Some(false))
+        .collect();
+    if !approved.is_empty() {
+        candidates.retain(|location| approved.contains(&location.id));
+    }
+    match pick_latest_installed(candidates) {
+        Some(location_id) => Ok(location_id),
+        None => Err(ApiError::BadRequest(
+            "GoHighLevel returned an agency-level token, but Scoreline is not installed on any sub-account yet. Install Scoreline on a sub-account and try again."
+                .into(),
+        )),
+    }
+}
+
+/// Picks the most recently installed sub-account from the candidates.
+fn pick_latest_installed(mut locations: Vec<InstalledLocation>) -> Option<String> {
+    locations.sort_by(|a, b| b.installed_at.cmp(&a.installed_at));
+    locations
+        .into_iter()
+        .find(|location| location.is_installed != Some(false))
+        .map(|location| location.id)
+}
+
+async fn fetch_installed_locations(
+    state: &AppState,
+    access_token: &str,
+    company_id: &str,
+    app_id: &str,
+) -> Result<Vec<InstalledLocation>, ApiError> {
+    let url = format!(
+        "{}/oauth/installed-locations",
+        state.config.ghl_api_base.trim_end_matches('/')
+    );
+    let response = state
+        .http
+        .get(&url)
+        .query(&[
+            ("companyId", company_id),
+            ("appId", app_id),
+            ("isInstalled", "true"),
+            ("pageSize", "100"),
+        ])
+        .bearer_auth(access_token)
+        .header("Version", GHL_API_VERSION)
+        .header(header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|error| ApiError::Internal(format!("GHL installed-locations failed: {error}")))?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        tracing::error!(status = %status, body = %text, "GHL installed-locations failed");
+        return Err(ApiError::BadRequest(format!(
+            "Could not list GoHighLevel sub-accounts for this sign-in (HTTP {}).",
+            status.as_u16()
+        )));
+    }
+    serde_json::from_str::<InstalledLocationsResponse>(&text)
+        .map(|body| body.items)
+        .map_err(|error| ApiError::Internal(format!("parsing GHL installed-locations: {error}")))
 }
 
 async fn fetch_location(
@@ -971,7 +1104,7 @@ mod tests {
         let tokens: TokenResponse = serde_json::from_str(
             r#"{
                 "access_token":"at","refresh_token":"rt","expires_in":86399,
-                "scope":"locations.readonly users.readonly","userType":"Location",
+                "scope":"locations.readonly oauth.readonly","userType":"Location",
                 "locationId":"loc_123","companyId":"co_1","userId":"user_9"
             }"#,
         )
@@ -979,6 +1112,47 @@ mod tests {
         assert_eq!(tokens.location_id.as_deref(), Some("loc_123"));
         assert_eq!(tokens.user_id.as_deref(), Some("user_9"));
         assert_eq!(tokens.user_type.as_deref(), Some("Location"));
+    }
+
+    #[test]
+    fn token_response_parses_company_bulk_fields() {
+        let tokens: TokenResponse = serde_json::from_str(
+            r#"{
+                "access_token":"at","userType":"Company","companyId":"co_1",
+                "approvedLocations":["loc_a"],"isBulkInstallation":true,
+                "approveAllLocations":false,"installToFutureLocations":false
+            }"#,
+        )
+        .expect("parse");
+        assert_eq!(tokens.location_id, None);
+        assert_eq!(tokens.company_id.as_deref(), Some("co_1"));
+        assert_eq!(tokens.approved_locations, vec!["loc_a".to_string()]);
+        assert!(tokens.is_bulk_installation);
+        assert!(!tokens.approve_all_locations);
+    }
+
+    #[test]
+    fn latest_installed_location_wins() {
+        let locations: Vec<InstalledLocation> = serde_json::from_str(
+            r#"[
+                {"_id":"loc_old","isInstalled":true,"installedAt":"2026-01-01T00:00:00.000Z"},
+                {"_id":"loc_new","isInstalled":true,"installedAt":"2026-12-21T15:00:00.000Z"},
+                {"_id":"loc_removed","isInstalled":false,"installedAt":"2026-12-22T00:00:00.000Z"},
+                {"_id":"loc_nodate","isInstalled":true}
+            ]"#,
+        )
+        .expect("parse");
+        assert_eq!(pick_latest_installed(locations).as_deref(), Some("loc_new"));
+        assert_eq!(
+            pick_latest_installed(vec![InstalledLocation {
+                id: "loc_only".into(),
+                is_installed: Some(true),
+                installed_at: None,
+            }])
+            .as_deref(),
+            Some("loc_only")
+        );
+        assert_eq!(pick_latest_installed(vec![]), None);
     }
 
     #[test]

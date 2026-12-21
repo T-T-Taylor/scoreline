@@ -64,7 +64,7 @@ sheet-band loops are many times slower in a debug build:
 | `GHL_AUTHORIZE_URL` | `https://marketplace.gohighlevel.com` | chooselocation base (use `marketplace.leadconnectorhq.com` for white-label) |
 | `GHL_TOKEN_URL` | `https://services.leadconnectorhq.com/oauth/token` | |
 | `GHL_API_BASE` | `https://services.leadconnectorhq.com` | `GET /locations/{id}` and `GET /users/{id}` |
-| `GHL_SCOPE` | `locations.readonly` | must be enabled on the app's live version; add `users.readonly` for real user names/emails |
+| `GHL_SCOPE` | `locations.readonly oauth.readonly` | must be enabled on the app's live version; add `users.readonly` for real user names/emails |
 | `GHL_VERSION_ID` | — | optional `version_id` pin for the authorize URL (from the portal Install Link) |
 | `SCORELINE_PDFIUM_LIB` | — | path to `libpdfium.so` (pipeline) |
 
@@ -171,7 +171,11 @@ served media supports single-range requests so `<video>` seeking works.
 3. The callback requires the `state` cookie to exist and match, exchanges
    `code` at `GHL_TOKEN_URL` (form-encoded, `authorization_code` grant,
    `user_type=Location`), and takes the `locationId`/`userId` from the
-   token response.
+   token response. Agency/bulk installs return a Company token instead of
+   a Location token: the callback then resolves the sub-account from the
+   callback's `location`, a single `approvedLocations` entry, or
+   `GET /oauth/installed-locations` (needs `oauth.readonly`, newest
+   install first).
 4. Workspace and user names are fetched best-effort from
    `GET {GHL_API_BASE}/locations/{locationId}` (needs
    `locations.readonly`) and `GET {GHL_API_BASE}/users/{userId}` (needs
