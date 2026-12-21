@@ -294,7 +294,7 @@ pub async fn process_render(
             tokio::task::spawn_blocking(move || storage.put_file(&tmp, &key))
                 .await
                 .map_err(|error| anyhow::anyhow!("store output task failed: {error}"))??;
-            sqlx::query(
+            let stored = sqlx::query(
                 "UPDATE renders SET status = 'completed', result_key = $2, error = NULL, \
                  updated_at = now() WHERE id = $1 AND worker_id = $3",
             )
@@ -303,6 +303,13 @@ pub async fn process_render(
             .bind(&worker_id)
             .execute(&app.db)
             .await?;
+            if stored.rows_affected() == 0 {
+                // The render (or its project) was deleted while the last
+                // frames encoded; don't leave an unreferenced output blob.
+                let storage = app.storage.clone();
+                let key = output_key.clone();
+                let _ = tokio::task::spawn_blocking(move || storage.delete(&key)).await;
+            }
         }
         Ok(Err(ExportError::Cancelled)) => {
             let _ = tokio::fs::remove_file(&output_tmp).await;

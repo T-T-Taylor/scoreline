@@ -11,6 +11,7 @@
     cancelRender,
     createFeedback,
     createProject,
+    deleteProject,
     describeProgress,
     describeRender,
     devLogin,
@@ -66,6 +67,7 @@
   // Dashboard
   let projects = $state<Project[]>([]);
   let newProjectName = $state("");
+  let deletingProjectId = $state<string | null>(null);
 
   // Project workspace
   let project = $state<Project | null>(null);
@@ -249,6 +251,29 @@
       message = error instanceof Error ? error.message : String(error);
     } finally {
       busy = false;
+    }
+  }
+
+  async function removeProject(target: Project) {
+    const confirmed = window.confirm(
+      `Delete project “${target.name}”? Its uploads, renders, previews and exported videos will be permanently removed.`,
+    );
+    if (!confirmed) return;
+    message = "";
+    deletingProjectId = target.id;
+    try {
+      await deleteProject(target.id);
+      projects = projects.filter((p) => p.id !== target.id);
+      if (project?.id === target.id) {
+        closeAllStreams();
+        project = null;
+        assets = [];
+        renders = [];
+      }
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    } finally {
+      deletingProjectId = null;
     }
   }
 
@@ -691,10 +716,23 @@
         {:else}
           <ul class="project-list">
             {#each projects as p (p.id)}
-              <li>
-                <button class="project" onclick={() => void openProject(p)}>
+              <li class="project-row">
+                <button
+                  class="project"
+                  onclick={() => void openProject(p)}
+                  disabled={deletingProjectId === p.id}
+                >
                   <span class="project-name">{p.name}</span>
                   <span class="muted">{new Date(p.created_at).toLocaleDateString()}</span>
+                </button>
+                <button
+                  class="ghost small danger"
+                  title={`Delete ${p.name}`}
+                  aria-label={`Delete project ${p.name}`}
+                  disabled={deletingProjectId !== null}
+                  onclick={() => void removeProject(p)}
+                >
+                  {deletingProjectId === p.id ? "Deleting…" : "Delete"}
                 </button>
               </li>
             {/each}

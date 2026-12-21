@@ -108,6 +108,7 @@ POST  /api/auth/logout                      → clears session cookie
 GET   /api/auth/me                          → { auth, user, tenant } — 401 when logged out
 POST  /api/projects                         { name } → project
 GET   /api/projects                         → [project]
+DELETE /api/projects/{p}                    → 204, deletes project rows, stored assets/outputs, upload scratch and preview cache
 POST  /api/projects/{p}/assets              multipart (file[, kind]) → asset (legacy/small files)
 GET   /api/projects/{p}/assets              → [asset]
 GET   /api/assets/{id}/file                 → bytes (inline; ?download=1 saves; supports Range)

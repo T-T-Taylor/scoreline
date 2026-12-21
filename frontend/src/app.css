@@ -217,7 +217,15 @@ a.primary {
   margin: 0;
 }
 
+.project-row {
+  display: flex;
+  align-items: stretch;
+  gap: 0.5rem;
+}
+
 .project {
+  flex: 1;
+  min-width: 0;
   width: 100%;
   display: flex;
   justify-content: space-between;
@@ -228,6 +236,15 @@ a.primary {
   border-radius: 8px;
   padding: 0.7rem 0.9rem;
   color: var(--text);
+}
+
+.danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--panel-edge));
+}
+
+.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
 }
 
 .project-name {

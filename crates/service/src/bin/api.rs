@@ -5,7 +5,7 @@
 //! - `/api/auth/{login,callback/scoreline,dev,logout,me}` — sessions:
 //!   GHL Marketplace OAuth (dormant until `GHL_CLIENT_ID` exists) plus
 //!   the env-gated dev login; session is an httpOnly JWT cookie.
-//! - projects (create/list) and assets (multipart upload, metadata)
+//! - projects (create/list/delete) and assets (multipart upload, metadata)
 //! - renders (submit configured export jobs, list, status, cancel)
 //! - `GET .../events` SSE stream of a render's typed `Progress` events
 //! - `GET .../output` and `GET /api/assets/{id}/file` downloads
@@ -25,7 +25,7 @@ use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -74,6 +74,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/me", get(auth::me))
         .route("/api/projects", post(create_project).get(list_projects))
+        .route("/api/projects/{project_id}", delete(delete_project))
         .route(
             "/api/projects/{project_id}/assets",
             // Uploads stream to disk with their own 4 GiB cap; JSON
@@ -441,6 +442,129 @@ async fn list_projects(
     .fetch_all(&state.db)
     .await?;
     Ok(Json(rows))
+}
+
+/// Deletes a project and everything under it: assets, renders and their
+/// events/results, upload sessions, and preview cache entries. The DB
+/// cascade runs in one transaction; stored blobs and scratch files are
+/// swept afterwards (best effort — a failed unlink never resurrects the
+/// rows). Feedback rows are kept: they are a review log, not project
+/// content, and have no cascading FK.
+///
+/// Any queued/running render rows vanish with the cascade; the worker's
+/// lease heartbeat sees the missing row within a second and cancels its
+/// job, and a job that somehow finishes after deletion removes its
+/// output blob instead of leaving an orphan.
+async fn delete_project(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(project): Path<ProjectId>,
+) -> Result<StatusCode, ApiError> {
+    check_rate(&state, ctx.tenant_id(), "projects")?;
+    let tenant_id = ctx.tenant_id();
+    let mut tx = state.db.begin().await?;
+
+    // Lock the project row so concurrent deletes/renders/uploads see a
+    // consistent state; foreign or unknown ids read as not found.
+    let locked: Option<String> =
+        sqlx::query_scalar("SELECT id FROM projects WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
+            .bind(&project.project_id)
+            .bind(tenant_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if locked.is_none() {
+        return Err(ApiError::NotFound);
+    }
+
+    // Collect blob keys before the cascade removes their rows.
+    let assets: Vec<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT id, kind, storage_key, size_bytes
+           FROM assets WHERE project_id = $1 AND tenant_id = $2",
+    )
+    .bind(&project.project_id)
+    .bind(tenant_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let upload_ids: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM uploads WHERE project_id = $1 AND tenant_id = $2")
+            .bind(&project.project_id)
+            .bind(tenant_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    let output_keys: Vec<String> = sqlx::query_scalar(
+        "SELECT result_key FROM renders
+          WHERE project_id = $1 AND tenant_id = $2 AND result_key IS NOT NULL",
+    )
+    .bind(&project.project_id)
+    .bind(tenant_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    // Preview cache entries are keyed per (score, recording) asset pair;
+    // each pair in this project gets its own directory, so none are
+    // shared with other projects.
+    let mut preview_keys = Vec::new();
+    for (score_id, kind, score_key, score_size) in &assets {
+        if kind != KIND_SCORE {
+            continue;
+        }
+        for (recording_id, recording_kind, recording_key, recording_size) in &assets {
+            if recording_kind != KIND_RECORDING {
+                continue;
+            }
+            preview_keys.push(preview::preview_cache_key(
+                score_id,
+                score_key,
+                *score_size,
+                recording_id,
+                recording_key,
+                *recording_size,
+            ));
+        }
+    }
+    for key in &preview_keys {
+        sqlx::query("DELETE FROM preview_leases WHERE cache_key = $1")
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    sqlx::query("DELETE FROM projects WHERE id = $1 AND tenant_id = $2")
+        .bind(&project.project_id)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    // Rows are gone; now sweep the files they pointed at. Deletions are
+    // idempotent, so a partial failure here only leaves an unreferenced
+    // blob (housekeeping/retention catches up), never a broken row.
+    let storage = state.storage.clone();
+    let data_dir = state.config.data_dir.clone();
+    let preview_root = data_dir.join("previews");
+    let asset_keys: Vec<String> = assets.into_iter().map(|(_, _, key, _)| key).collect();
+    let sweep = tokio::task::spawn_blocking(move || {
+        for key in asset_keys.iter().chain(output_keys.iter()) {
+            if let Err(error) = storage.delete(key) {
+                tracing::warn!(%key, "could not delete project blob: {error}");
+            }
+        }
+        for id in &upload_ids {
+            let _ = std::fs::remove_file(upload_temp_path(&data_dir, id));
+        }
+        for key in &preview_keys {
+            if let Err(error) = std::fs::remove_dir_all(preview_root.join(key)) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(cache_key = %key, "could not delete preview cache: {error}");
+                }
+            }
+        }
+    })
+    .await;
+    if let Err(error) = sweep {
+        tracing::warn!("project file cleanup task failed: {error}");
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------------------
