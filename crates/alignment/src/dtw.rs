@@ -4374,6 +4374,26 @@ fn assign_onsets_to_attacks(
                 matches.push((j, -own + RESCUE_DEVIATION_COST * dt.abs()));
             }
         }
+        // The opening note of a performance has no preceding anchor:
+        // when the raw warp pins it to the region's very first strike,
+        // the free attack assignment can drag it onto a later chord
+        // that happens to contain the same pitch classes (a held
+        // opening measure makes every later attack in it look
+        // available). Keep that start anchor when it is already on a
+        // detected attack that voices the group; the remaining groups
+        // still choose among attacks after it. Onsets later in the
+        // recording (not at the slice start) keep normal competition.
+        if g == 0 && start <= 2.5 * hop {
+            if let Some((j0, &attack_t)) = attacks
+                .iter()
+                .enumerate()
+                .find(|(_, attack)| (**attack - start).abs() <= 2.5 * hop)
+            {
+                if voiced(frame_of(attack_t)) {
+                    matches = vec![(j0, -10.0)];
+                }
+            }
+        }
         let mut next: Vec<Cell> = Vec::with_capacity(a_count + 1);
         let mut match_at: Vec<Option<Cell>> = vec![None; a_count];
         for (j, cost) in &matches {

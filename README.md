@@ -155,11 +155,12 @@ reliability guard additionally checks note-level evidence from
 pinned to recorded attacks, and pitch-class agreement with the recording —
 and refuses to build a preview/export with a clear error rather than showing
 highlights that race ahead of the music. If the recording performs only a
-contiguous excerpt of the score, the pipeline locates that span, aligns it on
-its own, crops the sheet strip to the excerpt's measures, and shows only the
-excerpt's notes (the bundle carries `excerpt: { score_start, score_end, notes }`);
-a recording that matches neither the whole score nor an excerpt is still
-rejected.
+contiguous excerpt of the score — including a false start followed by a pause
+and a resumption partway through the score — the pipeline locates that span,
+aligns it on its own, crops the sheet strip to the excerpt's measures, and
+shows only the excerpt's notes (the bundle carries
+`excerpt: { score_start, score_end, notes }`); a recording that matches neither
+the whole score nor an excerpt is still rejected.
 
 ## Trying rendering
 

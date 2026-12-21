@@ -271,14 +271,18 @@ metrics (e.g. `could not reliably align the score to the recording
 (confidence 0.53, median note confidence 0.30, …) — …`).
 
 When the whole-score alignment fails but the recording performs a contiguous
-excerpt of the score (an ad clip, a demo of the last page, etc.),
-`find_score_excerpt` nominates the matching score span over the same coarse
-chroma/attack costs and the slice is aligned on its own; padded boundary
-notes are trimmed by note-level evidence and the usual reliability guard must
-still pass. Passing excerpt previews carry notes/highlights/masks only for
+excerpt of the score (an ad clip, a demo of the last page, etc.), or when a
+globally passing whole-score alignment still leaves the opening measure
+unsupported (a false start followed by a pause and a resume partway through
+the score), `find_score_excerpt` nominates the matching score span over the
+same coarse chroma/attack costs and the slice is aligned on its own; the
+search may recover a missed opening onset inside the same measure, padded
+boundary notes are trimmed by note-level evidence, and the usual reliability
+guard must still pass. The opening-fallback path only adopts the excerpt when
+it improves the combined reliability score over the whole-score alignment. Passing excerpt previews carry notes/highlights/masks only for
 that excerpt, a strip cropped to the excerpt's measures, a `score_time_offset`
 in the timeline, and `excerpt: { score_start, score_end, notes }` in the
-bundle (schema version 42+; current bundle version 43). A recording that
+bundle (schema version 42+; current bundle version 44). A recording that
 matches neither the whole score nor any excerpt is rejected exactly as
 before; passing full bundles keep their old shape with `excerpt` absent.
 

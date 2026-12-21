@@ -300,10 +300,13 @@ pub fn prepare_alignment(
     let aligned =
         scoreline_alignment::align_with_movements(&notes, chroma, Default::default(), &movements)?;
     let quality = aligned.quality(chroma);
-    let Some(ExportError::UnreliableAlignment {
-        details: full_details,
-    }) = check_alignment_quality(&quality).err()
-    else {
+    let full_failure = check_alignment_quality(&quality).err();
+    let full_details = match &full_failure {
+        Some(ExportError::UnreliableAlignment { details }) => details.clone(),
+        _ => String::new(),
+    };
+    let opening_unreliable = full_failure.is_none() && opening_is_unreliable(&score, &aligned);
+    if full_failure.is_none() && !opening_unreliable {
         return Ok(PreparedAlignment {
             score,
             notes,
@@ -311,14 +314,48 @@ pub fn prepare_alignment(
             aligned,
             excerpt: None,
         });
+    }
+    let full_score = reliability_sum(&quality);
+    // Keep the full alignment available when a weak-looking opening
+    // turns out to be a legitimate quiet measure rather than a false
+    // start replaced by a later excerpt.
+    let full_available = full_failure.is_none();
+    let (strip_for_excerpt, strip_for_full) = if full_available {
+        (strip.clone(), Some(strip))
+    } else {
+        (strip, None)
     };
-    match prepare_excerpt(&score, &notes, strip, chroma, &movements)? {
-        Some((excerpt_notes, strip, aligned, excerpt)) => Ok(PreparedAlignment {
+    match prepare_excerpt(&score, &notes, strip_for_excerpt, chroma, &movements)? {
+        Some((excerpt_notes, excerpt_strip, excerpt_aligned, excerpt)) => {
+            if full_available {
+                let excerpt_quality = excerpt_aligned.quality(chroma);
+                let excerpt_score = reliability_sum(&excerpt_quality);
+                if !excerpt_quality.failures().is_empty()
+                    || excerpt_score <= full_score + OPENING_FALLBACK_MIN_GAIN
+                {
+                    return Ok(PreparedAlignment {
+                        score,
+                        notes,
+                        strip: strip_for_full.expect("full alignment keeps its strip"),
+                        aligned,
+                        excerpt: None,
+                    });
+                }
+            }
+            Ok(PreparedAlignment {
+                score,
+                notes: excerpt_notes,
+                strip: excerpt_strip,
+                aligned: excerpt_aligned,
+                excerpt: Some(excerpt),
+            })
+        }
+        None if full_available => Ok(PreparedAlignment {
             score,
-            notes: excerpt_notes,
-            strip,
+            notes,
+            strip: strip_for_full.expect("full alignment keeps its strip"),
             aligned,
-            excerpt: Some(excerpt),
+            excerpt: None,
         }),
         None => Err(ExportError::UnreliableAlignment {
             details: full_details,
@@ -385,17 +422,22 @@ fn isolated_unlit_attacks(timeline: &scoreline_core::AlignedTimeline) -> usize {
     unlit
 }
 
+/// Sum of the four note-level reliability metrics (each higher is
+/// better). Used to compare two alignments that both pass the guard.
+fn reliability_sum(quality: &scoreline_alignment::AlignmentQuality) -> f64 {
+    quality.confidence
+        + quality.median_note_confidence
+        + quality.onset_alignment_rate.unwrap_or(0.0)
+        + quality.pitch_top3_rate.unwrap_or(0.0)
+}
+
 /// Combined ranking for candidate excerpt slices: all four reliability
 /// metrics count positively, uncovered isolated strikes count against.
 fn excerpt_fit_score(
     quality: &scoreline_alignment::AlignmentQuality,
     aligned: &scoreline_alignment::AlignmentResult,
 ) -> f64 {
-    quality.confidence
-        + quality.median_note_confidence
-        + quality.onset_alignment_rate.unwrap_or(0.0)
-        + quality.pitch_top3_rate.unwrap_or(0.0)
-        - 0.25 * isolated_unlit_attacks(&aligned.timeline) as f64
+    reliability_sum(quality) - 0.25 * isolated_unlit_attacks(&aligned.timeline) as f64
 }
 
 fn align_shifted_slice(
@@ -433,6 +475,47 @@ fn align_shifted_slice(
     )?)
 }
 
+/// Minimum gain in the combined excerpt-fit score needed to keep extra
+/// leading onset groups that the coarse open-begin search skipped.
+const EXCERPT_EXTEND_MIN_GAIN: f64 = 0.02;
+/// When a globally reliable whole-score alignment still puts the
+/// opening measure on unsupported audio, an excerpt alignment must beat
+/// it by this combined-score margin before the leading material is
+/// treated as a false start / unperformed intro.
+const OPENING_FALLBACK_MIN_GAIN: f64 = 0.02;
+
+/// Does the first printed measure fail note-level support even though
+/// the alignment passed the global gate? A false start followed by a
+/// pause and a resumption partway through the score can leave one bad
+/// measure inside hundreds of good notes, invisible to whole-piece
+/// medians; the first measure is where a recording can silently start
+/// on the wrong note, so it is checked on its own.
+fn opening_is_unreliable(
+    score: &TranscribedScore,
+    aligned: &scoreline_alignment::AlignmentResult,
+) -> bool {
+    let Some(first) = score.measures.first() else {
+        return false;
+    };
+    if first.duration <= 0.0 {
+        return false;
+    }
+    let end = first.start_time + first.duration;
+    let mut confidences: Vec<f32> = aligned
+        .timeline
+        .notes
+        .iter()
+        .filter(|note| note.score_start < end - 1e-6)
+        .map(|note| note.confidence.clamp(0.0, 1.0))
+        .collect();
+    if confidences.len() < 3 {
+        return false;
+    }
+    confidences.sort_by(|a, b| a.total_cmp(b));
+    let median = f64::from(confidences[confidences.len() / 2]);
+    median < scoreline_alignment::MIN_RELIABLE_MEDIAN_NOTE_CONFIDENCE
+}
+
 /// Picks the best full-resolution alignment among the padded excerpt
 /// candidate and (when the outer padded onsets are unsupported by the
 /// recording) trims of up to two boundary onset groups at either edge.
@@ -441,6 +524,7 @@ fn fit_excerpt(
     chroma: &ChromaFeatures,
     movements: &[f64],
     span: &scoreline_alignment::ScoreExcerpt,
+    measures: &[scoreline_core::MeasureSpan],
 ) -> Result<Option<ExcerptFit>, ExportError> {
     let candidate = &notes[span.first_note..span.end_note];
     if candidate.len() < 4 {
@@ -498,16 +582,8 @@ fn fit_excerpt(
         fit: ExcerptFit,
         score: f64,
     }
-    let mut best: Option<Candidate> = baseline_ok.then(|| Candidate {
-        fit: ExcerptFit {
-            first_note: span.first_note,
-            end_note: span.end_note,
-            offset: baseline_offset,
-            aligned: baseline_aligned.clone(),
-        },
-        score: baseline_score,
-    });
 
+    let mut trim_best: Option<Candidate> = None;
     if start_trim_onsets > 0 || end_trim_onsets > 0 {
         for trim_start in 0..=start_trim_onsets {
             for trim_end in 0..=end_trim_onsets {
@@ -540,8 +616,11 @@ fn fit_excerpt(
                     continue;
                 }
                 let score = excerpt_fit_score(&quality, &aligned);
-                if best.as_ref().is_none_or(|current| score > current.score) {
-                    best = Some(Candidate {
+                if trim_best
+                    .as_ref()
+                    .is_none_or(|current| score > current.score)
+                {
+                    trim_best = Some(Candidate {
                         fit: ExcerptFit {
                             first_note,
                             end_note,
@@ -554,19 +633,106 @@ fn fit_excerpt(
             }
         }
     }
-    let Some(best) = best else {
-        return Ok(None);
-    };
-    let trimmed = best.fit.first_note != span.first_note || best.fit.end_note != span.end_note;
-    if trimmed && baseline_ok && best.score < baseline_score + EXCERPT_TRIM_MIN_GAIN {
-        return Ok(Some(ExcerptFit {
-            first_note: span.first_note,
-            end_note: span.end_note,
-            offset: baseline_offset,
-            aligned: baseline_aligned,
-        }));
+    // A coarse open-begin search can land one onset group late when the
+    // recording opens on a slow or softly voiced chord; try restoring a
+    // few earlier printed onset groups when they fit and improve the
+    // combined reliability score.
+    let mut extension_best: Option<Candidate> = None;
+    let all_groups = onset_groups(notes);
+    let span_start_time = notes.get(span.first_note).map(|note| note.start_time);
+    // Never extend backward across a barline: a coarse search landing
+    // mid-measure can recover an earlier beat of the same measure, but
+    // the previous measure is a different phrase (and may belong to a
+    // false start that the recording never replayed). The barline is
+    // also the natural cut for the cropped sheet strip.
+    let measure_floor = span_start_time.and_then(|start| {
+        measures
+            .iter()
+            .filter(|measure| {
+                measure.duration > 0.0
+                    && measure.start_time <= start + 1e-6
+                    && start < measure.start_time + measure.duration - 1e-6
+            })
+            .map(|measure| measure.start_time)
+            .fold(None, |current: Option<f64>, value| {
+                Some(current.map_or(value, |existing| existing.max(value)))
+            })
+    });
+    if let (Some(span_group), Some(measure_floor)) = (
+        all_groups
+            .iter()
+            .position(|(_, start_index, _)| *start_index == span.first_note),
+        measure_floor,
+    ) {
+        for extend in 1..=EXCERPT_TRIM_MAX_ONSETS {
+            if span_group < extend {
+                break;
+            }
+            let first_note = all_groups[span_group - extend].1;
+            if notes[first_note].start_time < measure_floor - 1e-6 {
+                break;
+            }
+            let slice = &notes[first_note..span.end_note];
+            if slice.len() < 4 || count_distinct_onsets(slice) < 3 {
+                continue;
+            }
+            let offset = slice[0].start_time;
+            let aligned = align_shifted_slice(slice, offset, chroma, movements)?;
+            let quality = aligned.quality(chroma);
+            if !quality.failures().is_empty() {
+                continue;
+            }
+            let score = excerpt_fit_score(&quality, &aligned);
+            if extension_best
+                .as_ref()
+                .is_none_or(|current| score > current.score)
+            {
+                extension_best = Some(Candidate {
+                    fit: ExcerptFit {
+                        first_note,
+                        end_note: span.end_note,
+                        offset,
+                        aligned,
+                    },
+                    score,
+                });
+            }
+        }
     }
-    Ok(Some(best.fit))
+
+    let trim_kept = if baseline_ok {
+        trim_best.filter(|candidate| candidate.score >= baseline_score + EXCERPT_TRIM_MIN_GAIN)
+    } else {
+        trim_best
+    };
+    let current: Option<Candidate> = if baseline_ok {
+        let trim_score = trim_kept.as_ref().map(|candidate| candidate.score);
+        if trim_score.is_some_and(|score| score > baseline_score) {
+            trim_kept
+        } else {
+            Some(Candidate {
+                fit: ExcerptFit {
+                    first_note: span.first_note,
+                    end_note: span.end_note,
+                    offset: baseline_offset,
+                    aligned: baseline_aligned,
+                },
+                score: baseline_score,
+            })
+        }
+    } else {
+        trim_kept
+    };
+    match (current, extension_best) {
+        (Some(current), Some(extension))
+            if extension.score > current.score + EXCERPT_EXTEND_MIN_GAIN =>
+        {
+            Ok(Some(extension.fit))
+        }
+        (Some(current), _) => Ok(Some(current.fit)),
+        (None, Some(extension)) => Ok(Some(extension.fit)),
+        (None, None) => Ok(None),
+    }
 }
 
 /// Aligns a recording against just the contiguous excerpt of the score
@@ -591,7 +757,7 @@ fn prepare_excerpt(
     else {
         return Ok(None);
     };
-    let Some(fit) = fit_excerpt(notes, chroma, movements, &span)? else {
+    let Some(fit) = fit_excerpt(notes, chroma, movements, &span, &score.measures)? else {
         return Ok(None);
     };
     let slice = &notes[fit.first_note..fit.end_note];
@@ -958,7 +1124,7 @@ mod tests {
         );
         let span = scoreline_alignment::find_score_excerpt(&score, &chroma, Default::default())
             .expect("candidate span");
-        let fit = fit_excerpt(&score, &chroma, &[], &span)
+        let fit = fit_excerpt(&score, &chroma, &[], &span, &[])
             .unwrap()
             .expect("excerpt must fit");
         assert_eq!(
@@ -970,6 +1136,118 @@ mod tests {
             fit.aligned.quality(&chroma).failures().is_empty(),
             "trimmed excerpt must pass the reliability guard"
         );
+    }
+
+    #[test]
+    fn excerpt_fit_recovers_an_earlier_onset_inside_the_same_measure() {
+        let pitches = [
+            60u8, 64, 67, 72, 62, 65, 69, 74, 53, 57, 60, 65, 55, 59, 62, 67,
+        ];
+        let score: Vec<NoteEvent> = pitches
+            .iter()
+            .enumerate()
+            .map(|(k, &pitch)| note(pitch, 0.5 * k as f64, 0.5 * k as f64 + 0.5))
+            .collect();
+        let measures: Vec<scoreline_core::MeasureSpan> = (0..4)
+            .map(|m| scoreline_core::MeasureSpan {
+                measure: m,
+                start_time: 2.0 * m as f64,
+                duration: 2.0,
+                length_q: 4.0,
+            })
+            .collect();
+        // Recording starts at measure 2 (note index 4). Fabricate a coarse
+        // candidate that landed two onsets late (index 6, still inside the
+        // same measure); fit_excerpt must restore an earlier onset group.
+        let played: Vec<NoteEvent> = score[4..16]
+            .iter()
+            .map(|n| {
+                note(
+                    n.pitch,
+                    n.start_time - score[4].start_time,
+                    n.end_time - score[4].start_time,
+                )
+            })
+            .collect();
+        let chroma = extract_chroma(&render_harmonic(&played), RATE, ChromaOptions::default());
+        let span = scoreline_alignment::ScoreExcerpt {
+            first_note: 6,
+            end_note: 16,
+            score_start: score[6].start_time,
+            score_end: score[15].end_time,
+            core_start_time: score[6].start_time,
+            core_end_time: score[15].end_time,
+        };
+        let fit = fit_excerpt(&score, &chroma, &[], &span, &measures)
+            .unwrap()
+            .expect("excerpt must fit");
+        assert_eq!(
+            fit.first_note, 5,
+            "an earlier onset in the same measure must be recovered"
+        );
+        assert_eq!(fit.end_note, 16);
+    }
+
+    #[test]
+    fn a_weak_opening_measure_is_flagged_even_when_the_whole_piece_passes() {
+        let score = TranscribedScore {
+            notes: Vec::new(),
+            sheet: Vec::new(),
+            pages: Vec::new(),
+            measures: vec![scoreline_core::MeasureSpan {
+                measure: 0,
+                start_time: 0.0,
+                duration: 1.5,
+                length_q: 3.0,
+            }],
+            staves_per_system: 1,
+        };
+        let make_note = |pitch: u8, start: f64, confidence: f32| scoreline_core::AlignedNoteEvent {
+            pitch,
+            audio_start: 10.0 + start,
+            audio_end: 10.0 + start + 0.5,
+            score_start: start,
+            score_end: start + 0.5,
+            velocity: 100,
+            track: 0,
+            confidence,
+        };
+        let weak = scoreline_core::AlignedTimeline::new(
+            vec![
+                make_note(60, 0.0, 0.1),
+                make_note(64, 0.0, 0.15),
+                make_note(67, 0.5, 0.2),
+                make_note(72, 1.0, 0.9),
+            ],
+            20.0,
+            44_100,
+            Vec::new(),
+        );
+        assert!(opening_is_unreliable(
+            &score,
+            &scoreline_alignment::AlignmentResult {
+                timeline: weak,
+                mean_path_cost: 0.2,
+            }
+        ));
+        let strong = scoreline_core::AlignedTimeline::new(
+            vec![
+                make_note(60, 0.0, 0.8),
+                make_note(64, 0.0, 0.85),
+                make_note(67, 0.5, 0.9),
+                make_note(72, 1.0, 0.95),
+            ],
+            20.0,
+            44_100,
+            Vec::new(),
+        );
+        assert!(!opening_is_unreliable(
+            &score,
+            &scoreline_alignment::AlignmentResult {
+                timeline: strong,
+                mean_path_cost: 0.2,
+            }
+        ));
     }
 
     #[test]
