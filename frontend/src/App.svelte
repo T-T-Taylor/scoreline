@@ -14,7 +14,7 @@
     describeProgress,
     describeRender,
     devLogin,
-    fetchAuthConfig,
+    fetchHealth,
     formatBytes,
     getRender,
     ghlLoginUrl,
@@ -44,6 +44,24 @@
   let booting = $state(true);
   let message = $state("");
   let authConfig = $state({ dev: false, ghl: true });
+
+  // New-version detection: capture the fingerprint of the build this
+  // page was loaded with, then poll `/health` (and re-check when the tab
+  // regains focus) so a frontend deploy surfaces a refresh prompt
+  // instead of silently leaving people on stale code.
+  const VERSION_POLL_MS = 30_000;
+  let bootWebVersion = $state<string | null>(null);
+  let latestWebVersion = $state<string | null>(null);
+  let dismissedWebVersion = $state<string | null>(null);
+  let versionPollTimer: number | undefined;
+  let versionCheckInFlight = false;
+  let lastVersionCheckAt = 0;
+  const updateReady = $derived(
+    bootWebVersion !== null &&
+      latestWebVersion !== null &&
+      latestWebVersion !== bootWebVersion &&
+      latestWebVersion !== dismissedWebVersion,
+  );
 
   // Dashboard
   let projects = $state<Project[]>([]);
@@ -101,8 +119,49 @@
 
   onMount(() => {
     void boot();
-    return () => closeAllStreams();
+    versionPollTimer = window.setInterval(() => void checkForNewVersion(), VERSION_POLL_MS);
+    const onFocusOrVisible = () => {
+      if (!document.hidden) void checkForNewVersion();
+    };
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    window.addEventListener("focus", onFocusOrVisible);
+    return () => {
+      closeAllStreams();
+      if (versionPollTimer !== undefined) clearInterval(versionPollTimer);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+      window.removeEventListener("focus", onFocusOrVisible);
+    };
   });
+
+  /** Records the server's build version. The first version seen becomes
+   * this tab's baseline; later ones are compared against it. */
+  function noteWebVersion(version: string | null) {
+    if (!version) return;
+    if (bootWebVersion === null) bootWebVersion = version;
+    latestWebVersion = version;
+  }
+
+  async function checkForNewVersion() {
+    if (versionCheckInFlight || document.hidden) return;
+    const now = Date.now();
+    // `focus` and `visibilitychange` usually fire together; collapse them.
+    if (now - lastVersionCheckAt < 5_000) return;
+    versionCheckInFlight = true;
+    lastVersionCheckAt = now;
+    try {
+      noteWebVersion((await fetchHealth()).webVersion);
+    } finally {
+      versionCheckInFlight = false;
+    }
+  }
+
+  function refreshForUpdate() {
+    window.location.reload();
+  }
+
+  function dismissUpdate() {
+    dismissedWebVersion = latestWebVersion;
+  }
 
   async function boot() {
     // The GHL callback lands on `/?signed_in=1` (or `/?login_error=…`);
@@ -120,8 +179,9 @@
         `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`,
       );
     }
-    const [sessionResult, health] = await Promise.all([me(), fetchAuthConfig()]);
-    authConfig = health;
+    const [sessionResult, health] = await Promise.all([me(), fetchHealth()]);
+    authConfig = { dev: health.dev, ghl: health.ghl };
+    noteWebVersion(health.webVersion);
     session = sessionResult;
     booting = false;
     if (session) await openDashboard();
@@ -867,4 +927,17 @@
       </section>
     </div>
   {/if}
+{/if}
+
+{#if updateReady}
+  <aside class="update-toast" role="status" aria-live="polite">
+    <div class="update-copy">
+      <strong>New version available</strong>
+      <span>Scoreline was updated. Refresh to load the latest changes.</span>
+    </div>
+    <div class="update-actions">
+      <button class="primary small" onclick={refreshForUpdate}>Refresh now</button>
+      <button class="ghost small" onclick={dismissUpdate}>Later</button>
+    </div>
+  </aside>
 {/if}

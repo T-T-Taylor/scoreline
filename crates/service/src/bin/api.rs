@@ -1,6 +1,7 @@
 //! The Scoreline web API (axum). Surface:
 //!
-//! - `/health` — liveness for compose
+//! - `/health` — liveness for compose, plus the served web build's
+//!   fingerprint so open tabs can notice a deploy and prompt to refresh
 //! - `/api/auth/{login,callback/scoreline,dev,logout,me}` — sessions:
 //!   GHL Marketplace OAuth (dormant until `GHL_CLIENT_ID` exists) plus
 //!   the env-gated dev login; session is an httpOnly JWT cookie.
@@ -218,14 +219,11 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
 // Health
 // ---------------------------------------------------------------------------
 
-async fn health(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    uri: Uri,
-) -> Json<serde_json::Value> {
+async fn health(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -> Response {
     let config = &state.config;
     let dev_login = config.auth_dev && auth::is_loopback_request(&headers, &uri);
-    Json(serde_json::json!({
+    let web = web_version(config).await;
+    let body = Json(serde_json::json!({
         "ok": true,
         "service": "scoreline",
         "phase": 2,
@@ -233,7 +231,37 @@ async fn health(
             "dev": dev_login,
             "ghl": config.ghl_client_id.is_some() && config.ghl_client_secret.is_some(),
         },
-    }))
+        "web": { "version": web },
+    }));
+    let mut response = body.into_response();
+    // Polled by open tabs to detect new deploys; never cache it.
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+/// Fingerprint of the built web app currently served from
+/// `SCORELINE_STATIC_DIR`. Hashes `index.html` (which names Vite's
+/// fingerprinted JS/CSS bundles), so any frontend deploy changes it.
+/// Re-read on every call so a deploy is visible immediately; `None`
+/// when no build is present (or between the old and new `dist/`).
+async fn web_version(config: &scoreline_service::config::Config) -> Option<String> {
+    let dir = config.static_dir.as_ref()?;
+    let bytes = tokio::fs::read(dir.join("index.html")).await.ok()?;
+    Some(web_fingerprint(&bytes))
+}
+
+/// Stable 64-bit FNV-1a fingerprint as 16 lowercase hex digits. This is
+/// a change detector, not a security primitive.
+fn web_fingerprint(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 // ---------------------------------------------------------------------------
@@ -1891,6 +1919,18 @@ mod tests {
         );
         assert_eq!(parse_range(Some("bytes=0-"), 0), ByteRange::Unsatisfiable);
         assert_eq!(parse_range(Some("bytes=-0"), 100), ByteRange::Unsatisfiable);
+    }
+
+    #[test]
+    fn web_fingerprint_is_stable_and_changes_with_the_build() {
+        // FNV-1a 64 test vectors.
+        assert_eq!(web_fingerprint(b""), "cbf29ce484222325");
+        assert_eq!(web_fingerprint(b"a"), "af63dc4c8601ec8c");
+        assert_eq!(web_fingerprint(b"foobar"), "85944171f73967e8");
+        // A rebuilt index.html (new asset hashes) changes the version.
+        let before = br#"<script src="/assets/index-aaa.js"></script>"#;
+        let after = br#"<script src="/assets/index-bbb.js"></script>"#;
+        assert_ne!(web_fingerprint(before), web_fingerprint(after));
     }
 
     #[test]

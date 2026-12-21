@@ -81,7 +81,10 @@ Two authenticators, both resolving to a tenant:
   tooling and external feedback clients, scoped to the `local` tenant.
 
 `/health` and `/api/auth/*` are public; everything else requires one of the
-two.
+two. `/health` returns `{ ok, service, phase, auth: { dev, ghl }, web: { version } }`
+with `Cache-Control: no-store`; `web.version` fingerprints the served
+`index.html` (null when no static build is present). Open app tabs poll it and
+offer a refresh prompt when the fingerprint changes after a deploy.
 
 ```
 GET   /api/auth/login                       → { url } (GHL authorize URL; sets CSRF state cookie)

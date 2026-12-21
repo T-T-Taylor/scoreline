@@ -272,18 +272,29 @@ export interface AuthConfig {
   ghl: boolean;
 }
 
-/** Reads the server's auth posture. Defaults to GHL only if the health
- * check is transiently unreachable, so the dev login never flashes on a
- * public origin. */
-export async function fetchAuthConfig(): Promise<AuthConfig> {
+/** `/health` response: auth posture plus the served web build's
+ * fingerprint, used to prompt open tabs to refresh after a deploy. */
+export interface HealthStatus extends AuthConfig {
+  webVersion: string | null;
+}
+
+/** Reads the server's auth posture and web build version. Defaults to
+ * GHL only if the health check is transiently unreachable, so the dev
+ * login never flashes on a public origin; `webVersion` stays null on
+ * failure so a missed poll is never mistaken for a new deploy. */
+export async function fetchHealth(): Promise<HealthStatus> {
   try {
-    const body = await request<{ auth?: Partial<AuthConfig> }>("/health");
+    const body = await request<{
+      auth?: Partial<AuthConfig>;
+      web?: { version?: string | null };
+    }>("/health", { cache: "no-store" });
     return {
       dev: body.auth?.dev === true,
       ghl: body.auth?.ghl === true,
+      webVersion: typeof body.web?.version === "string" ? body.web.version : null,
     };
   } catch {
-    return { dev: false, ghl: true };
+    return { dev: false, ghl: true, webVersion: null };
   }
 }
 
