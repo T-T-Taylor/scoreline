@@ -756,6 +756,21 @@ textarea {
   min-width: 4.5rem;
 }
 
+.skip-button {
+  min-width: 3.4rem;
+}
+
+.skip-hint {
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .skip-hint {
+    display: none;
+  }
+}
+
 .time-readout {
   font-variant-numeric: tabular-nums;
   font-size: 0.85rem;

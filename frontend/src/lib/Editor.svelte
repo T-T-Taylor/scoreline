@@ -118,6 +118,7 @@
   const WHITE_KEY_COUNT = 52;
   const STRIKE_LINE_FRACTION = 0.85;
   const LOOKAHEAD_SECONDS = 3.4;
+  const SKIP_SECONDS = 5;
   const ACTIVE_GLOW = 0.35;
   const BLACK_KEY_WIDTH_FRACTION = 0.6;
   const BLACK_KEY_HEIGHT_FRACTION = 0.62;
@@ -1661,6 +1662,48 @@
   function handleScrub(event: Event) {
     seekTo(Number((event.currentTarget as HTMLInputElement).value));
   }
+
+  /** YouTube-style transport skip: keeps the play/pause state and moves
+   * relative to the live recording clock rather than a stale UI tick. */
+  function skipBy(deltaSeconds: number) {
+    if (!bundle || !videoEl) return;
+    const live =
+      Number.isFinite(videoEl.currentTime) && Math.abs(videoEl.currentTime - currentTime) > 0.005
+        ? videoEl.currentTime
+        : currentTime;
+    seekTo(live + deltaSeconds);
+  }
+
+  function handlePreviewKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    if (!bundle || !videoEl || feedbackOpen) return;
+    const target = event.target;
+    if (target instanceof HTMLElement) {
+      if (
+        target.isContentEditable ||
+        target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.tagName === "SELECT" ||
+        target.closest('[role="dialog"], .modal-backdrop')
+      ) {
+        return;
+      }
+    }
+    event.preventDefault();
+    skipBy(event.key === "ArrowLeft" ? -SKIP_SECONDS : SKIP_SECONDS);
+  }
+
+  // Arrow keys scrub the live preview like a video player. Bound to the
+  // window only while a bundle and recording video are actually loaded,
+  // and skipped when the user is typing or a modal is open.
+  $effect(() => {
+    const active = Boolean(bundle) && Boolean(videoEl);
+    if (!active) return;
+    window.addEventListener("keydown", handlePreviewKeydown);
+    return () => window.removeEventListener("keydown", handlePreviewKeydown);
+  });
 
   function startPlayLoop() {
     if (playRaf !== null) return;
@@ -3454,6 +3497,22 @@
           {playing ? "Pause" : "Play"}
         </button>
         <button
+          class="ghost small skip-button"
+          onclick={() => skipBy(-SKIP_SECONDS)}
+          title={`Rewind ${SKIP_SECONDS} seconds (←)`}
+          aria-label={`Rewind ${SKIP_SECONDS} seconds`}
+        >
+          −{SKIP_SECONDS} s
+        </button>
+        <button
+          class="ghost small skip-button"
+          onclick={() => skipBy(SKIP_SECONDS)}
+          title={`Fast-forward ${SKIP_SECONDS} seconds (→)`}
+          aria-label={`Fast-forward ${SKIP_SECONDS} seconds`}
+        >
+          +{SKIP_SECONDS} s
+        </button>
+        <button
           class="ghost small"
           onclick={openIssueReport}
           title="Report a problem with the preview — pauses and captures the current frame"
@@ -3471,6 +3530,7 @@
           oninput={handleScrub}
           aria-label="Playback position"
         />
+        <span class="muted skip-hint">← / → skip {SKIP_SECONDS} s</span>
       </div>
     {/if}
     {#if duration > 0}
