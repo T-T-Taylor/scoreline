@@ -128,11 +128,13 @@
     };
     document.addEventListener("visibilitychange", onFocusOrVisible);
     window.addEventListener("focus", onFocusOrVisible);
+    window.addEventListener("popstate", onPopState);
     return () => {
       closeAllStreams();
       if (versionPollTimer !== undefined) clearInterval(versionPollTimer);
       document.removeEventListener("visibilitychange", onFocusOrVisible);
       window.removeEventListener("focus", onFocusOrVisible);
+      window.removeEventListener("popstate", onPopState);
     };
   });
 
@@ -166,12 +168,43 @@
     dismissedWebVersion = latestWebVersion;
   }
 
+  // The current project (and the score/recording pair selected inside it)
+  // lives in the query string so a page refresh, the deploy update toast,
+  // or a shared link reopens the same workspace instead of bouncing back
+  // to the projects list. Browser back/forward walks this history too.
+  type HistoryMode = "push" | "replace" | "none";
+  let navSeq = 0;
+
+  function syncLocationUrl(
+    projectId: string | null,
+    scoreId: string | null,
+    recordingId: string | null,
+    mode: "push" | "replace",
+  ) {
+    const url = new URL(window.location.href);
+    const assign = (key: string, value: string | null) => {
+      if (value) url.searchParams.set(key, value);
+      else url.searchParams.delete(key);
+    };
+    assign("project", projectId);
+    assign("score", projectId ? scoreId : null);
+    assign("recording", projectId ? recordingId : null);
+    const next = `${url.pathname}${url.search}${url.hash}`;
+    const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (next === current) return;
+    if (mode === "push") window.history.pushState(null, "", next);
+    else window.history.replaceState(null, "", next);
+  }
+
   async function boot() {
     // The GHL callback lands on `/?signed_in=1` (or `/?login_error=…`);
     // surface failures on the login card and strip the transient params.
     const params = new URLSearchParams(window.location.search);
     const loginError = params.get("login_error");
     if (loginError) message = loginError;
+    const requestedProjectId = params.get("project");
+    const requestedScoreId = params.get("score");
+    const requestedRecordingId = params.get("recording");
     if (loginError || params.has("signed_in")) {
       params.delete("login_error");
       params.delete("signed_in");
@@ -186,20 +219,88 @@
     authConfig = { dev: health.dev, ghl: health.ghl };
     noteWebVersion(health.webVersion);
     session = sessionResult;
+    if (session) {
+      if (requestedProjectId) {
+        try {
+          projects = await listProjects();
+        } catch (error) {
+          message = error instanceof Error ? error.message : String(error);
+          projects = [];
+        }
+        const restored = projects.find((p) => p.id === requestedProjectId);
+        if (restored) {
+          await openProject(restored, {
+            history: "replace",
+            scoreId: requestedScoreId,
+            recordingId: requestedRecordingId,
+          });
+          booting = false;
+          return;
+        }
+      }
+      await openDashboard({ history: "replace" });
+    } else {
+      // No session (or signed out): drop any saved project target so the
+      // login URL stays clean.
+      syncLocationUrl(null, null, null, "replace");
+    }
     booting = false;
-    if (session) await openDashboard();
   }
 
-  async function openDashboard() {
+  function onPopState() {
+    void restoreFromLocation();
+  }
+
+  /** Applies the URL's project/asset selection after browser back/forward. */
+  async function restoreFromLocation() {
+    if (!session) return;
+    const params = new URLSearchParams(window.location.search);
+    const projectId = params.get("project");
+    if (!projectId) {
+      await openDashboard({ history: "none" });
+      return;
+    }
+    let target = projects.find((p) => p.id === projectId) ?? null;
+    if (!target) {
+      try {
+        projects = await listProjects();
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error);
+        projects = [];
+      }
+      // Another navigation may have won while the list was loading.
+      if (new URLSearchParams(window.location.search).get("project") !== projectId) return;
+      target = projects.find((p) => p.id === projectId) ?? null;
+    }
+    if (!target) {
+      await openDashboard({ history: "replace" });
+      return;
+    }
+    await openProject(target, {
+      history: "none",
+      scoreId: params.get("score"),
+      recordingId: params.get("recording"),
+    });
+  }
+
+  async function openDashboard(options: { history?: HistoryMode } = {}) {
+    const seq = ++navSeq;
+    const historyMode = options.history ?? "push";
     view = "dashboard";
     project = null;
     assets = [];
     renders = [];
+    scoreAssetId = "";
+    recordingAssetId = "";
     message = "";
     closeAllStreams();
+    if (historyMode !== "none") syncLocationUrl(null, null, null, historyMode);
     try {
-      projects = await listProjects();
+      const rows = await listProjects();
+      if (seq !== navSeq) return;
+      projects = rows;
     } catch (error) {
+      if (seq !== navSeq) return;
       message = error instanceof Error ? error.message : String(error);
       projects = [];
     }
@@ -235,6 +336,10 @@
     } finally {
       session = null;
       view = "login";
+      project = null;
+      assets = [];
+      renders = [];
+      syncLocationUrl(null, null, null, "replace");
     }
   }
 
@@ -269,6 +374,7 @@
         project = null;
         assets = [];
         renders = [];
+        syncLocationUrl(null, null, null, "replace");
       }
     } catch (error) {
       message = error instanceof Error ? error.message : String(error);
@@ -277,7 +383,16 @@
     }
   }
 
-  async function openProject(target: Project) {
+  async function openProject(
+    target: Project,
+    options: {
+      history?: HistoryMode;
+      scoreId?: string | null;
+      recordingId?: string | null;
+    } = {},
+  ) {
+    const seq = ++navSeq;
+    const historyMode = options.history ?? "push";
     project = target;
     view = "project";
     assets = [];
@@ -286,24 +401,45 @@
     recordingAssetId = "";
     message = "";
     closeAllStreams();
+    if (historyMode !== "none") {
+      syncLocationUrl(target.id, options.scoreId ?? null, options.recordingId ?? null, historyMode);
+    }
     try {
       const [assetRows, renderRows] = await Promise.all([
         listAssets(target.id),
         listRenders(target.id),
       ]);
+      if (seq !== navSeq) return;
+      const score =
+        assetRows.find((a) => a.kind === "score" && a.id === options.scoreId) ??
+        assetRows.find((a) => a.kind === "score");
+      const recording =
+        assetRows.find((a) => a.kind === "recording" && a.id === options.recordingId) ??
+        assetRows.find((a) => a.kind === "recording");
       assets = assetRows;
       renders = renderRows;
-      const score = scores[0];
-      const recording = recordings[0];
       if (score) scoreAssetId = score.id;
       if (recording) recordingAssetId = recording.id;
+      // Normalize the URL: keeps a valid restored selection, drops stale ids.
+      syncLocationUrl(target.id, score?.id ?? null, recording?.id ?? null, "replace");
       // Resume every export still in flight, not just the first one.
       for (const render of renders) {
         if (!isTerminal(render.status)) watchRender(target.id, render.id);
       }
     } catch (error) {
+      if (seq !== navSeq) return;
       message = error instanceof Error ? error.message : String(error);
     }
+  }
+
+  function selectScore(id: string) {
+    scoreAssetId = id;
+    syncLocationUrl(project?.id ?? null, id || null, recordingAssetId || null, "replace");
+  }
+
+  function selectRecording(id: string) {
+    recordingAssetId = id;
+    syncLocationUrl(project?.id ?? null, scoreAssetId || null, id || null, "replace");
   }
 
   async function doUpload(kind: "score" | "recording" | "background") {
@@ -854,12 +990,8 @@
           {backgrounds}
           {scoreAssetId}
           {recordingAssetId}
-          onSelectScore={(id) => {
-            scoreAssetId = id;
-          }}
-          onSelectRecording={(id) => {
-            recordingAssetId = id;
-          }}
+          onSelectScore={selectScore}
+          onSelectRecording={selectRecording}
           onRenderCreated={handleRenderCreated}
         />
       </div>

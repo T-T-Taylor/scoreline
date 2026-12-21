@@ -357,7 +357,9 @@ numpy < 2).
 
 ## Reviewing renders
 
-The hosted web app is the review surface. A project page plays
+The hosted web app is the review surface. The open project (and its
+selected score/recording pair) is kept in the URL, so refreshing, using
+the update toast, or sharing the link reopens the same workspace. A project page plays
 completed renders inline; **Flag issue** pauses the player at the
 current frame, captures that frame as PNG and posts `/api/feedback`,
 and **Request a feature** files the same report shape without a
