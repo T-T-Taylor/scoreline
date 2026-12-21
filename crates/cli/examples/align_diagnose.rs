@@ -84,6 +84,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         aligned.overall_confidence(),
         aligned.mean_path_cost
     );
+    let quality = aligned.quality(&chroma);
+    println!("quality: {}", quality.summary());
+    for failure in quality.failures() {
+        println!("  unreliable: {failure}");
+    }
 
     let timeline = &aligned.timeline.notes;
     let audio_span = timeline

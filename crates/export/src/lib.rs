@@ -202,12 +202,29 @@ pub enum ExportError {
     #[error("building the sheet layer: {0}")]
     Sheet(#[from] SheetError),
     #[error(
-        "could not reliably align the score to the recording (confidence {confidence:.2}) \
-         — check that the PDF and recording are the same piece and that the music is audible"
+        "could not reliably align the score to the recording ({details}) \
+         — check that the PDF and recording are the same piece, that the \
+         recording performs the whole score (not just an excerpt), and that \
+         the music is audible"
     )]
-    LowConfidence { confidence: f64 },
+    UnreliableAlignment { details: String },
     #[error("cancelled")]
     Cancelled,
+}
+
+/// Rejects alignments that fail the note-level reliability guard. Raw
+/// DTW path cost alone let a wrong-piece / excerpt-compressed alignment
+/// through at 0.53 confidence while half its notes were unsupported by
+/// the recording; see [`scoreline_alignment::AlignmentQuality`].
+fn check_alignment_quality(
+    quality: &scoreline_alignment::AlignmentQuality,
+) -> Result<(), ExportError> {
+    if quality.failures().is_empty() {
+        return Ok(());
+    }
+    Err(ExportError::UnreliableAlignment {
+        details: quality.summary(),
+    })
 }
 
 /// The final score timeline, sheet strip and alignment after repeat-
@@ -255,10 +272,8 @@ pub fn prepare_alignment(
         Default::default(),
         &score.movement_starts(),
     )?;
-    let confidence = aligned.overall_confidence();
-    if confidence < scoreline_alignment::MIN_RELIABLE_CONFIDENCE {
-        return Err(ExportError::LowConfidence { confidence });
-    }
+    let quality = aligned.quality(chroma);
+    check_alignment_quality(&quality)?;
     Ok(PreparedAlignment {
         score,
         notes,
@@ -543,6 +558,55 @@ mod tests {
             !choose_straight_variant(&variants_twice, &twice_chroma).unwrap(),
             "a performance that plays the repeat must keep the expanded score"
         );
+    }
+
+    #[test]
+    fn reliability_gate_rejects_weak_note_level_evidence() {
+        let good = scoreline_alignment::AlignmentQuality {
+            confidence: 0.78,
+            mean_note_confidence: 0.66,
+            median_note_confidence: 0.78,
+            weak_note_fraction: 0.22,
+            onset_alignment_rate: Some(0.98),
+            pitch_top3_rate: Some(0.86),
+            score_span_seconds: 71.0,
+            audio_span_seconds: 86.0,
+        };
+        assert!(check_alignment_quality(&good).is_ok());
+
+        // Measured on the public "Dives and Lazarus" mismatch: raw DTW
+        // confidence passed the old 0.40 floor while the tracker ran
+        // ~2.5x ahead of the recording.
+        let excerpt_compressed = scoreline_alignment::AlignmentQuality {
+            confidence: 0.53,
+            mean_note_confidence: 0.42,
+            median_note_confidence: 0.30,
+            weak_note_fraction: 0.50,
+            onset_alignment_rate: Some(0.48),
+            pitch_top3_rate: Some(0.57),
+            score_span_seconds: 52.5,
+            audio_span_seconds: 35.3,
+        };
+        let error = check_alignment_quality(&excerpt_compressed).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("could not reliably align the score to the recording"));
+        assert!(message.contains("not just an excerpt"));
+        assert!(message.contains("median note confidence 0.30"));
+        assert!(message.contains("48% of printed onsets on recorded attacks"));
+
+        // The milder failure mode (wrong piece with a luckier path)
+        // still has to be caught by onset/pitch evidence.
+        let wrong_piece = scoreline_alignment::AlignmentQuality {
+            confidence: 0.625,
+            mean_note_confidence: 0.52,
+            median_note_confidence: 0.564,
+            weak_note_fraction: 0.38,
+            onset_alignment_rate: Some(0.53),
+            pitch_top3_rate: Some(0.66),
+            score_span_seconds: 52.5,
+            audio_span_seconds: 45.5,
+        };
+        assert!(check_alignment_quality(&wrong_piece).is_err());
     }
 
     #[test]

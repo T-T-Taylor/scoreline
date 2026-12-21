@@ -35,7 +35,7 @@ use scoreline_sheet::{SheetLayer, StripOptions, DEFAULT_BAND, PLAYHEAD_FRACTION}
 /// Bundle schema revision: bumped whenever the bundle's fields change
 /// meaning (new QA fields, geometry semantics) so cached bundles from
 /// an older build are rebuilt instead of served.
-pub const BUNDLE_VERSION: u32 = 40;
+pub const BUNDLE_VERSION: u32 = 41;
 
 /// One aligned note in audio time — everything the falling-notes layout
 /// needs and the sheet view's timing checks use.
@@ -88,6 +88,23 @@ pub struct SheetPreview {
     pub qa: Option<scoreline_sheet::qa::QaReport>,
 }
 
+/// Note-level alignment diagnostics checked before a bundle is built.
+/// Raw DTW confidence alone can pass a wrong-piece or excerpt-only
+/// alignment on same-key music; these ask whether individual notes
+/// actually sound where placed, whether printed onsets land on recorded
+/// attacks, and whether each note's pitch class is prominent there.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewAlignmentQa {
+    pub confidence: f64,
+    pub mean_note_confidence: f64,
+    pub median_note_confidence: f64,
+    pub weak_note_fraction: f64,
+    pub onset_alignment_rate: Option<f64>,
+    pub pitch_top3_rate: Option<f64>,
+    pub score_span_seconds: f64,
+    pub audio_span_seconds: f64,
+}
+
 /// The complete preview bundle returned by the API and cached on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewBundle {
@@ -104,6 +121,10 @@ pub struct PreviewBundle {
     pub music_end: f64,
     pub notes: Vec<PreviewNote>,
     pub sheet: SheetPreview,
+    /// Alignment reliability metrics verified at build time. Absent on
+    /// bundles built before this existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment_qa: Option<PreviewAlignmentQa>,
 }
 
 /// Everything one bundle build produced.
@@ -446,6 +467,8 @@ pub fn build_preview_bundle(
     let strip = prepared.strip;
     let aligned = prepared.aligned;
     let confidence = aligned.overall_confidence();
+    let quality = aligned.quality(&chroma);
+    tracing::info!("alignment QA: {}", quality.summary());
     let layer = SheetLayer::build_with_strip(&score, &aligned.timeline, strip)
         .context("building the sheet layer")?;
 
@@ -515,6 +538,16 @@ pub fn build_preview_bundle(
             ],
             qa: Some(layer.qa().clone()),
         },
+        alignment_qa: Some(PreviewAlignmentQa {
+            confidence: quality.confidence,
+            mean_note_confidence: quality.mean_note_confidence,
+            median_note_confidence: quality.median_note_confidence,
+            weak_note_fraction: quality.weak_note_fraction,
+            onset_alignment_rate: quality.onset_alignment_rate,
+            pitch_top3_rate: quality.pitch_top3_rate,
+            score_span_seconds: quality.score_span_seconds,
+            audio_span_seconds: quality.audio_span_seconds,
+        }),
     };
     // The build audits itself: a bundle whose notes do not light says
     // so here, in the build log, before any user ever plays it.

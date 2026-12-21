@@ -64,8 +64,28 @@ pub mod score_chroma;
 /// them.
 pub const MIN_RELIABLE_CONFIDENCE: f64 = 0.40;
 
+/// Median per-note confidence floor. Per-note confidence asks whether
+/// this note's own pitch class actually sounds around its mapped time;
+/// a genuine match gives most notes a strong reading, while a wrong
+/// piece or compressed excerpt leaves the median low even when the DTW
+/// path cost looks acceptable.
+pub const MIN_RELIABLE_MEDIAN_NOTE_CONFIDENCE: f64 = 0.50;
+
+/// Minimum share of distinct printed onsets whose aligned start must
+/// land within 60 ms of a detected recording attack. A correct
+/// alignment pins almost every onset to the performance's strikes
+/// (~0.98 on matched piano recordings); wrong-piece or excerpt-only
+/// alignments are near a coin flip (~0.5).
+pub const MIN_RELIABLE_ONSET_ALIGNMENT: f64 = 0.70;
+
+/// Minimum share of aligned notes whose pitch class must be among the
+/// recording's three strongest chroma bins at the note's midpoint.
+/// Matched recordings sit near 0.86; same-key wrong music still lands
+/// around 0.6 because the pitch-class vocabulary overlaps.
+pub const MIN_RELIABLE_PITCH_TOP3: f64 = 0.70;
+
 pub use dtw::{
     align, align_with_movements, audio_attacks, audio_attacks_with_onsets, chroma_flux, AlignmentError, AlignmentOptions,
-    AlignmentResult,
+    AlignmentQuality, AlignmentResult,
 };
 pub use score_chroma::{box_smooth, note_chroma_pattern, synthesized_score_chroma};

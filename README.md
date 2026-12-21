@@ -148,7 +148,13 @@ overall confidence 0.87 (mean path cost 0.13)
 
 `scoreΔms` is how far the performance pushed the note (+ = later than the
 score). Below 0.5 overall confidence usually means score and audio aren't the
-same piece.
+same piece, but path cost alone can stay comfortable on same-key wrong music
+or a recording that performs only part of the score. The pipeline's
+reliability guard additionally checks note-level evidence from
+`AlignmentResult::quality` — median note confidence, share of printed onsets
+pinned to recorded attacks, and pitch-class agreement with the recording —
+and refuses to build a preview/export with a clear error rather than showing
+highlights that race ahead of the music.
 
 ## Trying rendering
 

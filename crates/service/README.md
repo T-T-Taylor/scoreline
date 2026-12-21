@@ -260,6 +260,18 @@ finished bundle, and 500 `{ "error": "…" }` reports a failed build. The
 older `GET /preview-progress`, `GET /preview-version` and mask endpoints
 remain available.
 
+Before a bundle is built (in preview and in render/export jobs), the
+alignment must pass the note-level reliability guard in
+`scoreline_alignment::AlignmentQuality`: overall confidence, median per-note
+confidence, the share of distinct printed onsets landing within 60 ms of a
+detected recording attack, and the share of notes whose pitch class is among
+the recording's three strongest chroma bins at their aligned time. A wrong
+piece or a recording that performs only an excerpt fails with a 500 whose
+error names the metrics (e.g. `could not reliably align the score to the
+recording (confidence 0.53, median note confidence 0.30, …) — …`) instead of
+producing highlights that run ahead of the recording. Passing bundles record
+the same metrics in `alignment_qa` (schema version 41).
+
 Build ownership is also coordinated across API replicas through the
 `preview_leases` table: a build inserts a lease for its cache key (owner =
 `<pid>-<uuid>`, 45 s TTL, refreshed every 10 s while running). A second

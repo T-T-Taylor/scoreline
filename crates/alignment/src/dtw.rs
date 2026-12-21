@@ -60,6 +60,238 @@ impl AlignmentResult {
     pub fn overall_confidence(&self) -> f64 {
         (1.0 - self.mean_path_cost).clamp(0.0, 1.0)
     }
+
+    /// Computes the robust reliability statistics described on
+    /// [`AlignmentQuality`].
+    pub fn quality(&self, audio: &ChromaFeatures) -> AlignmentQuality {
+        let notes = &self.timeline.notes;
+        let confidence = self.overall_confidence();
+        let count = notes.len();
+        if count == 0 {
+            return AlignmentQuality {
+                confidence,
+                mean_note_confidence: 0.0,
+                median_note_confidence: 0.0,
+                weak_note_fraction: 1.0,
+                onset_alignment_rate: None,
+                pitch_top3_rate: None,
+                score_span_seconds: 0.0,
+                audio_span_seconds: 0.0,
+            };
+        }
+
+        let mut confidences: Vec<f32> = notes
+            .iter()
+            .map(|note| note.confidence.clamp(0.0, 1.0))
+            .collect();
+        let mean_note_confidence =
+            confidences.iter().map(|value| f64::from(*value)).sum::<f64>() / count as f64;
+        confidences.sort_by(|a, b| a.total_cmp(b));
+        let median_note_confidence = f64::from(confidences[count / 2]);
+        let weak_note_fraction = confidences
+            .iter()
+            .filter(|value| **value < WEAK_NOTE_CONFIDENCE)
+            .count() as f64
+            / count as f64;
+
+        // Chord members share one printed onset; judge the onset by the
+        // earliest mapped note start among them.
+        let attacks = &self.timeline.audio_attack_times;
+        let onset_alignment_rate = if attacks.is_empty() {
+            None
+        } else {
+            let mut sorted: Vec<&AlignedNoteEvent> = notes.iter().collect();
+            sorted.sort_by(|a, b| a.score_start.total_cmp(&b.score_start));
+            let mut starts: Vec<f64> = Vec::new();
+            let mut current_onset: Option<i64> = None;
+            for note in sorted {
+                let onset = (note.score_start * 1e4).round() as i64;
+                if current_onset != Some(onset) {
+                    current_onset = Some(onset);
+                    starts.push(note.audio_start);
+                } else if let Some(last) = starts.last_mut() {
+                    *last = last.min(note.audio_start);
+                }
+            }
+            let hits = starts
+                .iter()
+                .filter(|&&start| {
+                    let index = attacks.partition_point(|&attack| attack < start);
+                    let after = attacks
+                        .get(index)
+                        .is_some_and(|&attack| (attack - start).abs() <= ONSET_HIT_TOLERANCE_S);
+                    let before = index
+                        .checked_sub(1)
+                        .and_then(|previous| attacks.get(previous))
+                        .is_some_and(|&attack| (attack - start).abs() <= ONSET_HIT_TOLERANCE_S);
+                    after || before
+                })
+                .count();
+            Some(hits as f64 / starts.len().max(1) as f64)
+        };
+
+        let pitch_top3_rate = if audio.frames.is_empty() || audio.hop_time <= 0.0 {
+            None
+        } else {
+            let hits = notes
+                .iter()
+                .filter(|note| {
+                    let midpoint = (note.audio_start + note.audio_end) * 0.5;
+                    let frame_index = (midpoint / audio.hop_time).max(0.0).floor() as usize;
+                    let frame = &audio.frames[frame_index.min(audio.frames.len() - 1)];
+                    let pitch_class = usize::from(note.pitch % 12);
+                    let value = frame[pitch_class];
+                    if !(value > 0.0) {
+                        return false;
+                    }
+                    frame.iter().filter(|&&other| other > value).count()
+                        < PITCH_PRESENT_TOP_BINS
+                })
+                .count();
+            Some(hits as f64 / count as f64)
+        };
+
+        let score_start = notes
+            .iter()
+            .map(|note| note.score_start)
+            .fold(f64::INFINITY, f64::min);
+        let score_end = notes
+            .iter()
+            .map(|note| note.score_end)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let audio_start = notes
+            .iter()
+            .map(|note| note.audio_start)
+            .fold(f64::INFINITY, f64::min);
+        let audio_end = notes
+            .iter()
+            .map(|note| note.audio_end)
+            .fold(f64::NEG_INFINITY, f64::max);
+
+        AlignmentQuality {
+            confidence,
+            mean_note_confidence,
+            median_note_confidence,
+            weak_note_fraction,
+            onset_alignment_rate,
+            pitch_top3_rate,
+            score_span_seconds: (score_end - score_start).max(0.0),
+            audio_span_seconds: (audio_end - audio_start).max(0.0),
+        }
+    }
+}
+
+/// Per-note confidence below which a note is weak evidence that its
+/// pitch actually sounded at the mapped instant.
+const WEAK_NOTE_CONFIDENCE: f32 = 0.3;
+/// How far a note start may sit from a detected recording attack and
+/// still count as landing on the strike. Covers refinement jitter and
+/// the attack detector's frame quantization.
+const ONSET_HIT_TOLERANCE_S: f64 = 0.06;
+/// Number of strongest recording chroma bins that count as "present".
+const PITCH_PRESENT_TOP_BINS: usize = 3;
+
+/// A robust second opinion on an alignment. Raw DTW path cost alone
+/// over-rates wrong-piece or excerpt-only alignments on tonal music:
+/// two recordings in the same key share most pitch classes, so a path
+/// can look cheap while placing notes at the wrong instants. These
+/// statistics ask what a listener hears instead:
+///
+/// * Does each individual note sound where it was placed?
+///   ([`Self::median_note_confidence`], [`Self::weak_note_fraction`])
+/// * Do the printed onsets land on the recording's own strikes?
+///   ([`Self::onset_alignment_rate`])
+/// * Is the note's pitch class prominent in the recording when it is
+///   supposed to sound? ([`Self::pitch_top3_rate`])
+///
+/// Matched piano recordings measured ~0.78 median note confidence, ~0.98
+/// onset alignment and ~0.86 top-3 pitch agreement; wrong-piece and
+/// excerpt-compressed alignments measured ~0.30–0.56, ~0.48–0.53 and
+/// ~0.57–0.66 respectively even when the raw DTW confidence passed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlignmentQuality {
+    /// Raw DTW path confidence (`1 - mean_path_cost`).
+    pub confidence: f64,
+    /// Mean of the per-note presence confidences.
+    pub mean_note_confidence: f64,
+    /// Median per-note presence confidence — robust to a few quiet
+    /// notes a performance legitimately omits.
+    pub median_note_confidence: f64,
+    /// Share of notes whose per-note confidence is below 0.3.
+    pub weak_note_fraction: f64,
+    /// Share of distinct score onsets whose aligned start sits within
+    /// 60 ms of a detected recording attack. `None` when the timeline
+    /// carries no attack list.
+    pub onset_alignment_rate: Option<f64>,
+    /// Share of notes whose pitch class is among the recording's three
+    /// strongest chroma bins at the note's aligned midpoint. `None`
+    /// when the features carry no frames.
+    pub pitch_top3_rate: Option<f64>,
+    /// Score seconds spanned by the aligned notes.
+    pub score_span_seconds: f64,
+    /// Audio seconds spanned by the aligned notes.
+    pub audio_span_seconds: f64,
+}
+
+impl AlignmentQuality {
+    /// Plain-language reasons this alignment cannot be trusted to drive
+    /// sheet highlights or falling notes. Empty means it passes the
+    /// reliability guard.
+    pub fn failures(&self) -> Vec<String> {
+        let mut failures = Vec::new();
+        if self.confidence < crate::MIN_RELIABLE_CONFIDENCE {
+            failures.push(format!(
+                "overall confidence {:.2} is below {:.2}",
+                self.confidence,
+                crate::MIN_RELIABLE_CONFIDENCE
+            ));
+        }
+        if self.median_note_confidence < crate::MIN_RELIABLE_MEDIAN_NOTE_CONFIDENCE {
+            failures.push(format!(
+                "median note confidence {:.2} is below {:.2}",
+                self.median_note_confidence, crate::MIN_RELIABLE_MEDIAN_NOTE_CONFIDENCE
+            ));
+        }
+        if let Some(rate) = self.onset_alignment_rate {
+            if rate < crate::MIN_RELIABLE_ONSET_ALIGNMENT {
+                failures.push(format!(
+                    "only {:.0}% of printed onsets land on a recorded attack (need {:.0}%)",
+                    rate * 100.0,
+                    crate::MIN_RELIABLE_ONSET_ALIGNMENT * 100.0
+                ));
+            }
+        }
+        if let Some(rate) = self.pitch_top3_rate {
+            if rate < crate::MIN_RELIABLE_PITCH_TOP3 {
+                failures.push(format!(
+                    "only {:.0}% of notes have their pitch class prominent in the recording (need {:.0}%)",
+                    rate * 100.0,
+                    crate::MIN_RELIABLE_PITCH_TOP3 * 100.0
+                ));
+            }
+        }
+        failures
+    }
+
+    /// One-line metric summary for logs and error messages.
+    pub fn summary(&self) -> String {
+        let mut summary = format!(
+            "confidence {:.2}, median note confidence {:.2}, {:.0}% of notes weak",
+            self.confidence,
+            self.median_note_confidence,
+            self.weak_note_fraction * 100.0
+        );
+        if let Some(rate) = self.onset_alignment_rate {
+            summary.push_str(&format!(
+                ", {:.0}% of printed onsets on recorded attacks",
+                rate * 100.0
+            ));
+        }
+        if let Some(rate) = self.pitch_top3_rate {
+            summary.push_str(&format!(", {:.0}% pitch agreement", rate * 100.0));
+        }
+        summary
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -4340,6 +4572,12 @@ mod tests {
             "only {strong}/{} notes above 0.6 on a matched pair",
             score.len()
         );
+        let quality = result.quality(&chroma);
+        assert!(
+            quality.failures().is_empty(),
+            "matched pair must pass the reliability guard: {}",
+            quality.summary()
+        );
         for aligned in &result.timeline.notes {
             assert!(
                 (aligned.audio_start - STRETCH * aligned.score_start).abs() < 0.06,
@@ -4600,6 +4838,42 @@ mod tests {
             "mismatched melodies must score poorly: cost {:.3}",
             result.mean_path_cost
         );
+        let quality = result.quality(&chroma);
+        assert!(
+            !quality.failures().is_empty(),
+            "mismatched melodies must fail the note-level reliability guard: {}",
+            quality.summary()
+        );
+    }
+
+    #[test]
+    fn reliability_gate_catches_weak_note_onset_and_pitch_evidence() {
+        let good = AlignmentQuality {
+            confidence: 0.78,
+            mean_note_confidence: 0.66,
+            median_note_confidence: 0.78,
+            weak_note_fraction: 0.22,
+            onset_alignment_rate: Some(0.98),
+            pitch_top3_rate: Some(0.86),
+            score_span_seconds: 71.0,
+            audio_span_seconds: 86.0,
+        };
+        assert!(good.failures().is_empty());
+
+        let bad = AlignmentQuality {
+            confidence: 0.53,
+            mean_note_confidence: 0.42,
+            median_note_confidence: 0.30,
+            weak_note_fraction: 0.50,
+            onset_alignment_rate: Some(0.48),
+            pitch_top3_rate: Some(0.57),
+            score_span_seconds: 52.5,
+            audio_span_seconds: 35.3,
+        };
+        let failures = bad.failures();
+        assert!(failures.iter().any(|f| f.contains("median note confidence")));
+        assert!(failures.iter().any(|f| f.contains("printed onsets")));
+        assert!(failures.iter().any(|f| f.contains("pitch class")));
     }
 
     #[test]
