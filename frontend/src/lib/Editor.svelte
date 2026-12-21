@@ -1677,8 +1677,11 @@
   function handlePreviewKeydown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.isComposing) return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    const isSkip = event.key === "ArrowLeft" || event.key === "ArrowRight";
+    const isSpace = event.key === " " || event.code === "Space";
+    if (!isSkip && !isSpace) return;
     if (!bundle || !videoEl || feedbackOpen) return;
+    if (isSpace && event.repeat) return;
     const target = event.target;
     if (target instanceof HTMLElement) {
       if (
@@ -1686,18 +1689,26 @@
         target.tagName === "INPUT" ||
         target.tagName === "TEXTAREA" ||
         target.tagName === "SELECT" ||
+        target.tagName === "BUTTON" ||
+        target.tagName === "A" ||
+        target.tagName === "SUMMARY" ||
         target.closest('[role="dialog"], .modal-backdrop')
       ) {
         return;
       }
     }
     event.preventDefault();
-    skipBy(event.key === "ArrowLeft" ? -SKIP_SECONDS : SKIP_SECONDS);
+    if (isSpace) {
+      togglePlay();
+    } else {
+      skipBy(event.key === "ArrowLeft" ? -SKIP_SECONDS : SKIP_SECONDS);
+    }
   }
 
-  // Arrow keys scrub the live preview like a video player. Bound to the
-  // window only while a bundle and recording video are actually loaded,
-  // and skipped when the user is typing or a modal is open.
+  // Space toggles play/pause and the arrow keys scrub the live preview
+  // like a video player. Bound to the window only while a bundle and
+  // recording video are actually loaded, and skipped when the user is
+  // typing, focused on a control, or a modal is open.
   $effect(() => {
     const active = Boolean(bundle) && Boolean(videoEl);
     if (!active) return;
@@ -3498,7 +3509,10 @@
         </button>
         <button
           class="ghost small skip-button"
-          onclick={() => skipBy(-SKIP_SECONDS)}
+          onclick={(event: MouseEvent) => {
+            skipBy(-SKIP_SECONDS);
+            (event.currentTarget as HTMLButtonElement).blur();
+          }}
           title={`Rewind ${SKIP_SECONDS} seconds (←)`}
           aria-label={`Rewind ${SKIP_SECONDS} seconds`}
         >
@@ -3506,7 +3520,10 @@
         </button>
         <button
           class="ghost small skip-button"
-          onclick={() => skipBy(SKIP_SECONDS)}
+          onclick={(event: MouseEvent) => {
+            skipBy(SKIP_SECONDS);
+            (event.currentTarget as HTMLButtonElement).blur();
+          }}
           title={`Fast-forward ${SKIP_SECONDS} seconds (→)`}
           aria-label={`Fast-forward ${SKIP_SECONDS} seconds`}
         >
@@ -3530,7 +3547,7 @@
           oninput={handleScrub}
           aria-label="Playback position"
         />
-        <span class="muted skip-hint">← / → skip {SKIP_SECONDS} s</span>
+        <span class="muted skip-hint">Space play/pause · ← / → skip {SKIP_SECONDS} s</span>
       </div>
     {/if}
     {#if duration > 0}

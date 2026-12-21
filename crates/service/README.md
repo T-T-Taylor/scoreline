@@ -279,10 +279,16 @@ same coarse chroma/attack costs and the slice is aligned on its own; the
 search may recover a missed opening onset inside the same measure, padded
 boundary notes are trimmed by note-level evidence, and the usual reliability
 guard must still pass. The opening-fallback path only adopts the excerpt when
-it improves the combined reliability score over the whole-score alignment. Passing excerpt previews carry notes/highlights/masks only for
-that excerpt, a strip cropped to the excerpt's measures, a `score_time_offset`
+it improves the combined reliability score over the whole-score alignment.
+System-start header cuts use the vector glyph table to land in the white gap
+after the clefs/key/time — before any first-note accidental or lyric text —
+and a courtesy meter at the end of the previous system suppresses the repeated
+meter at the next system's start. Passing excerpt previews carry notes/highlights/masks only for
+that excerpt, a strip cropped to the excerpt's measures (restoring the
+original printed clef/key/time header in front of an excerpt that opens away
+from the score's first measure), a `score_time_offset`
 in the timeline, and `excerpt: { score_start, score_end, notes }` in the
-bundle (schema version 42+; current bundle version 44). A recording that
+bundle (schema version 42+; current bundle version 45). A recording that
 matches neither the whole score nor any excerpt is rejected exactly as
 before; passing full bundles keep their old shape with `excerpt` absent.
 

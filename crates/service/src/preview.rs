@@ -35,7 +35,7 @@ use scoreline_sheet::{SheetLayer, StripOptions, DEFAULT_BAND, PLAYHEAD_FRACTION}
 /// Bundle schema revision: bumped whenever the bundle's fields change
 /// meaning (new QA fields, geometry semantics) so cached bundles from
 /// an older build are rebuilt instead of served.
-pub const BUNDLE_VERSION: u32 = 44;
+pub const BUNDLE_VERSION: u32 = 45;
 
 /// One aligned note in audio time — everything the falling-notes layout
 /// needs and the sheet view's timing checks use.
@@ -106,7 +106,7 @@ pub struct PreviewAlignmentQa {
 }
 
 /// Where the recording's performance sits on the printed score when it
-/// covers only a contiguous excerpt (schema 42+; bundles are version 44+).
+/// covers only a contiguous excerpt (schema 42+; bundles are version 45+).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewExcerptInfo {
     pub score_start: f64,

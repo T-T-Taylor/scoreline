@@ -1997,6 +1997,7 @@ mod tests {
             ]],
             note_space: vec![Some(10.0)],
             sliced_bands: Vec::new(),
+            band_headers: Vec::new(),
         };
         let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
         let mut highlights = highlights;
@@ -2099,6 +2100,7 @@ mod tests {
             ]],
             note_space: vec![Some(10.0)],
             sliced_bands: Vec::new(),
+            band_headers: Vec::new(),
         };
         let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
         let mut highlights: Vec<Highlight> = Vec::new();
@@ -2171,6 +2173,7 @@ mod tests {
             ]],
             note_space: vec![Some(10.0)],
             sliced_bands: Vec::new(),
+            band_headers: Vec::new(),
         };
         let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
         let mut highlights: Vec<Highlight> = Vec::new();
@@ -2253,6 +2256,7 @@ mod tests {
             ]],
             note_space: vec![Some(10.0)],
             sliced_bands: Vec::new(),
+            band_headers: Vec::new(),
         };
         let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
         let mut highlights = vec![Highlight {
@@ -2351,6 +2355,7 @@ mod tests {
             ]],
             note_space: vec![Some(10.0)],
             sliced_bands: Vec::new(),
+            band_headers: Vec::new(),
         };
         let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
         let mut highlights = vec![Highlight {
@@ -2488,6 +2493,7 @@ mod tests {
             ]],
             note_space: vec![Some(10.0)],
             sliced_bands: Vec::new(),
+            band_headers: Vec::new(),
         };
         let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
         let mut highlights = vec![Highlight {

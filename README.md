@@ -160,7 +160,11 @@ and a resumption partway through the score — the pipeline locates that span,
 aligns it on its own, crops the sheet strip to the excerpt's measures, and
 shows only the excerpt's notes (the bundle carries
 `excerpt: { score_start, score_end, notes }`); a recording that matches neither
-the whole score nor an excerpt is still rejected.
+the whole score nor an excerpt is still rejected. The cropped excerpt keeps the
+original printed clef/key/time header in front of its first visible measure,
+and system-start header cuts never slice lyrics or a first note's accidental.
+In the live preview, **Space** toggles play/pause and **← / →** skip 5 seconds
+(the transport also has −5 s / +5 s buttons).
 
 ## Trying rendering
 

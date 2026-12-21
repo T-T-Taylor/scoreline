@@ -242,6 +242,27 @@ pub struct SheetStrip {
     /// defect — surfaced in the bundle's QA so a build that mangles
     /// its own paper says so.
     pub sliced_bands: Vec<SlicedBand>,
+    /// Per band (in placement order): the original system header kept
+    /// for excerpt crops. `None` only for a band with no printable
+    /// header (e.g. synthetic fixtures without measure boxes).
+    pub band_headers: Vec<Option<BandHeader>>,
+}
+
+/// One band's original printed system header — the system-start barline,
+/// clefs, key signature and any time signature printed at that system —
+/// kept at the strip's band scale. A full strip drops repeated headers on
+/// bands after the first so the music reads as one continuous system;
+/// [`SheetStrip::crop_to_measures`] restores the right header in front of
+/// an excerpt that opens away from the strip's original start.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BandHeader {
+    /// RGBA8 pixels, `width × strip.height × 4`, opaque.
+    pub rgba: Vec<u8>,
+    /// Header width in strip pixels.
+    pub width: u32,
+    /// True when the full strip cut this header off the band (a meter
+    /// change may have kept only its time signature).
+    pub cut: bool,
 }
 
 /// One band whose left edge carries sliced ink.
@@ -294,14 +315,17 @@ pub struct ProbeSnap {
 
 impl SheetStrip {
     /// Crops the strip horizontally to just the measures whose global ids
-    /// appear in `measure_ids` (a contiguous played excerpt). The crop
-    /// starts at the previous measure's right edge — which keeps the
-    /// next system's clef/key header when the excerpt opens a system —
-    /// and ends at the last kept measure's right edge (or the strip's
-    /// trailing margin when the excerpt reaches the end). All x
-    /// coordinates (measure boxes/runs, note spots, heads, ink objects)
-    /// shift into the new origin. Returns `false` when no requested
-    /// measure has a box on the strip, leaving the strip unchanged.
+    /// appear in `measure_ids` (a contiguous played excerpt). When the
+    /// excerpt opens away from the very start of the score (mid-system or
+    /// on a band whose repeated header was cut), the band's original
+    /// printed header — clefs, key signature and its time signature — is
+    /// restored in front of the first kept measure so the excerpt still
+    /// reads as a complete piece of notation. The crop ends at the last
+    /// kept measure's right edge (or the strip's trailing margin when the
+    /// excerpt reaches the end). All x coordinates (measure boxes/runs,
+    /// note spots, heads, ink objects) shift into the new origin. Returns
+    /// `false` when no requested measure has a box on the strip, leaving
+    /// the strip unchanged.
     pub fn crop_to_measures(&mut self, measure_ids: &[u32]) -> bool {
         if measure_ids.is_empty() || self.width == 0 || self.height == 0 {
             return false;
@@ -322,7 +346,28 @@ impl SheetStrip {
             return false;
         };
         let first_box = self.measures[first_index];
-        let left = if first_index == 0 {
+        let first_band_measure = self
+            .measures
+            .iter()
+            .find(|measure| measure.band == first_box.band)
+            .map(|measure| measure.measure);
+        let opens_band = first_band_measure == Some(first_box.measure);
+        let header = self
+            .band_headers
+            .get(first_box.band)
+            .and_then(|header| header.as_ref());
+        // The full strip already carries the header of its opening band
+        // (and of titled movement starts). Any other opening needs the
+        // header restored: an excerpt that starts mid-system lost it with
+        // the omitted earlier measures, and a cut band starts after its
+        // clefs (only a changed meter glyph may remain).
+        let restore_header = header.filter(|header| !(opens_band && !header.cut));
+        let left = if restore_header.is_some() {
+            // Start the music at the first kept measure's own edge; the
+            // restored header ends exactly there, so a meter glyph kept
+            // on a cut band is not repeated twice.
+            first_box.x0.max(0.0)
+        } else if first_index == 0 {
             0.0
         } else {
             self.measures[first_index - 1].x1.min(first_box.x0).max(0.0)
@@ -345,23 +390,36 @@ impl SheetStrip {
         if right_px <= left_px || right_px > self.width {
             return false;
         }
-        let shift_x = left_px as f32;
-        let shift_px = left_px as i32;
-        let new_width = right_px - left_px;
+        // Restored headers get the same outer paper margin the full
+        // strip starts with, then the original header pixels.
+        let header_margin = MARGIN * 2;
+        let header_cols = restore_header.map_or(0, |header| header_margin + header.width);
+        let shift_x = left_px as f32 - header_cols as f32;
+        let shift_px = left_px as i32 - header_cols as i32;
+        let new_width = header_cols + (right_px - left_px);
 
-        // Crop the RGBA canvas row by row.
+        // Crop the RGBA canvas row by row, prepending the restored
+        // header (over opaque white paper) when there is one.
         let old_stride = self.width as usize * 4;
         let new_stride = new_width as usize * 4;
         let column_offset = left_px as usize * 4;
-        let mut rgba = vec![0_u8; new_stride * self.height as usize];
+        let kept_stride = (right_px - left_px) as usize * 4;
+        let mut rgba = vec![255_u8; new_stride * self.height as usize];
         for row in 0..self.height as usize {
             let source = row * old_stride + column_offset;
-            let target = row * new_stride;
-            rgba[target..target + new_stride]
-                .copy_from_slice(&self.rgba[source..source + new_stride]);
+            let target = row * new_stride + header_cols as usize * 4;
+            rgba[target..target + kept_stride]
+                .copy_from_slice(&self.rgba[source..source + kept_stride]);
+            if let Some(header) = restore_header {
+                let header_stride = header.width as usize * 4;
+                let header_row = &header.rgba[row * header_stride..(row + 1) * header_stride];
+                let header_target = row * new_stride + header_margin as usize * 4;
+                rgba[header_target..header_target + header_stride].copy_from_slice(header_row);
+            }
         }
         self.rgba = rgba;
         self.width = new_width;
+        self.band_headers.clear();
 
         self.measures
             .retain(|measure| keep.contains(&measure.measure));
@@ -473,21 +531,283 @@ impl Placement {
     }
 }
 
-/// Adds the noteheads a vector PDF already knows about.
-///
-/// The raster detector is good but not perfect: a half note on a
-/// ledger line below the staff, or a head fused with a dynamic's
-/// letter, can be missed. A Finale/Sibelius/Dorico PDF prints each
-/// notehead as a positioned glyph, so the band can ask the page where
-/// its heads are instead of guessing from pixels. Each glyph is gated
-/// by notehead geometry (a head is ~1.3 × 0.6 staff spaces, wider
-/// than tall) and by the same ink-shape test completion uses, so
-/// rests, accidentals, clefs, and text never become heads.
-///
-/// Existing detected heads win when a glyph lands on one: the
-/// detector's ink window is already correct, and adding a duplicate
-/// would let the matcher pair two notes to one printed head. The
-/// glyph path supplies exactly the heads the detector missed.
+/// Geometry of the printed system header, read from the vector glyph
+/// table: the clefs, any key signature, and a time signature when one
+/// is printed at this system. Used to place the repeated-header cut in
+/// the white gap after the header, before any first-measure ink — a
+/// first note's accidental and the lyric line under it both start
+/// left of the notehead, so cutting near the notehead would slice them.
+#[derive(Debug, Clone, Copy)]
+struct GlyphHeaderInfo {
+    /// Right edge of the clefs and key signature — the part every
+    /// repeated-header cut must remove.
+    dropped_right: f32,
+    /// Right edge of the full header including a printed time signature.
+    full_right: f32,
+    /// Left edge of the printed time signature, which a repeated-header
+    /// cut leaves behind on the strip (meters only print where they change).
+    time_signature_left: Option<f32>,
+}
+
+fn is_accidental_glyph(glyph: &scoreline_pdf_input::pdf::PageGlyph) -> bool {
+    matches!(glyph.symbol, '#' | 'b' | 'n' | '♯' | '♭' | '♮')
+}
+
+/// Finds time-signature clusters on the top staff inside `x_min..x_max`:
+/// one or more narrow glyphs sharing an x column whose combined height
+/// fills most of the staff (two stacked digits, or one tall glyph in
+/// some fonts). Returns `(left, right)` pairs in left-to-right order.
+fn time_signature_clusters(
+    glyphs: &[scoreline_pdf_input::pdf::PageGlyph],
+    system: &System,
+    x_min: f32,
+    x_max: f32,
+) -> Vec<(f32, f32)> {
+    let Some(staff) = system.staves.first() else {
+        return Vec::new();
+    };
+    let space = staff.space;
+    let top = staff.lines[0];
+    let top_bottom = staff.lines[4];
+    let bottom = system.staves.last().map_or(top_bottom, |s| s.lines[4]);
+    let mut candidates: Vec<&scoreline_pdf_input::pdf::PageGlyph> = glyphs
+        .iter()
+        .filter(|glyph| {
+            glyph.y >= top
+                && glyph.y <= bottom
+                && glyph.left >= x_min
+                && glyph.left < x_max
+                && glyph.y >= top
+                && glyph.y <= top_bottom
+                && (glyph.right - glyph.left) <= 1.9 * space
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        a.left
+            .partial_cmp(&b.left)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut clusters = Vec::new();
+    let mut index = 0_usize;
+    while index < candidates.len() {
+        let mut left = candidates[index].left;
+        let mut right = candidates[index].right;
+        let mut top_y = candidates[index].top;
+        let mut bottom_y = candidates[index].bottom;
+        let mut next = index + 1;
+        while next < candidates.len() && candidates[next].left <= right + 0.25 * space {
+            let glyph = candidates[next];
+            left = left.min(glyph.left);
+            right = right.max(glyph.right);
+            top_y = top_y.min(glyph.top);
+            bottom_y = bottom_y.max(glyph.bottom);
+            next += 1;
+        }
+        if right - left <= 1.9 * space
+            && bottom_y - top_y >= 2.8 * space
+            && top_y >= top - 0.5 * space
+            && bottom_y <= top_bottom + 0.5 * space
+        {
+            clusters.push((left, right));
+        }
+        index = next;
+    }
+    clusters
+}
+
+/// Whether a system prints a cautionary time signature at its trailing
+/// edge (the meter printed at the end of the last measure before a
+/// system break often repeats at the next system's start; keeping both
+/// would print the meter twice at the seam).
+fn system_has_trailing_time_signature(
+    glyphs: &[scoreline_pdf_input::pdf::PageGlyph],
+    system: &System,
+) -> bool {
+    let Some(space) = system.staves.first().map(|s| s.space) else {
+        return false;
+    };
+    let Some(&(_, right)) = system.measure_boxes().last() else {
+        return false;
+    };
+    let left_limit = right - 8.0 * space;
+    // A courtesy meter may print just inside the last measure or in the
+    // margin after its closing barline; scan past the barline to catch it.
+    let clusters = time_signature_clusters(glyphs, system, left_limit, right + 6.0 * space);
+    !clusters.is_empty()
+}
+
+fn glyph_header_info(
+    glyphs: &[scoreline_pdf_input::pdf::PageGlyph],
+    system: &System,
+) -> Option<GlyphHeaderInfo> {
+    let space = system.staves.first()?.space;
+    let top = system.staves.first()?.lines[0];
+    let bottom = system.staves.last()?.lines[4];
+    let measure_right = system
+        .measure_boxes()
+        .first()
+        .map(|&(_, right)| right)
+        .unwrap_or(f32::INFINITY);
+    let in_system = |glyph: &&scoreline_pdf_input::pdf::PageGlyph| {
+        glyph.y >= top && glyph.y <= bottom && glyph.left < measure_right
+    };
+
+    // Clefs are the wide, tall glyphs at the system's left edge. Both
+    // staves print one at the same x; a notehead, accidental, digit or
+    // rest is never both wide and tall enough to pass.
+    let clef_candidates: Vec<&scoreline_pdf_input::pdf::PageGlyph> = glyphs
+        .iter()
+        .filter(in_system)
+        .filter(|glyph| {
+            let width = (glyph.right - glyph.left).max(0.0);
+            let height = (glyph.bottom - glyph.top).max(0.0);
+            width >= 1.8 * space && height >= 2.8 * space
+        })
+        .collect();
+    let clef_left = clef_candidates
+        .iter()
+        .map(|glyph| glyph.left)
+        .fold(f32::INFINITY, f32::min);
+    if !clef_left.is_finite() {
+        return None;
+    }
+    let clef_right = clef_candidates
+        .iter()
+        .filter(|glyph| glyph.left <= clef_left + 1.0 * space)
+        .map(|glyph| glyph.right)
+        .fold(0.0_f32, f32::max);
+
+    // First printed notehead to the right of the clefs (leftmost of its
+    // chord). The header can never reach it, and an accidental sitting
+    // right beside it belongs to the note, not to a key signature.
+    let head_left = glyphs
+        .iter()
+        .filter(in_system)
+        .filter(|glyph| glyph.left >= clef_right - 0.5)
+        .filter(|glyph| {
+            let width = (glyph.right - glyph.left).max(0.0);
+            let height = (glyph.bottom - glyph.top).max(0.0);
+            (0.9..=1.8).contains(&(width / space))
+                && (0.6..=1.35).contains(&(height / space))
+                && width >= height * 0.95
+        })
+        .map(|glyph| glyph.left)
+        .fold(f32::INFINITY, f32::min);
+    if !head_left.is_finite() {
+        return None;
+    }
+
+    // A printed time signature is a narrow stack of tall digits on the
+    // top staff (two glyphs, or one tall glyph in some fonts) whose
+    // combined height fills most of the staff.
+    let time_signature = time_signature_clusters(glyphs, system, clef_right - 0.5, head_left)
+        .into_iter()
+        .next();
+
+    // Key-signature accidentals sit after the clefs (and before any
+    // printed time signature) but are not attached to the first chord:
+    // a first-note accidental hugs the notehead, a key accidental is
+    // separated from it by the usual notation gap.
+    let mut key_right = clef_right;
+    for glyph in glyphs.iter().filter(in_system) {
+        if glyph.left < clef_right - 0.5 || !is_accidental_glyph(glyph) {
+            continue;
+        }
+        let width = glyph.right - glyph.left;
+        let height = glyph.bottom - glyph.top;
+        if width > 1.5 * space || height < 1.2 * space || height > 3.4 * space {
+            continue;
+        }
+        if let Some((ts_left, _)) = time_signature {
+            if glyph.left >= ts_left {
+                continue;
+            }
+        }
+        if glyph.right > head_left - 1.0 * space {
+            continue;
+        }
+        key_right = key_right.max(glyph.right);
+    }
+    let full_right = time_signature
+        .map(|(_, right)| right.max(key_right))
+        .unwrap_or(key_right);
+    Some(GlyphHeaderInfo {
+        dropped_right: key_right,
+        full_right,
+        time_signature_left: time_signature.map(|(left, _)| left),
+    })
+}
+
+/// Leftmost page column at/after `from_x` carrying non-staff-line ink in
+/// the system zone (page pixels). Staff-line rows are ignored so the
+/// scan sees the next real glyph — an accidental, note, rest, or lyric.
+fn first_non_staff_ink(
+    image: &PageImage,
+    system: &System,
+    zone_top: f32,
+    zone_bottom: f32,
+    from_x: f32,
+    to_x: f32,
+) -> Option<f32> {
+    let width = image.width as usize;
+    let top = (zone_top.round().max(0.0) as usize).min(image.height as usize - 1);
+    let bottom = (zone_bottom.round() as usize).clamp(top + 1, image.height as usize);
+    let mut is_line_row = vec![false; bottom - top];
+    for staff in &system.staves {
+        for line in &staff.lines {
+            let row = line.round() as i64 - top as i64;
+            for offset in -1..=1 {
+                let row = row + offset;
+                if row >= 0 && (row as usize) < is_line_row.len() {
+                    is_line_row[row as usize] = true;
+                }
+            }
+        }
+    }
+    let x0 = (from_x.round().max(0.0) as usize).min(width);
+    let x1 = (to_x.ceil().max(0.0) as usize).min(width);
+    for x in x0..x1 {
+        for y in top..bottom {
+            if is_line_row[y - top] {
+                continue;
+            }
+            let index = (y * width + x) * 4;
+            let mean = (u32::from(image.rgba[index])
+                + u32::from(image.rgba[index + 1])
+                + u32::from(image.rgba[index + 2]))
+                / 3;
+            if mean < 250 {
+                return Some(x as f32);
+            }
+        }
+    }
+    None
+}
+
+/// A header cut in the middle of the white gap after `from_right`,
+/// before whatever prints next (accidental, lyric, note, rest). Falls
+/// back just past the header when nothing else inks before `limit_x`.
+fn safe_gap_after(
+    image: &PageImage,
+    system: &System,
+    zone_top: f32,
+    zone_bottom: f32,
+    from_right: f32,
+    limit_x: f32,
+) -> f32 {
+    let lo = from_right.ceil().max(0.0);
+    let limit = limit_x.max(lo);
+    let Some(next) = first_non_staff_ink(image, system, zone_top, zone_bottom, lo, limit) else {
+        return (lo + 1.0).min(limit);
+    };
+    let hi = next.floor();
+    if hi > lo {
+        ((lo + hi) * 0.5).floor().clamp(lo, hi)
+    } else {
+        lo.min(limit)
+    }
+}
+
 /// The glyph-informed header cut for born-digital scores: the header
 /// ends just before the system's first notehead-shaped glyph. Clefs
 /// and key accidentals shape far from the gate below (clefs are much
@@ -529,6 +849,21 @@ fn glyph_header_cut(
     Some(((first_head.left - 0.6 * space).max(0.0), header_right))
 }
 
+/// Adds the noteheads a vector PDF already knows about.
+///
+/// The raster detector is good but not perfect: a half note on a
+/// ledger line below the staff, or a head fused with a dynamic's
+/// letter, can be missed. A Finale/Sibelius/Dorico PDF prints each
+/// notehead as a positioned glyph, so the band can ask the page where
+/// its heads are instead of guessing from pixels. Each glyph is gated
+/// by notehead geometry (a head is ~1.3 × 0.6 staff spaces, wider
+/// than tall) and by the same ink-shape test completion uses, so
+/// rests, accidentals, clefs, and text never become heads.
+///
+/// Existing detected heads win when a glyph lands on one: the
+/// detector's ink window is already correct, and adding a duplicate
+/// would let the matcher pair two notes to one printed head. The
+/// glyph path supplies exactly the heads the detector missed.
 fn add_glyph_heads(
     objects: &[ink::InkObject],
     heads: &mut Vec<Head>,
@@ -852,8 +1187,14 @@ pub fn build_strip_with(
     let mut cut_glyph_flags: Vec<bool> = Vec::new();
     // Per band: ink sliced at the band's left crop edge (see SlicedBand).
     let mut sliced: Vec<SlicedBand> = Vec::new();
+    // Per band: the original printed system header, kept for excerpt crops.
+    let mut band_headers: Vec<Option<BandHeader>> = Vec::new();
     let mut total_width = MARGIN * 2;
     let mut band_index = 0_usize;
+    // Whether the previous band's final measure prints a cautionary
+    // time signature (so a matching meter at this system's start must
+    // not be kept a second time).
+    let mut previous_trailing_meter = false;
     // Right padding (white paper) of the previous band. The next band
     // starts on top of it so systems share one continuous staff line
     // instead of restarting after a paper margin.
@@ -903,7 +1244,8 @@ pub fn build_strip_with(
             // must not stretch the band.
             let (ink_left, ink_right) =
                 band_ink_extent(image, zone_top.max(y0 as f32), zone_bottom.min(y1 as f32));
-            let mut crop_left = (ink_left - pad).max(0.0);
+            let header_left_page = (ink_left - pad).max(0.0);
+            let mut crop_left = header_left_page;
             let mut header_cut_applied = false;
             // True when the cut came from the glyph table — the first
             // box's inset (build-measures pass) reuses the crop in that
@@ -914,6 +1256,12 @@ pub fn build_strip_with(
             // starts as a movement, not as a spliced continuation.
             // Every other band after the first still drops the repeat.
             let movement_start = system_index == 0 && score.pages[page].title.is_some();
+            let header_limit = system
+                .measure_boxes()
+                .first()
+                .map(|&(_, right)| right)
+                .unwrap_or(ink_right);
+            let glyph_header_info = glyph_header_info(&score.pages[page].glyphs, system);
             if band_index > 0 && !movement_start {
                 // Drop the repeated clef/key header — mid-gap past it,
                 // or at its meter glyph when one is printed there.
@@ -921,24 +1269,56 @@ pub fn build_strip_with(
                 let raster_cut = boxes
                     .first()
                     .and_then(|&(left, right)| header_cut(image, system, left, right));
-                let glyph_header = glyph_header_cut(&score.pages[page].glyphs, system);
-                let glyph_cut = glyph_header.map(|(cut, _)| cut);
-                let glyph_header_right = glyph_header.map(|(_, right)| right);
-                // Tight engraving chains the header straight into the
-                // first note (gaps under the walk's threshold), so the
-                // raster cut can land on or past the first notehead —
-                // a system opening on a ledger-line note even reads its
-                // stem as a time signature (tall and narrow, while the
-                // head hides below the top-staff profile the re-walk
-                // scans) and the crop slices the note in half. The
-                // glyph table knows where the first printed head
-                // starts; any raster cut that reaches it is rejected.
-                let cut = match (raster_cut, glyph_cut) {
-                    (Some(raster), Some(glyph)) if raster > glyph => Some(glyph),
-                    (Some(raster), _) => Some(raster),
-                    (None, glyph) => glyph,
+                let legacy_glyph_header = glyph_header_cut(&score.pages[page].glyphs, system);
+                let legacy_glyph_cut = legacy_glyph_header.map(|(cut, _)| cut);
+                let legacy_glyph_right = legacy_glyph_header.map(|(_, right)| right);
+                // With the vector glyph table, locate the header itself
+                // (clefs, key signature, and any printed time signature)
+                // and cut in the white gap before the first measure's
+                // ink. This keeps first-note accidentals and lyrics —
+                // both of which print left of the notehead — whole.
+                let glyph_cut = if let Some(info) = glyph_header_info {
+                    Some(match info.time_signature_left {
+                        Some(ts_left) if !previous_trailing_meter => ts_left,
+                        Some(_) => safe_gap_after(
+                            image,
+                            system,
+                            zone_top,
+                            zone_bottom,
+                            info.full_right,
+                            header_limit,
+                        ),
+                        None => safe_gap_after(
+                            image,
+                            system,
+                            zone_top,
+                            zone_bottom,
+                            info.dropped_right,
+                            header_limit,
+                        ),
+                    })
+                } else {
+                    legacy_glyph_cut
                 };
-                cut_from_glyphs = matches!(&cut, Some(c) if Some(*c) == glyph_cut);
+                let glyph_header_right = if let Some(info) = glyph_header_info {
+                    Some(info.dropped_right)
+                } else {
+                    legacy_glyph_right
+                };
+                // Without the glyph table, raster header cutting can
+                // land past the first notehead when engraving is tight;
+                // the glyph fallback's first-head bound caps it.
+                let cut = if glyph_header_info.is_some() {
+                    glyph_cut
+                } else {
+                    match (raster_cut, glyph_cut) {
+                        (Some(raster), Some(glyph)) if raster > glyph => Some(glyph),
+                        (Some(raster), _) => Some(raster),
+                        (None, glyph) => glyph,
+                    }
+                };
+                cut_from_glyphs = glyph_header_info.is_some()
+                    || matches!(&cut, Some(c) if Some(*c) == legacy_glyph_cut);
                 if let Some(cut) = cut {
                     // The cut must land on whitespace: tight engraving
                     // chains accidentals and ledger lines into the
@@ -955,8 +1335,8 @@ pub fn build_strip_with(
                         cut,
                     );
                     // Snapping left keeps the glyph it landed on whole,
-                    // but it must never walk back across the clef/key/
-                    // time header we set out to drop: in a tight layout
+                    // but it must never walk back across the clef/key
+                    // header we set out to drop: in a tight layout
                     // (lyrics printed right against the clef) the gap
                     // walk can land on the header's left edge and put the
                     // clef back on the strip. Clamp it just past the
@@ -982,7 +1362,7 @@ pub fn build_strip_with(
                 }
                 if std::env::var("SCORELINE_STRIP_DEBUG_DIR").is_ok() {
                     eprintln!(
-                        "band {band_index} header-cut probe: boxes0 {:?} raster {raster_cut:?} glyph {glyph_cut:?} chosen {cut:?} from_glyphs {cut_from_glyphs} ink_left {ink_left:.1} barlines {:?}",
+                        "band {band_index} header-cut probe: boxes0 {:?} raster {raster_cut:?} glyph {glyph_cut:?} legacy_glyph {legacy_glyph_cut:?} chosen {cut:?} from_glyphs {cut_from_glyphs} ink_left {ink_left:.1} barlines {:?}",
                         boxes.first(),
                         system.barlines.iter().take(3).collect::<Vec<_>>(),
                     );
@@ -990,6 +1370,71 @@ pub fn build_strip_with(
             }
             header_cuts.push(header_cut_applied);
             cut_glyph_flags.push(cut_from_glyphs);
+            // Snapshot the band's original header before anything else:
+            // from the ink pad through the end of the printed header
+            // (clefs/key/time), in the white gap before the first
+            // measure's ink so no lyric or accidental is ever copied
+            // into the header sprite.
+            let glyph_header_end = glyph_header_info.map(|info| {
+                safe_gap_after(
+                    image,
+                    system,
+                    zone_top,
+                    zone_bottom,
+                    info.full_right,
+                    header_limit,
+                )
+            });
+            let header_sprite =
+                system
+                    .measure_boxes()
+                    .into_iter()
+                    .next()
+                    .and_then(|(raw_left, raw_right)| {
+                        let header_end_page = glyph_header_end.unwrap_or_else(|| {
+                            if cut_from_glyphs {
+                                crop_left
+                            } else {
+                                lead_in_end(image, system, raw_left, raw_right)
+                            }
+                        });
+                        let x0 = header_left_page.round().clamp(0.0, image.width as f32) as u32;
+                        let x1 = header_end_page.round().clamp(0.0, image.width as f32) as u32;
+                        if x1 <= x0 {
+                            return None;
+                        }
+                        let slice = band_slice_cols(image, y0, y1 - y0, x0, x1 - x0);
+                        let width = ((slice.width() as f32 * sx).round() as u32).max(1);
+                        let resized = imageops::resize(
+                            &slice,
+                            width,
+                            band_height,
+                            imageops::FilterType::Triangle,
+                        );
+                        let mut rows = resized.into_raw();
+                        let keep_from =
+                            ((zone_top - y0 as f32) * sy).clamp(0.0, band_height as f32);
+                        let keep_to =
+                            ((zone_bottom - y0 as f32) * sy).clamp(keep_from, band_height as f32);
+                        let span = width as usize * 4;
+                        let top = keep_from.round() as u32;
+                        let bottom = keep_to.round() as u32;
+                        for row in 0..band_height {
+                            if row < top || row >= bottom {
+                                let base = row as usize * span;
+                                rows[base..base + span].fill(255);
+                            }
+                        }
+                        for pixel in rows.chunks_exact_mut(4) {
+                            pixel[3] = 255;
+                        }
+                        Some(BandHeader {
+                            rgba: rows,
+                            width,
+                            cut: header_cut_applied,
+                        })
+                    });
+            band_headers.push(header_sprite);
             let crop_right = (ink_right + pad)
                 .min(image.width as f32 - 1.0)
                 .max(crop_left + 1.0);
@@ -1208,6 +1653,8 @@ pub fn build_strip_with(
             total_width = x_offset + scaled_width;
             previous_right_pad = right_pad;
             bands.push(resized);
+            previous_trailing_meter =
+                system_has_trailing_time_signature(&score.pages[page].glyphs, system);
             band_index += 1;
         }
     }
@@ -2688,6 +3135,7 @@ pub fn build_strip_with(
             .map(|place| place.map(|(_, _, space)| space))
             .collect(),
         sliced_bands: sliced,
+        band_headers,
     })
 }
 
@@ -6736,5 +7184,244 @@ mod tests {
             split_two_humps(&digit, space).is_none(),
             "a 0.6-space lower sliver must not pass as a second head"
         );
+    }
+    fn test_glyph(left: f32, top: f32, right: f32, bottom: f32, symbol: char) -> PageGlyph {
+        PageGlyph {
+            x: (left + right) * 0.5,
+            y: (top + bottom) * 0.5,
+            left,
+            top,
+            right,
+            bottom,
+            font: "AAAAAB+Maestro".into(),
+            symbol,
+        }
+    }
+
+    #[test]
+    fn glyph_header_info_keeps_the_first_notes_accidental_with_the_music() {
+        let system = System {
+            staves: vec![crate::detect::Staff {
+                lines: [100.0, 110.0, 120.0, 130.0, 140.0],
+                space: 10.0,
+            }],
+            barlines: vec![20.0, 400.0],
+            band_top: 50.0,
+            band_bottom: 190.0,
+            staff_height: 40.0,
+        };
+        let glyphs = vec![
+            // Treble clef, wide and tall at the left edge.
+            test_glyph(30.0, 75.0, 56.0, 165.0, '&'),
+            // Time signature 4/4, stacked narrow digits at one x column.
+            test_glyph(65.0, 98.0, 82.0, 119.0, '4'),
+            test_glyph(65.0, 120.0, 82.0, 141.0, '4'),
+            // The first chord's sharp sits right beside the notehead.
+            test_glyph(105.0, 112.0, 115.0, 134.0, '#'),
+            test_glyph(118.0, 115.0, 132.0, 125.0, 'œ'),
+        ];
+        let info = glyph_header_info(&glyphs, &system).expect("header located");
+        assert!(
+            (info.dropped_right - 56.0).abs() < 0.01,
+            "clef/key right only: {}",
+            info.dropped_right
+        );
+        assert!(
+            (info.full_right - 82.0).abs() < 0.01,
+            "time signature kept in the full header: {}",
+            info.full_right
+        );
+        assert!(
+            (info.time_signature_left.unwrap() - 65.0).abs() < 0.01,
+            "time signature left edge: {:?}",
+            info.time_signature_left
+        );
+    }
+
+    #[test]
+    fn system_has_trailing_time_signature_finds_a_courtesy_meter() {
+        let system = System {
+            staves: vec![crate::detect::Staff {
+                lines: [100.0, 110.0, 120.0, 130.0, 140.0],
+                space: 10.0,
+            }],
+            barlines: vec![20.0, 400.0],
+            band_top: 50.0,
+            band_bottom: 190.0,
+            staff_height: 40.0,
+        };
+        // A courtesy meter printed after the last barline (outside the
+        // measure box), as engravers do at a system break.
+        let glyphs = vec![
+            test_glyph(408.0, 98.0, 424.0, 119.0, '3'),
+            test_glyph(408.0, 120.0, 424.0, 141.0, '4'),
+        ];
+        assert!(system_has_trailing_time_signature(&glyphs, &system));
+    }
+
+    #[test]
+    fn glyph_header_cut_never_slices_lyrics_or_the_first_accidental() {
+        // Second system opens with a clef, then a lyric syllable and the
+        // first chord's accidental start left of the notehead. The cut
+        // must land in the white gap after the clef, before both.
+        let mut canvas = two_system_canvas();
+        // Clef ink (cols 23..37), as in the other stitching fixtures.
+        fill_ellipse(&mut canvas, 30.0, 270.0, 7.0, 16.0);
+        // First-note accidental ink (page cols 90..96, rows 256..272).
+        for x in 90..=96 {
+            for y in 256..=272 {
+                canvas.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+            }
+        }
+        // Lyric text ink under the staff (page cols 80..86, rows 300..312).
+        for x in 80..=86 {
+            for y in 300..=312 {
+                canvas.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+            }
+        }
+        fill_ellipse(&mut canvas, 106.0, 50.0, 6.0, 4.0);
+        fill_ellipse(&mut canvas, 106.0, 290.0, 6.0, 4.0);
+        let mut score = score_with_page(
+            canvas_page(canvas),
+            vec![meta(0, 0.0, 4.0, 0), meta(2, 1.8614, 4.0, 0)],
+            4,
+        );
+        score.pages[0].glyphs = vec![
+            test_glyph(21.0, 242.0, 39.0, 294.0, '&'),
+            test_glyph(88.0, 256.0, 96.0, 272.0, '#'),
+            test_glyph(100.0, 280.0, 116.0, 294.0, 'œ'),
+        ];
+        let strip = build_fixed(&score);
+        let band1_offset = strip
+            .measures
+            .iter()
+            .find(|box_| box_.measure == 2)
+            .expect("band 1 measure box")
+            .x0;
+        let cut1 = strip.notes[1].as_ref().expect("band 1 note placed");
+        assert_eq!(cut1.origin, NoteSpotOrigin::HeadInk);
+        let sx = scale_of(&strip, 106.0);
+        let cut_page = 106.0 - (cut1.x - band1_offset) / sx;
+        assert!(
+            cut_page > 39.0 && cut_page < 80.0,
+            "cut lands after the clef and before lyric/accidental: {cut_page}"
+        );
+        // The lyric ink survived the crop: dark pixels exist in the band
+        // where page column 83 maps.
+        let lyric_x = (band1_offset + (83.0 - cut_page) * sx).round() as i64;
+        let mut lyric_found = false;
+        for x in (lyric_x - 3)..=(lyric_x + 3) {
+            if x < 0 || x as u32 >= strip.width {
+                continue;
+            }
+            if (0..strip.height).any(|y| {
+                let index = (y as usize * strip.width as usize + x as usize) * 4;
+                strip.rgba[index] < 100
+            }) {
+                lyric_found = true;
+                break;
+            }
+        }
+        assert!(lyric_found, "lyric text must stay in the cropped band");
+        let accidental_x = (band1_offset + (93.0 - cut_page) * sx).round() as i64;
+        let accidental_found = ((accidental_x - 3)..=(accidental_x + 3)).any(|x| {
+            x >= 0
+                && (x as u32) < strip.width
+                && (0..strip.height).any(|y| {
+                    let index = (y as usize * strip.width as usize + x as usize) * 4;
+                    strip.rgba[index] < 100
+                })
+        });
+        assert!(
+            accidental_found,
+            "first chord accidental stays with the music"
+        );
+    }
+
+    #[test]
+    fn crop_to_measures_restores_the_opening_header() {
+        let width = 220_u32;
+        let height = 20_u32;
+        let mut rgba = vec![255_u8; width as usize * height as usize * 4];
+        // Distinct ink in the old measure 0 and the kept measure 1.
+        for (x, _) in [(60_u32, 5_usize), (150, 5)] {
+            let index = (5 * width as usize + x as usize) * 4;
+            rgba[index] = 0;
+            rgba[index + 1] = 0;
+            rgba[index + 2] = 0;
+        }
+        let mut header_rgba = vec![255_u8; 30 * height as usize * 4];
+        let header_pixel = (5 * 30 + 5) * 4;
+        header_rgba[header_pixel] = 0;
+        header_rgba[header_pixel + 1] = 0;
+        header_rgba[header_pixel + 2] = 0;
+        let mut strip = SheetStrip {
+            rgba,
+            width,
+            height,
+            measures: vec![
+                MeasureBox {
+                    measure: 0,
+                    x0: 20.0,
+                    x1: 100.0,
+                    score_start: 0.0,
+                    score_end: 4.0,
+                    band: 0,
+                },
+                MeasureBox {
+                    measure: 1,
+                    x0: 100.0,
+                    x1: 200.0,
+                    score_start: 4.0,
+                    score_end: 8.0,
+                    band: 0,
+                },
+            ],
+            measure_runs: Vec::new(),
+            notes: Vec::new(),
+            skipped_notes: 0,
+            ink_snapped: 0,
+            inkless_notes: 0,
+            heads_matched: 0,
+            chord_completed: 0,
+            self_proved: 0,
+            rescued: 0,
+            unmatched_heads: 0,
+            rejected_cores: Vec::new(),
+            objects: Vec::new(),
+            heads: Vec::new(),
+            staff_rows: Vec::new(),
+            note_space: Vec::new(),
+            sliced_bands: Vec::new(),
+            band_headers: vec![Some(BandHeader {
+                rgba: header_rgba,
+                width: 30,
+                cut: false,
+            })],
+        };
+        assert!(strip.crop_to_measures(&[1]));
+        let header_cols = 2 * MARGIN + 30;
+        assert_eq!(strip.width, header_cols + 120);
+        assert_eq!(strip.measures.len(), 1);
+        assert_eq!(strip.measures[0].measure, 1);
+        assert!((strip.measures[0].x0 - header_cols as f32).abs() < 0.01);
+        assert!((strip.measures[0].x1 - (header_cols + 100) as f32).abs() < 0.01);
+        let dark = |strip: &SheetStrip, x: u32, y: u32| {
+            let index = (y as usize * strip.width as usize + x as usize) * 4;
+            strip.rgba[index] < 100
+        };
+        assert!(
+            dark(&strip, MARGIN * 2 + 5, 5),
+            "restored header pixels sit after the paper margin"
+        );
+        assert!(
+            dark(&strip, header_cols + 50, 5),
+            "kept measure content shifted after the header"
+        );
+        assert!(
+            !dark(&strip, header_cols + 50 - 110, 5),
+            "omitted measure 0 ink is gone"
+        );
+        assert!(strip.band_headers.is_empty());
     }
 }
