@@ -51,6 +51,11 @@ async fn main() -> anyhow::Result<()> {
         Ok(requeued) => tracing::warn!(requeued, "re-queued stale renders on startup"),
         Err(error) => tracing::warn!("stale render sweep on startup failed: {error}"),
     }
+    match worker::requeue_stale_ghl_deliveries(&db, lease_secs).await {
+        Ok(0) => {}
+        Ok(requeued) => tracing::warn!(requeued, "re-queued stale GHL deliveries on startup"),
+        Err(error) => tracing::warn!("stale GHL delivery sweep on startup failed: {error}"),
+    }
     tracing::info!(
         concurrency = worker_concurrency,
         lease_secs,
@@ -70,6 +75,11 @@ async fn main() -> anyhow::Result<()> {
                 Ok(0) => {}
                 Ok(requeued) => tracing::warn!(requeued, "re-queued stale renders"),
                 Err(error) => tracing::warn!("stale render sweep failed: {error}"),
+            }
+            match worker::requeue_stale_ghl_deliveries(&reaper_db, lease_secs).await {
+                Ok(0) => {}
+                Ok(requeued) => tracing::warn!(requeued, "re-queued stale GHL deliveries"),
+                Err(error) => tracing::warn!("stale GHL delivery sweep failed: {error}"),
             }
         }
     });
@@ -112,6 +122,41 @@ async fn main() -> anyhow::Result<()> {
                 Ok(None) => {}
                 Err(error) => {
                     tracing::error!("claim failed: {error}");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+            }
+            match worker::claim_next_ghl_delivery(&db, &worker_id).await {
+                Ok(Some(render)) => {
+                    tracing::info!(render = %render.id, worker = %worker_id, "claimed GHL delivery retry");
+                    let app = app.clone();
+                    let db = db.clone();
+                    let worker_id = worker_id.clone();
+                    running.spawn(async move {
+                        if let Err(error) =
+                            worker::process_ghl_delivery(&app, &render, &worker_id).await
+                        {
+                            tracing::error!(render = %render.id, "GHL delivery retry failed: {error}");
+                            let _ = sqlx::query(
+                                "UPDATE renders SET ghl_delivery_status = 'failed', \
+                                 ghl_delivery_error = COALESCE(ghl_delivery_error, $2), \
+                                 ghl_delivery_updated_at = now(), worker_id = NULL, claimed_at = NULL \
+                                 WHERE id = $1 AND worker_id = $3 AND status = 'completed'",
+                            )
+                            .bind(&render.id)
+                            .bind(error.to_string())
+                            .bind(&worker_id)
+                            .execute(&db)
+                            .await;
+                        } else {
+                            tracing::info!(render = %render.id, "GHL delivery retry finished");
+                        }
+                    });
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::error!("GHL delivery claim failed: {error}");
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }

@@ -26,7 +26,11 @@ use scoreline_core::{Color, CropKeyframe, FallingStyle, Rect, StyleType, Theme, 
 use scoreline_export::{run_job, CancelToken, ExportError, ExportJob, Progress};
 use scoreline_pdf_input::{default_omr_backend, TranscribeOptions};
 
-use crate::models::{Render, STATUS_CANCELLED, STATUS_CANCELLING, STATUS_QUEUED, STATUS_RUNNING};
+use crate::ghl;
+use crate::models::{
+    Render, GHL_DELIVERY_NONE, GHL_DELIVERY_QUEUED, STATUS_CANCELLED, STATUS_CANCELLING,
+    STATUS_QUEUED, STATUS_RUNNING,
+};
 use crate::AppState;
 
 /// Re-queues renders whose worker stopped heartbeating: `running`
@@ -74,6 +78,171 @@ pub async fn claim_next(db: &PgPool, worker_id: &str) -> anyhow::Result<Option<R
     .fetch_optional(db)
     .await?;
     Ok(render)
+}
+
+/// Claims the oldest completed render whose GoHighLevel delivery retry is
+/// queued. Delivery-only retries reuse the stored MP4 instead of
+/// re-encoding. The claim records our worker id so delivery updates are
+/// fenced against reaping/reclaiming; the render's own `status` stays
+/// `completed`.
+pub async fn claim_next_ghl_delivery(
+    db: &PgPool,
+    worker_id: &str,
+) -> anyhow::Result<Option<Render>> {
+    let render = sqlx::query_as::<_, Render>(
+        "UPDATE renders
+            SET ghl_delivery_status = 'pending',
+                claimed_at = now(),
+                worker_id = $2,
+                ghl_delivery_updated_at = now()
+          WHERE id = (
+                SELECT id FROM renders
+                 WHERE status = 'completed'
+                   AND result_key IS NOT NULL
+                   AND ghl_delivery_status = $1
+                 ORDER BY ghl_delivery_updated_at NULLS FIRST, created_at
+                 LIMIT 1
+                 FOR UPDATE SKIP LOCKED
+          )
+          RETURNING *",
+    )
+    .bind(GHL_DELIVERY_QUEUED)
+    .bind(worker_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(render)
+}
+
+/// Re-queues retried GHL deliveries whose worker stopped heartbeating.
+/// The rendered video is already complete (`status = 'completed'`), so
+/// only in-flight delivery states are reset; already uploaded/scheduled
+/// stages are preserved so a retry never duplicates them.
+pub async fn requeue_stale_ghl_deliveries(db: &PgPool, lease_secs: u64) -> anyhow::Result<u64> {
+    let result = sqlx::query(
+        "UPDATE renders
+            SET ghl_delivery_status = 'queued',
+                ghl_media_status = CASE
+                    WHEN ghl_media_status = 'uploaded' THEN 'uploaded'
+                    WHEN ghl_upload_media THEN 'pending'
+                    ELSE 'none'
+                END,
+                ghl_media_error = NULL,
+                ghl_social_status = CASE
+                    WHEN ghl_social_status = 'scheduled' THEN 'scheduled'
+                    WHEN ghl_social_account_ids_json IS NOT NULL THEN 'pending'
+                    ELSE 'none'
+                END,
+                ghl_social_error = NULL,
+                ghl_delivery_error = NULL,
+                worker_id = NULL,
+                claimed_at = NULL,
+                ghl_delivery_updated_at = now(),
+                updated_at = now()
+          WHERE status = 'completed'
+            AND result_key IS NOT NULL
+            AND ghl_delivery_status IN ('pending', 'uploading', 'scheduling')
+            AND (claimed_at IS NULL OR claimed_at < now() - make_interval(secs => $1))",
+    )
+    .bind(lease_secs as f64)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Runs one claimed GHL delivery retry for an already completed render.
+pub async fn process_ghl_delivery(
+    app: &AppState,
+    render: &Render,
+    worker_id: &str,
+) -> anyhow::Result<()> {
+    let rid = render.id.clone();
+    let worker_id = worker_id.to_string();
+    let Some(result_key) = render.result_key.as_deref() else {
+        anyhow::bail!("render {rid} has no stored output to deliver");
+    };
+    let media_path = app.storage.read_path(result_key).ok();
+    let project_name: Option<String> =
+        sqlx::query_scalar("SELECT name FROM projects WHERE id = $1 AND tenant_id = $2")
+            .bind(&render.project_id)
+            .bind(&render.tenant_id)
+            .fetch_optional(&app.db)
+            .await?;
+
+    // Keep the retry claim alive while the video uploads/posts. A long
+    // upload must not look like a dead worker to the lease sweeper.
+    let heartbeat = {
+        let db = app.db.clone();
+        let rid = rid.clone();
+        let worker_id = worker_id.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let owned = sqlx::query_scalar::<_, String>(
+                    "UPDATE renders
+                        SET claimed_at = now()
+                      WHERE id = $1 AND worker_id = $2 AND status = 'completed'
+                        AND ghl_delivery_status IN ('pending', 'uploading', 'scheduling')
+                      RETURNING id",
+                )
+                .bind(&rid)
+                .bind(&worker_id)
+                .fetch_optional(&db)
+                .await;
+                if let Ok(None) = owned {
+                    break;
+                }
+            }
+        })
+    };
+
+    let outcome = ghl::deliver_render_to_ghl(
+        app,
+        render,
+        &worker_id,
+        media_path.as_deref(),
+        project_name.as_deref().unwrap_or("Scoreline"),
+        None,
+    )
+    .await;
+    heartbeat.abort();
+    let _ = heartbeat.await;
+
+    match outcome {
+        Ok(()) => {
+            sqlx::query(
+                "UPDATE renders SET worker_id = NULL, claimed_at = NULL
+                  WHERE id = $1 AND worker_id = $2 AND status = 'completed'",
+            )
+            .bind(&rid)
+            .bind(&worker_id)
+            .execute(&app.db)
+            .await?;
+        }
+        Err(error) => {
+            let message = format!("GoHighLevel delivery failed unexpectedly: {error}");
+            sqlx::query(
+                "UPDATE renders
+                    SET ghl_delivery_status = 'failed',
+                        ghl_delivery_error = COALESCE(ghl_delivery_error, $3),
+                        ghl_media_status = CASE WHEN ghl_media_status IN ('pending', 'uploading') THEN 'failed' ELSE ghl_media_status END,
+                        ghl_social_status = CASE WHEN ghl_social_status IN ('pending', 'scheduling') THEN 'failed' ELSE ghl_social_status END,
+                        ghl_delivery_updated_at = now(),
+                        worker_id = NULL,
+                        claimed_at = NULL
+                  WHERE id = $1 AND worker_id = $2 AND status = 'completed'",
+            )
+            .bind(&rid)
+            .bind(&worker_id)
+            .bind(&message)
+            .execute(&app.db)
+            .await?;
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// Runs one claimed render to a terminal status. Errors here are
@@ -124,6 +293,9 @@ pub async fn process_render(
         (Some(start), Some(end)) => Some((start, end)),
         _ => None,
     };
+
+    let ghl_requested = render.ghl_delivery_status != GHL_DELIVERY_NONE
+        && (render.ghl_upload_media || render.ghl_social_account_ids_json.is_some());
 
     let output_tmp = app.config.data_dir.join("tmp").join(format!("{rid}.mp4"));
     // Previews get their own result key so a draft never masquerades as
@@ -196,7 +368,7 @@ pub async fn process_render(
     // live job is never mistaken for a dead one. UnboundedSender::send
     // is sync, so the blocking run_job thread can emit from inside its
     // callback.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Progress>();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let cancel = CancelToken::default();
     let drainer = {
         let db = app.db.clone();
@@ -210,7 +382,7 @@ pub async fn process_render(
             loop {
                 tokio::select! {
                     event = rx.recv() => {
-                        let Some(event) = event else { break };
+                        let Some(payload) = event else { break };
                         let status: Option<String> =
                             sqlx::query_scalar("SELECT status FROM renders WHERE id = $1")
                                 .bind(&rid)
@@ -221,7 +393,6 @@ pub async fn process_render(
                         if status.as_deref() == Some(STATUS_CANCELLING) {
                             cancel.cancel();
                         }
-                        let payload = serde_json::to_string(&event).unwrap_or_default();
                         let _ = sqlx::query(
                             "INSERT INTO render_events (render_id, payload) VALUES ($1, $2)",
                         )
@@ -277,14 +448,11 @@ pub async fn process_render(
     let sender = tx.clone();
     let result = tokio::task::spawn_blocking(move || {
         let mut on_progress = |event: Progress| {
-            let _ = sender.send(event);
+            let _ = sender.send(serde_json::to_string(&event).unwrap_or_default());
         };
         run_job(&job, &cancel, &mut on_progress)
     })
     .await;
-
-    drop(tx);
-    drainer.await.ok();
 
     match result {
         Ok(Ok(_stats)) => {
@@ -294,6 +462,75 @@ pub async fn process_render(
             tokio::task::spawn_blocking(move || storage.put_file(&tmp, &key))
                 .await
                 .map_err(|error| anyhow::anyhow!("store output task failed: {error}"))??;
+
+            if ghl_requested {
+                // Claim the delivery stages before touching GHL. The
+                // update also fences against a render deleted/reclaimed
+                // while the last frames were encoding.
+                let owned = sqlx::query_scalar::<_, String>(
+                    "UPDATE renders
+                        SET ghl_delivery_status = 'pending',
+                            ghl_media_status = CASE WHEN ghl_media_status = 'uploaded' THEN 'uploaded' WHEN ghl_upload_media THEN 'pending' ELSE 'none' END,
+                            ghl_social_status = CASE WHEN ghl_social_status = 'scheduled' THEN 'scheduled' WHEN ghl_social_account_ids_json IS NOT NULL THEN 'pending' ELSE 'none' END,
+                            ghl_media_file_id = CASE WHEN ghl_media_status = 'uploaded' THEN ghl_media_file_id ELSE NULL END,
+                            ghl_media_url = CASE WHEN ghl_media_status = 'uploaded' THEN ghl_media_url ELSE NULL END,
+                            ghl_media_error = NULL,
+                            ghl_social_post_id = CASE WHEN ghl_social_status = 'scheduled' THEN ghl_social_post_id ELSE NULL END,
+                            ghl_social_error = NULL,
+                            ghl_delivery_error = NULL,
+                            ghl_delivery_updated_at = now()
+                      WHERE id = $1 AND worker_id = $2 AND status = $3
+                      RETURNING id",
+                )
+                .bind(&rid)
+                .bind(&worker_id)
+                .bind(STATUS_RUNNING)
+                .fetch_optional(&app.db)
+                .await?;
+                if owned.is_some() {
+                    let project_name: Option<String> = sqlx::query_scalar(
+                        "SELECT name FROM projects WHERE id = $1 AND tenant_id = $2",
+                    )
+                    .bind(&render.project_id)
+                    .bind(&render.tenant_id)
+                    .fetch_optional(&app.db)
+                    .await?;
+                    let media_path = app.storage.read_path(&output_key).ok();
+                    // Keep `tx` alive until delivery completes so the
+                    // drainer keeps heartbeating the render lease and
+                    // forwards delivery progress after export events.
+                    if let Err(error) = ghl::deliver_render_to_ghl(
+                        app,
+                        render,
+                        &worker_id,
+                        media_path.as_deref(),
+                        project_name.as_deref().unwrap_or("Scoreline"),
+                        Some(&tx),
+                    )
+                    .await
+                    {
+                        tracing::error!(render = %rid, "GHL delivery task failed: {error:#}");
+                        let message = format!("GoHighLevel delivery failed unexpectedly: {error}");
+                        let _ = sqlx::query(
+                            "UPDATE renders
+                                SET ghl_delivery_status = 'failed',
+                                    ghl_delivery_error = COALESCE(ghl_delivery_error, $3),
+                                    ghl_media_status = CASE WHEN ghl_media_status IN ('pending', 'uploading') THEN 'failed' ELSE ghl_media_status END,
+                                    ghl_social_status = CASE WHEN ghl_social_status IN ('pending', 'scheduling') THEN 'failed' ELSE ghl_social_status END,
+                                    ghl_delivery_updated_at = now()
+                              WHERE id = $1 AND worker_id = $2",
+                        )
+                        .bind(&rid)
+                        .bind(&worker_id)
+                        .bind(&message)
+                        .execute(&app.db)
+                        .await;
+                    }
+                }
+            }
+
+            drop(tx);
+            drainer.await.ok();
             let stored = sqlx::query(
                 "UPDATE renders SET status = 'completed', result_key = $2, error = NULL, \
                  updated_at = now() WHERE id = $1 AND worker_id = $3",
@@ -312,6 +549,8 @@ pub async fn process_render(
             }
         }
         Ok(Err(ExportError::Cancelled)) => {
+            drop(tx);
+            drainer.await.ok();
             let _ = tokio::fs::remove_file(&output_tmp).await;
             sqlx::query(
                 "UPDATE renders SET status = 'cancelled', updated_at = now() \
@@ -323,6 +562,8 @@ pub async fn process_render(
             .await?;
         }
         Ok(Err(error)) => {
+            drop(tx);
+            drainer.await.ok();
             let _ = tokio::fs::remove_file(&output_tmp).await;
             sqlx::query(
                 "UPDATE renders SET status = 'failed', error = $2, updated_at = now() \
@@ -336,6 +577,8 @@ pub async fn process_render(
         }
         Err(error) => {
             // Panicked or aborted inside the blocking thread.
+            drop(tx);
+            drainer.await.ok();
             let _ = tokio::fs::remove_file(&output_tmp).await;
             anyhow::bail!("render thread failed: {error}");
         }

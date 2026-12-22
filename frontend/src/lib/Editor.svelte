@@ -9,6 +9,8 @@
     assetFileUrl,
     createFeedback,
     createRender,
+    getGhlSocialAccounts,
+    ghlLoginUrl,
     pollPreviewBundle,
     previewVersion,
     startPreviewBundle,
@@ -17,6 +19,9 @@
     type FeedbackActiveNote,
     type FeedbackReport,
     type FeedbackScreenshot,
+    type GhlAccountsResponse,
+    type GhlDeliveryInput,
+    type GhlSocialAccount,
     type PreviewBundle,
     type PreviewHighlight,
     type PreviewProgress,
@@ -240,6 +245,20 @@
   let exporting = $state<"full" | "preview" | null>(null);
   let editorError = $state("");
   let exportNote = $state("");
+  // GoHighLevel delivery options (Export panel). The directory lists the
+  // tenant's connected Social Planner accounts and whether GHL delivery
+  // is available for this session.
+  let ghlDirectory = $state<GhlAccountsResponse | null>(null);
+  let ghlDirectoryLoading = $state(false);
+  let ghlDirectoryError = $state("");
+  let ghlDirectorySeq = 0;
+  let ghlUploadMedia = $state(false);
+  let ghlSchedulePost = $state(false);
+  let ghlSelectedAccounts = $state<string[]>([]);
+  let ghlCaption = $state("");
+  let ghlPostType = $state<"post" | "reel">("post");
+  let ghlScheduleAt = $state("");
+  let ghlReconnectBusy = $state(false);
 
   let videoEl = $state<HTMLVideoElement | null>(null);
   let canvasEl = $state<HTMLCanvasElement | null>(null);
@@ -284,6 +303,21 @@
     if (projectId === lastProjectId) return;
     lastProjectId = projectId;
     backgroundAssetId = "";
+    ghlUploadMedia = false;
+    ghlSchedulePost = false;
+    ghlSelectedAccounts = [];
+    ghlCaption = "";
+    ghlPostType = "post";
+    ghlScheduleAt = "";
+  });
+
+  // Load the GoHighLevel export directory the first time the Export
+  // panel opens.
+  $effect(() => {
+    if (activeTool !== "export") return;
+    if (ghlDirectory === null && !ghlDirectoryLoading) {
+      void loadGhlDirectory();
+    }
   });
   const duration = $derived.by(() => {
     if (Number.isFinite(mediaDuration) && mediaDuration > 0) return mediaDuration;
@@ -3178,6 +3212,123 @@
     seekTo(fraction * duration);
   }
 
+  // ---- GoHighLevel delivery options -----------------------------------
+
+  async function loadGhlDirectory(force = false) {
+    if (!force && (ghlDirectoryLoading || ghlDirectory !== null)) return;
+    const seq = ++ghlDirectorySeq;
+    ghlDirectoryLoading = true;
+    ghlDirectoryError = "";
+    try {
+      const result = await getGhlSocialAccounts();
+      if (seq !== ghlDirectorySeq) return;
+      ghlDirectory = result;
+      const known = new Set(result.accounts.map((account) => account.id));
+      ghlSelectedAccounts = ghlSelectedAccounts.filter((id) => known.has(id));
+    } catch (error) {
+      if (seq !== ghlDirectorySeq) return;
+      ghlDirectoryError = error instanceof Error ? error.message : String(error);
+    } finally {
+      if (seq === ghlDirectorySeq) ghlDirectoryLoading = false;
+    }
+  }
+
+  function pad2(value: number): string {
+    return String(value).padStart(2, "0");
+  }
+
+  function toLocalDateTimeInput(date: Date): string {
+    return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(
+      date.getHours(),
+    )}:${pad2(date.getMinutes())}`;
+  }
+
+  function defaultGhlScheduleInput(): string {
+    const date = new Date(Date.now() + 60 * 60 * 1000);
+    date.setMinutes(Math.ceil(date.getMinutes() / 5) * 5, 0, 0);
+    return toLocalDateTimeInput(date);
+  }
+
+  function minGhlScheduleInput(): string {
+    return toLocalDateTimeInput(new Date(Date.now() + 2 * 60 * 1000));
+  }
+
+  function toggleGhlUpload(enabled: boolean) {
+    if (ghlSchedulePost) return;
+    ghlUploadMedia = enabled;
+  }
+
+  function toggleGhlSchedule(enabled: boolean) {
+    ghlSchedulePost = enabled;
+    if (enabled) {
+      ghlUploadMedia = true;
+      if (!ghlScheduleAt.trim()) ghlScheduleAt = defaultGhlScheduleInput();
+      if (ghlDirectory === null && !ghlDirectoryLoading) void loadGhlDirectory();
+    }
+  }
+
+  function toggleGhlAccount(id: string, checked: boolean) {
+    if (checked) {
+      if (!ghlSelectedAccounts.includes(id)) {
+        ghlSelectedAccounts = [...ghlSelectedAccounts, id];
+      }
+    } else {
+      ghlSelectedAccounts = ghlSelectedAccounts.filter((item) => item !== id);
+    }
+  }
+
+  function selectAllGhlAccounts() {
+    ghlSelectedAccounts = (ghlDirectory?.accounts ?? [])
+      .filter((account) => !account.is_expired)
+      .map((account) => account.id);
+  }
+
+  function formatGhlPlatform(platform: string): string {
+    switch (platform.toLowerCase()) {
+      case "facebook":
+        return "Facebook";
+      case "instagram":
+        return "Instagram";
+      case "linkedin":
+        return "LinkedIn";
+      case "twitter":
+        return "X / Twitter";
+      case "tiktok":
+        return "TikTok";
+      case "google":
+        return "Google Business";
+      case "youtube":
+        return "YouTube";
+      case "pinterest":
+        return "Pinterest";
+      case "bluesky":
+        return "Bluesky";
+      case "threads":
+        return "Threads";
+      default:
+        return platform ? platform[0].toUpperCase() + platform.slice(1) : "Social";
+    }
+  }
+
+  function ghlAccountMeta(account: GhlSocialAccount): string {
+    const parts = [formatGhlPlatform(account.platform)];
+    if (account.kind) parts.push(account.kind);
+    if (account.is_expired) parts.push("expired");
+    return parts.join(" · ");
+  }
+
+  async function reconnectGhl() {
+    ghlReconnectBusy = true;
+    ghlDirectoryError = "";
+    try {
+      const url = await ghlLoginUrl();
+      window.location.assign(url);
+    } catch (error) {
+      ghlDirectoryError = error instanceof Error ? error.message : String(error);
+      ghlReconnectBusy = false;
+    }
+  }
+
   // ---- export ---------------------------------------------------------
 
   function parseOptionalSeconds(text: string): number | undefined | null {
@@ -3257,6 +3408,52 @@
       }
       timeoutValue = parsedTimeout;
     }
+    const wantsGhl = mode === "full" && (ghlUploadMedia || ghlSchedulePost);
+    let ghlInput: GhlDeliveryInput | undefined;
+    if (wantsGhl) {
+      if (ghlDirectory && !ghlDirectory.connected) {
+        editorError =
+          "Connect GoHighLevel in the Export panel before using GHL delivery.";
+        return;
+      }
+      if (ghlSchedulePost) {
+        const activeAccounts = (ghlDirectory?.accounts ?? []).filter(
+          (account) => !account.is_expired && ghlSelectedAccounts.includes(account.id),
+        );
+        if (activeAccounts.length === 0) {
+          editorError = "Pick at least one connected GoHighLevel social account.";
+          return;
+        }
+        if (!ghlScheduleAt.trim()) {
+          editorError = "Choose when the GoHighLevel social post should publish.";
+          return;
+        }
+        const when = new Date(ghlScheduleAt);
+        if (!Number.isFinite(when.getTime())) {
+          editorError = "The GoHighLevel schedule date/time is not valid.";
+          return;
+        }
+        if (when.getTime() < Date.now() + 60_000) {
+          editorError = "Choose a schedule time at least 1 minute in the future.";
+          return;
+        }
+        if (ghlCaption.trim().length > 63206) {
+          editorError = "The GoHighLevel caption is too long (max 63,206 characters).";
+          return;
+        }
+        ghlInput = {
+          upload_media: true,
+          social_post: {
+            account_ids: activeAccounts.map((account) => account.id),
+            caption: ghlCaption.trim(),
+            schedule_at: when.toISOString(),
+            post_type: ghlPostType,
+          },
+        };
+      } else {
+        ghlInput = { upload_media: true };
+      }
+    }
     const input: RenderInput = {
       score_asset_id: scoreAssetId,
       recording_asset_id: recordingAssetId,
@@ -3265,6 +3462,7 @@
       theme: buildThemePayload(),
       opacity: clamp(opacity, 0, 1),
       ...(backgroundAssetId ? { background_asset_id: backgroundAssetId } : {}),
+      ...(ghlInput ? { ghl: ghlInput } : {}),
       ...(timeoutValue !== undefined
         ? {
             timeout_sec: timeoutValue,
@@ -3306,7 +3504,9 @@
       exportNote =
         mode === "preview"
           ? "Quick draft queued — open Renders in the top right for progress."
-          : "Export queued — open Renders in the top right for progress.";
+          : ghlInput
+            ? "Export queued — open Renders in the top right for progress. GoHighLevel delivery runs when the video finishes."
+            : "Export queued — open Renders in the top right for progress.";
     } catch (error) {
       editorError = error instanceof Error ? error.message : String(error);
     } finally {
@@ -4069,6 +4269,168 @@
                       />
                     </label>
 
+            </div>
+            <div class="ghl-delivery-box">
+              <div class="ghl-delivery-head">
+                <span class="field-label">
+                  <span>GoHighLevel delivery</span>
+                  {#if ghlDirectory?.connected}<span>optional</span>{/if}
+                </span>
+                <button
+                  type="button"
+                  class="ghl-refresh"
+                  title="Refresh GoHighLevel connection and social accounts"
+                  aria-label="Refresh GoHighLevel connection"
+                  onclick={() => void loadGhlDirectory(true)}
+                  disabled={ghlDirectoryLoading}
+                >
+                  ↻
+                </button>
+              </div>
+              {#if ghlDirectoryLoading && !ghlDirectory}
+                <p class="hint">Checking GoHighLevel connection…</p>
+              {:else if ghlDirectoryError}
+                <p class="error ghl-error-line">{ghlDirectoryError}</p>
+                <button
+                  type="button"
+                  class="ghost tiny"
+                  onclick={() => void loadGhlDirectory(true)}
+                >
+                  Try again
+                </button>
+              {:else if ghlDirectory && !ghlDirectory.connected}
+                <p class="hint">
+                  Sign in with GoHighLevel to upload exports to the GHL Media Library or
+                  schedule a social post.
+                </p>
+                {#if ghlDirectory.login_available}
+                  <button
+                    type="button"
+                    class="ghost small"
+                    onclick={() => void reconnectGhl()}
+                    disabled={ghlReconnectBusy}
+                  >
+                    {ghlReconnectBusy ? "Opening GoHighLevel…" : "Connect GoHighLevel"}
+                  </button>
+                {/if}
+              {:else if ghlDirectory}
+                {#if ghlDirectory.error}
+                  <p class="error ghl-error-line">{ghlDirectory.error}</p>
+                  {#if ghlDirectory.reconnect_required && ghlDirectory.login_available}
+                    <button
+                      type="button"
+                      class="ghost small"
+                      onclick={() => void reconnectGhl()}
+                      disabled={ghlReconnectBusy}
+                    >
+                      {ghlReconnectBusy ? "Opening GoHighLevel…" : "Reconnect GoHighLevel"}
+                    </button>
+                  {/if}
+                {/if}
+                <label class="check-field">
+                  <input
+                    type="checkbox"
+                    checked={ghlUploadMedia}
+                    disabled={ghlSchedulePost}
+                    onchange={(event: Event) =>
+                      toggleGhlUpload((event.currentTarget as HTMLInputElement).checked)}
+                  />
+                  <span>Upload to GHL Media Library</span>
+                </label>
+                <label class="check-field">
+                  <input
+                    type="checkbox"
+                    checked={ghlSchedulePost}
+                    onchange={(event: Event) =>
+                      toggleGhlSchedule((event.currentTarget as HTMLInputElement).checked)}
+                  />
+                  <span>Schedule a social post in GHL</span>
+                </label>
+                {#if ghlSchedulePost}
+                  <div class="ghl-post-fields">
+                    {#if ghlDirectory.accounts.length === 0}
+                      {#if !ghlDirectory.error}
+                        <p class="hint">
+                          No social accounts are connected in GoHighLevel Social Planner.
+                          Connect an account in GHL first.
+                        </p>
+                      {/if}
+                    {:else}
+                      <div class="field-label">
+                        <span>Social accounts</span>
+                        <button
+                          type="button"
+                          class="ghl-link"
+                          onclick={selectAllGhlAccounts}
+                        >
+                          Select active
+                        </button>
+                      </div>
+                      <div class="ghl-account-list">
+                        {#each ghlDirectory.accounts as account (account.id)}
+                          <label class="ghl-account" class:disabled={account.is_expired}>
+                            <input
+                              type="checkbox"
+                              checked={ghlSelectedAccounts.includes(account.id)}
+                              disabled={account.is_expired}
+                              onchange={(event: Event) =>
+                                toggleGhlAccount(
+                                  account.id,
+                                  (event.currentTarget as HTMLInputElement).checked,
+                                )}
+                            />
+                            <span class="ghl-account-copy">
+                              <strong>{account.name}</strong>
+                              <span>{ghlAccountMeta(account)}</span>
+                            </span>
+                          </label>
+                        {/each}
+                      </div>
+                    {/if}
+                    <label class="export-field ghl-field-full">
+                      <span>Post type</span>
+                      <select
+                        value={ghlPostType}
+                        onchange={(event: Event) =>
+                          (ghlPostType = (event.currentTarget as HTMLSelectElement).value as
+                            | "post"
+                            | "reel")}
+                      >
+                        <option value="post">Standard post</option>
+                        <option value="reel">Reel (IG / FB / TikTok / YouTube)</option>
+                      </select>
+                    </label>
+                    <label class="ghl-caption-field">
+                      <span>Caption</span>
+                      <textarea
+                        rows="3"
+                        placeholder="New video — …"
+                        bind:value={ghlCaption}
+                      ></textarea>
+                    </label>
+                    <label class="export-field ghl-field-full">
+                      <span>Schedule at (local time)</span>
+                      <input
+                        type="datetime-local"
+                        value={ghlScheduleAt}
+                        min={minGhlScheduleInput()}
+                        step="60"
+                        oninput={(event: Event) =>
+                          (ghlScheduleAt = (event.currentTarget as HTMLInputElement).value)}
+                      />
+                    </label>
+                    <span class="hint">
+                      GoHighLevel requires a schedule time at least 1 minute ahead. Leave time
+                      for the export to finish — if the time passes while rendering, retry from
+                      Renders with a new time.
+                    </span>
+                  </div>
+                {/if}
+                <p class="hint">
+                  Delivery runs automatically when the full export finishes. Quick drafts are
+                  never uploaded or posted.
+                </p>
+              {/if}
             </div>
                   <div class="export-actions">
                     <button

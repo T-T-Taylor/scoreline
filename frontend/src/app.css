@@ -2179,3 +2179,268 @@ textarea {
 .transport .scrub {
   min-width: 7rem;
 }
+
+/* ---- GoHighLevel delivery (export panel + renders) ------------------ */
+
+.ghl-delivery-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.75rem;
+  background: var(--stage);
+  border: 1px solid var(--panel-edge);
+  border-radius: 10px;
+}
+
+.ghl-delivery-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.ghl-delivery-head .field-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.ghl-refresh {
+  flex: none;
+  width: 1.65rem;
+  height: 1.65rem;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--panel-edge);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.9rem;
+  line-height: 1;
+}
+
+.ghl-refresh:hover:not(:disabled) {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent-mint) 45%, var(--panel-edge));
+}
+
+.ghl-error-line {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.ghl-delivery-box .check-field input:disabled + span {
+  opacity: 0.75;
+}
+
+.ghl-post-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  margin-top: 0.15rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--panel-edge);
+}
+
+.ghl-account-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  max-height: 11rem;
+  overflow-y: auto;
+  padding: 0.35rem;
+  background: var(--panel);
+  border: 1px solid var(--panel-edge);
+  border-radius: 8px;
+  scrollbar-width: thin;
+}
+
+.ghl-account {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.45rem;
+  padding: 0.3rem 0.35rem;
+  border-radius: 6px;
+  font-size: 0.82rem;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.ghl-account:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.ghl-account.disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ghl-account input[type="checkbox"] {
+  margin-top: 0.15rem;
+  accent-color: var(--accent-mint);
+  flex: none;
+}
+
+.ghl-account-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.05rem;
+  min-width: 0;
+}
+
+.ghl-account-copy strong {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ghl-account-copy span {
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.ghl-link {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--accent-sky);
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.ghl-link:hover {
+  text-decoration: underline;
+}
+
+.ghl-field-full {
+  width: 100%;
+}
+
+.ghl-field-full select {
+  width: 100%;
+  color: var(--text);
+}
+
+.ghl-caption-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.ghl-caption-field textarea {
+  width: 100%;
+  font: inherit;
+  font-size: 0.85rem;
+  color: var(--text);
+}
+
+.ghl-delivery-box .hint {
+  margin: 0;
+  font-size: 0.74rem;
+  line-height: 1.4;
+}
+
+/* Renders dropdown delivery summary */
+
+.ghl-delivery-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.45rem 0.55rem;
+  background: var(--panel);
+  border: 1px solid var(--panel-edge);
+  border-radius: 8px;
+  font-size: 0.78rem;
+}
+
+.ghl-line {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.ghl-dot {
+  flex: none;
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.ghl-line.uploaded .ghl-dot,
+.ghl-line.scheduled .ghl-dot {
+  background: var(--accent-mint);
+}
+
+.ghl-line.uploaded .ghl-value,
+.ghl-line.scheduled .ghl-value {
+  color: var(--accent-mint);
+}
+
+.ghl-line.uploading .ghl-dot,
+.ghl-line.scheduling .ghl-dot {
+  background: #ecc560;
+  animation: renderPulse 1.5s ease-out infinite;
+}
+
+.ghl-line.uploading .ghl-value,
+.ghl-line.scheduling .ghl-value {
+  color: #ecc560;
+}
+
+.ghl-line.failed .ghl-dot {
+  background: var(--danger);
+}
+
+.ghl-line.failed .ghl-value {
+  color: var(--danger);
+}
+
+.ghl-label {
+  flex: none;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ghl-value {
+  min-width: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.ghl-line a {
+  flex: none;
+  margin-left: auto;
+  color: var(--accent-sky);
+  font-size: 0.74rem;
+}
+
+.ghl-line-error {
+  margin: 0;
+  padding-left: 0.85rem;
+  color: color-mix(in srgb, var(--danger) 85%, white);
+  font-size: 0.74rem;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.ghl-meta {
+  margin: 0;
+  padding-left: 0.85rem;
+  color: var(--muted);
+  font-size: 0.7rem;
+  overflow-wrap: anywhere;
+}
+
+.ghl-retry-button {
+  align-self: flex-start;
+  margin-top: 0.15rem;
+}

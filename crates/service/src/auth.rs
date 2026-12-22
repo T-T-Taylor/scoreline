@@ -872,21 +872,28 @@ async fn upsert_tenant(
     let expires_at = tokens
         .expires_in
         .map(|seconds| Utc::now() + TimeDelta::seconds(seconds as i64));
+    let scope = tokens
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|scope| !scope.is_empty());
     sqlx::query(
-        "INSERT INTO tenants (id, name, status, ghl_access_token, ghl_refresh_token, ghl_expires_at)
-         VALUES ($1, $2, 'active', $3, $4, $5)
+        "INSERT INTO tenants (id, name, status, ghl_access_token, ghl_refresh_token, ghl_expires_at, ghl_scope)
+         VALUES ($1, $2, 'active', $3, $4, $5, $6)
          ON CONFLICT (id) DO UPDATE SET
             name = EXCLUDED.name,
             status = 'active',
             ghl_access_token = EXCLUDED.ghl_access_token,
             ghl_refresh_token = COALESCE(EXCLUDED.ghl_refresh_token, tenants.ghl_refresh_token),
-            ghl_expires_at = EXCLUDED.ghl_expires_at",
+            ghl_expires_at = EXCLUDED.ghl_expires_at,
+            ghl_scope = COALESCE(EXCLUDED.ghl_scope, tenants.ghl_scope)",
     )
     .bind(location_id)
     .bind(name)
     .bind(&tokens.access_token)
     .bind(&tokens.refresh_token)
     .bind(expires_at)
+    .bind(scope)
     .execute(&state.db)
     .await?;
     Ok(())

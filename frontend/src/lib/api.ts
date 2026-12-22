@@ -15,6 +15,7 @@ export type ProgressBody =
       Aligned?: { confidence: number };
       ComposeStarted?: { sheet: boolean };
       Composed?: { frames: number; seconds: number; size: [number, number] };
+      GhlDelivery?: { stage: string; error?: string };
       [key: string]: unknown;
     };
 
@@ -44,6 +45,19 @@ export type RenderStatus =
   | "failed"
   | "cancelled";
 
+export type GhlDeliveryStatus =
+  | "none"
+  | "pending"
+  | "queued"
+  | "uploading"
+  | "scheduling"
+  | "completed"
+  | "failed";
+
+export type GhlMediaStatus = "none" | "pending" | "uploading" | "uploaded" | "failed";
+
+export type GhlSocialStatus = "none" | "pending" | "scheduling" | "scheduled" | "failed";
+
 export interface Render {
   id: string;
   tenant_id: string;
@@ -70,6 +84,22 @@ export interface Render {
   timeout_text_x: number;
   timeout_text_y: number;
   preview: boolean;
+  ghl_upload_media: boolean;
+  ghl_social_account_ids_json: string | null;
+  ghl_social_caption: string | null;
+  ghl_social_schedule_at: string | null;
+  ghl_social_post_type: string;
+  ghl_user_id: string | null;
+  ghl_delivery_status: GhlDeliveryStatus;
+  ghl_delivery_error: string | null;
+  ghl_media_status: GhlMediaStatus;
+  ghl_media_file_id: string | null;
+  ghl_media_url: string | null;
+  ghl_media_error: string | null;
+  ghl_social_status: GhlSocialStatus;
+  ghl_social_post_id: string | null;
+  ghl_social_error: string | null;
+  ghl_delivery_updated_at: string | null;
   status: RenderStatus;
   progress_json: string | null;
   error: string | null;
@@ -108,6 +138,9 @@ export interface RenderInput {
   crop_keyframes?: CropKeyframe[];
   /** Optional background asset replacing the recording's video picture. */
   background_asset_id?: string;
+  /** Optional GoHighLevel delivery: upload to the GHL Media Library
+   * and/or schedule a GHL Social Planner post. Full exports only. */
+  ghl?: GhlDeliveryInput;
   /** Seconds from the start of the rendered video after which the
    * visualization fades out and `timeout_text` appears. Omit to disable. */
   timeout_sec?: number;
@@ -126,6 +159,35 @@ export interface RenderInput {
   /** Quick low-res draft for look-checking; the server defaults a
    * windowless preview to the first 15 s. */
   preview?: boolean;
+}
+
+export interface GhlSocialPostInput {
+  account_ids: string[];
+  caption: string;
+  /** RFC 3339 timestamp at least 1 minute in the future. */
+  schedule_at: string;
+  post_type: "post" | "reel";
+}
+
+export interface GhlDeliveryInput {
+  upload_media: boolean;
+  social_post?: GhlSocialPostInput;
+}
+
+export interface GhlSocialAccount {
+  id: string;
+  name: string;
+  platform: string;
+  kind: string;
+  is_expired: boolean;
+}
+
+export interface GhlAccountsResponse {
+  connected: boolean;
+  login_available: boolean;
+  accounts: GhlSocialAccount[];
+  error: string | null;
+  reconnect_required: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -646,6 +708,41 @@ export function outputUrl(projectId: string, renderId: string, download = false)
   return `/api/projects/${projectId}/renders/${renderId}/output${download ? "?download=1" : ""}`;
 }
 
+/** Lists the tenant's connected GHL Social Planner accounts and whether
+ * the GHL export delivery is usable. Connection problems come back in
+ * the response body (never as a rejected request). */
+export function getGhlSocialAccounts(): Promise<GhlAccountsResponse> {
+  return request<GhlAccountsResponse>("/api/ghl/social-accounts");
+}
+
+/** Re-queues GoHighLevel delivery for a completed export. A failed social
+ * post can be rescheduled with a replacement `schedule_at`; an already
+ * uploaded Media Library video is reused. */
+export function retryGhlDelivery(
+  projectId: string,
+  renderId: string,
+  input: { schedule_at?: string } = {},
+): Promise<Render> {
+  return request<Render>(
+    `/api/projects/${projectId}/renders/${renderId}/ghl-delivery/retry`,
+    {
+      method: "POST",
+      headers: JSON_HEADERS,
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+/** True while a retried GoHighLevel delivery is waiting/running. */
+export function isGhlDeliveryActive(status: GhlDeliveryStatus): boolean {
+  return (
+    status === "queued" ||
+    status === "pending" ||
+    status === "uploading" ||
+    status === "scheduling"
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Feedback
 // ---------------------------------------------------------------------------
@@ -760,6 +857,25 @@ export function describeProgress(payload: string | Record<string, unknown>): str
   if (payload.Composed) {
     const c = payload.Composed as { frames: number; seconds: number; size: [number, number] };
     return `composed: ${c.seconds.toFixed(1)}s, ${c.size[0]}×${c.size[1]}`;
+  }
+  if (payload.GhlDelivery) {
+    const g = payload.GhlDelivery as { stage: string; error?: string };
+    switch (g.stage) {
+      case "uploading_media":
+        return "uploading video to GoHighLevel Media Library…";
+      case "media_uploaded":
+        return "uploaded to GoHighLevel Media Library";
+      case "scheduling_post":
+        return "scheduling GoHighLevel social post…";
+      case "post_scheduled":
+        return "GoHighLevel social post scheduled";
+      case "completed":
+        return "GoHighLevel delivery complete";
+      case "failed":
+        return `GoHighLevel delivery failed${g.error ? `: ${g.error}` : ""}`;
+      default:
+        return g.stage.replaceAll("_", " ");
+    }
   }
   return JSON.stringify(payload);
 }

@@ -19,6 +19,7 @@
     formatBytes,
     getRender,
     ghlLoginUrl,
+    isGhlDeliveryActive,
     isTerminal,
     listAssets,
     listProjects,
@@ -27,6 +28,7 @@
     me,
     openRenderStream,
     outputUrl,
+    retryGhlDelivery,
     uploadAsset,
     type Asset,
     type FeedbackKind,
@@ -86,6 +88,17 @@
   let backgroundInput = $state<HTMLInputElement | null>(null);
   let rendersOpen = $state(false);
   let rendersMenuEl = $state<HTMLDivElement | null>(null);
+  let ghlRetryBusy = $state<string | null>(null);
+  interface GhlRetryFormState {
+    render: Render;
+    scheduleAt: string;
+    note: string;
+    busy: boolean;
+  }
+  let ghlRetryForm = $state<GhlRetryFormState | null>(null);
+  /** Polling timers for GoHighLevel delivery retries on completed renders
+   * (their SSE stream already closed when the video finished). */
+  const deliveryPolls = new Map<string, number | null>();
 
   // Feedback: the frozen-frame issue form and the project's filed
   // reports. The shape matches the desktop preview's local bundle, so
@@ -450,8 +463,17 @@
       // Normalize the URL: keeps a valid restored selection, drops stale ids.
       syncLocationUrl(target.id, score?.id ?? null, recording?.id ?? null, "replace");
       // Resume every export still in flight, not just the first one.
+      // Completed renders with a retried GHL delivery are polled instead
+      // (their render SSE stream has already closed).
       for (const render of renders) {
-        if (!isTerminal(render.status)) watchRender(target.id, render.id);
+        if (!isTerminal(render.status)) {
+          watchRender(target.id, render.id);
+        } else if (
+          render.status === "completed" &&
+          isGhlDeliveryActive(render.ghl_delivery_status)
+        ) {
+          startDeliveryPoll(target.id, render.id);
+        }
       }
     } catch (error) {
       if (seq !== navSeq) return;
@@ -555,6 +577,183 @@
     }
     renderWatches.clear();
     liveEventsByRender = {};
+    stopAllDeliveryPolls();
+  }
+
+  function stopDeliveryPoll(renderId: string) {
+    const timer = deliveryPolls.get(renderId);
+    if (timer !== null && timer !== undefined) clearTimeout(timer);
+    deliveryPolls.delete(renderId);
+  }
+
+  function stopAllDeliveryPolls() {
+    for (const timer of deliveryPolls.values()) {
+      if (timer !== null && timer !== undefined) clearTimeout(timer);
+    }
+    deliveryPolls.clear();
+  }
+
+  function startDeliveryPoll(projectId: string, renderId: string) {
+    if (deliveryPolls.has(renderId)) return;
+    deliveryPolls.set(renderId, null);
+    const poll = async () => {
+      if (!deliveryPolls.has(renderId)) return;
+      if (!project || project.id !== projectId) {
+        stopDeliveryPoll(renderId);
+        return;
+      }
+      try {
+        const current = await getRender(projectId, renderId);
+        if (!deliveryPolls.has(renderId)) return;
+        renders = renders.map((r) => (r.id === current.id ? current : r));
+        if (!isGhlDeliveryActive(current.ghl_delivery_status)) {
+          stopDeliveryPoll(renderId);
+          return;
+        }
+      } catch {
+        /* keep polling through a transient error */
+      }
+      if (!deliveryPolls.has(renderId)) return;
+      const timer = window.setTimeout(() => void poll(), 1500);
+      deliveryPolls.set(renderId, timer);
+    };
+    const timer = window.setTimeout(() => void poll(), 700);
+    deliveryPolls.set(renderId, timer);
+  }
+
+  function ghlDeliveryRequested(render: Render): boolean {
+    return (
+      render.ghl_upload_media ||
+      render.ghl_social_account_ids_json !== null ||
+      render.ghl_delivery_status !== "none"
+    );
+  }
+
+  function ghlMediaStatusText(render: Render): string {
+    switch (render.ghl_media_status) {
+      case "pending":
+        return "waiting";
+      case "uploading":
+        return "uploading…";
+      case "uploaded":
+        return "uploaded";
+      case "failed":
+        return "failed";
+      case "none":
+        return "not requested";
+      default:
+        return render.ghl_media_status;
+    }
+  }
+
+  function ghlSocialStatusText(render: Render): string {
+    switch (render.ghl_social_status) {
+      case "pending":
+        return "waiting";
+      case "scheduling":
+        return "scheduling…";
+      case "scheduled":
+        return render.ghl_social_schedule_at
+          ? `scheduled for ${new Date(render.ghl_social_schedule_at).toLocaleString()}`
+          : "scheduled";
+      case "failed":
+        return "failed";
+      case "none":
+        return "not requested";
+      default:
+        return render.ghl_social_status;
+    }
+  }
+
+  function ghlNeedsRetry(render: Render): boolean {
+    return render.status === "completed" && render.ghl_delivery_status === "failed";
+  }
+
+  function pad2(value: number): string {
+    return String(value).padStart(2, "0");
+  }
+
+  function toLocalDateTimeInput(date: Date): string {
+    return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(
+      date.getHours(),
+    )}:${pad2(date.getMinutes())}`;
+  }
+
+  function defaultRetryScheduleInput(): string {
+    const date = new Date(Date.now() + 60 * 60 * 1000);
+    date.setMinutes(Math.ceil(date.getMinutes() / 5) * 5, 0, 0);
+    return toLocalDateTimeInput(date);
+  }
+
+  function minRetryScheduleInput(): string {
+    return toLocalDateTimeInput(new Date(Date.now() + 2 * 60 * 1000));
+  }
+
+  function requestGhlRetry(render: Render) {
+    if (!project || ghlRetryBusy) return;
+    if (render.ghl_social_account_ids_json !== null) {
+      const scheduled = render.ghl_social_schedule_at
+        ? new Date(render.ghl_social_schedule_at).getTime()
+        : NaN;
+      if (!Number.isFinite(scheduled) || scheduled < Date.now() + 75_000) {
+        ghlRetryForm = {
+          render,
+          scheduleAt: defaultRetryScheduleInput(),
+          note: "",
+          busy: false,
+        };
+        return;
+      }
+    }
+    void submitGhlRetry(render);
+  }
+
+  async function submitGhlRetry(render: Render, scheduleAt?: string) {
+    if (!project || ghlRetryBusy) return;
+    const activeProjectId = project.id;
+    ghlRetryBusy = render.id;
+    try {
+      const updated = await retryGhlDelivery(
+        activeProjectId,
+        render.id,
+        scheduleAt ? { schedule_at: scheduleAt } : {},
+      );
+      if (!project || project.id !== activeProjectId) return;
+      renders = renders.map((r) => (r.id === updated.id ? updated : r));
+      if (ghlRetryForm) ghlRetryForm = null;
+      if (isGhlDeliveryActive(updated.ghl_delivery_status)) {
+        startDeliveryPoll(activeProjectId, updated.id);
+      }
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      if (ghlRetryForm) {
+        ghlRetryForm = { ...ghlRetryForm, note: text, busy: false };
+      } else {
+        message = text;
+      }
+    } finally {
+      ghlRetryBusy = null;
+    }
+  }
+
+  function submitGhlRetryForm() {
+    const form = ghlRetryForm;
+    if (!form) return;
+    if (!form.scheduleAt.trim()) {
+      ghlRetryForm = { ...form, note: "Choose a new schedule date/time." };
+      return;
+    }
+    const when = new Date(form.scheduleAt);
+    if (!Number.isFinite(when.getTime())) {
+      ghlRetryForm = { ...form, note: "The schedule date/time is not valid." };
+      return;
+    }
+    if (when.getTime() < Date.now() + 60_000) {
+      ghlRetryForm = { ...form, note: "Choose a time at least 1 minute in the future." };
+      return;
+    }
+    ghlRetryForm = { ...form, busy: true, note: "" };
+    void submitGhlRetry(form.render, when.toISOString());
   }
 
   function watchRender(projectId: string, renderId: string) {
@@ -976,6 +1175,48 @@
                           </span>
                         </div>
                         <div class="render-desc">{describeRender(r)}</div>
+                        {#if ghlDeliveryRequested(r)}
+                          <div class="ghl-delivery-summary">
+                            {#if r.ghl_upload_media || r.ghl_social_account_ids_json !== null}
+                              <div class="ghl-line {r.ghl_media_status}">
+                                <span class="ghl-dot" aria-hidden="true"></span>
+                                <span class="ghl-label">Media Library</span>
+                                <span class="ghl-value">{ghlMediaStatusText(r)}</span>
+                                {#if r.ghl_media_status === "uploaded" && r.ghl_media_url}
+                                  <a href={r.ghl_media_url} target="_blank" rel="noreferrer">open</a>
+                                {/if}
+                              </div>
+                              {#if r.ghl_media_status === "failed" && r.ghl_media_error}
+                                <p class="ghl-line-error">{r.ghl_media_error}</p>
+                              {/if}
+                            {/if}
+                            {#if r.ghl_social_account_ids_json !== null}
+                              <div class="ghl-line {r.ghl_social_status}">
+                                <span class="ghl-dot" aria-hidden="true"></span>
+                                <span class="ghl-label">Social post</span>
+                                <span class="ghl-value">{ghlSocialStatusText(r)}</span>
+                              </div>
+                              {#if r.ghl_social_status === "failed" && r.ghl_social_error}
+                                <p class="ghl-line-error">{r.ghl_social_error}</p>
+                              {/if}
+                              {#if r.ghl_social_status === "scheduled" && r.ghl_social_post_id}
+                                <p class="ghl-meta">Post ID {r.ghl_social_post_id}</p>
+                              {/if}
+                            {/if}
+                            {#if r.ghl_delivery_status === "failed" && r.ghl_delivery_error && r.ghl_media_status !== "failed" && r.ghl_social_status !== "failed"}
+                              <p class="ghl-line-error">{r.ghl_delivery_error}</p>
+                            {/if}
+                            {#if ghlNeedsRetry(r)}
+                              <button
+                                class="ghost tiny ghl-retry-button"
+                                onclick={() => requestGhlRetry(r)}
+                                disabled={ghlRetryBusy === r.id}
+                              >
+                                {ghlRetryBusy === r.id ? "Retrying…" : "Retry GHL delivery"}
+                              </button>
+                            {/if}
+                          </div>
+                        {/if}
                         <div class="render-actions">
                           {#if r.status === "queued" || r.status === "running" || r.status === "cancelling"}
                             <button class="ghost small" onclick={() => void doCancel(r.id)}>
@@ -1225,6 +1466,57 @@
           <button class="ghost" onclick={closeFeedback} disabled={feedbackBusy}>Cancel</button>
         </div>
       </section>
+    </div>
+  {/if}
+
+  {#if ghlRetryForm}
+    <div class="modal-backdrop">
+      <div
+        class="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Retry GoHighLevel delivery"
+      >
+        <h2>Retry GoHighLevel delivery</h2>
+        <p class="hint">
+          The originally scheduled time has passed. Pick a new time for the GoHighLevel
+          social post; the exported video is reused without re-rendering.
+        </p>
+        {#if ghlRetryForm.note}<p class="error">{ghlRetryForm.note}</p>{/if}
+        <label>
+          New schedule time (local)
+          <input
+            type="datetime-local"
+            min={minRetryScheduleInput()}
+            step="60"
+            value={ghlRetryForm.scheduleAt}
+            oninput={(event: Event) => {
+              if (ghlRetryForm) {
+                ghlRetryForm = {
+                  ...ghlRetryForm,
+                  scheduleAt: (event.currentTarget as HTMLInputElement).value,
+                };
+              }
+            }}
+          />
+        </label>
+        <div class="row">
+          <button
+            class="primary"
+            onclick={submitGhlRetryForm}
+            disabled={ghlRetryForm.busy}
+          >
+            {ghlRetryForm.busy ? "Retrying…" : "Retry delivery"}
+          </button>
+          <button
+            class="ghost"
+            onclick={() => (ghlRetryForm = null)}
+            disabled={ghlRetryForm.busy}
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
     </div>
   {/if}
 {/if}

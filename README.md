@@ -366,6 +366,18 @@ and **Request a feature** files the same report shape without a
 playback snapshot. Reports are listed per project with their Markdown
 and screenshot, and can be triaged `open`/`reviewed`/`planned`/`declined`.
 
+Full exports can also be delivered to the signed-in project's
+**GoHighLevel** workspace from the Export panel: upload the finished video
+to the **GHL Media Library**, and optionally schedule it as a **Social
+Planner post** (pick connected accounts, caption, post/reel type and
+publish time). Delivery runs automatically after the video finishes
+rendering; the Renders dropdown shows each stage's status, links to the
+uploaded media, and offers a retry (reusing the uploaded video and letting
+a passed publish time be rescheduled) if GHL rejects a step. The GHL
+marketplace app and `GHL_SCOPE` need `medias.write`,
+`socialplanner/account.readonly` and `socialplanner/post.write` enabled;
+see `crates/service/README.md` for the OAuth/reconnect details.
+
 The shared report model lives in `crates/feedback` (JSON schema 1,
 Markdown renderer, local bundle store); the API persists the JSON and
 the `report.json` / `report.md` / `screenshot.png` bundle under

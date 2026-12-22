@@ -48,8 +48,11 @@ pub struct Config {
     /// Scopes requested at authorization. `locations.readonly` is
     /// required for the location name; `users.readonly` is optional and
     /// only works if it is also enabled on the marketplace app (it fills
-    /// in the signed-in user's name/email). Refresh tokens are issued
-    /// automatically by GHL — there is no `offline_access` scope.
+    /// in the signed-in user's name/email). The `medias.write` and
+    /// `socialplanner/*` scopes enable Media Library uploads and
+    /// scheduled Social Planner posts on finished exports. Refresh tokens
+    /// are issued automatically by GHL — there is no `offline_access`
+    /// scope.
     pub ghl_scope: String,
     /// Optional GHL app version id (`version_id`) pinned on the authorize
     /// URL. When unset, GHL's chooselocation page picks the app's live
@@ -223,7 +226,10 @@ impl Config {
                 "https://services.leadconnectorhq.com/oauth/token",
             ),
             ghl_api_base: env_or("GHL_API_BASE", "https://services.leadconnectorhq.com"),
-            ghl_scope: env_or("GHL_SCOPE", "locations.readonly oauth.readonly"),
+            ghl_scope: env_or(
+                "GHL_SCOPE",
+                "locations.readonly oauth.readonly medias.write socialplanner/account.readonly socialplanner/post.write",
+            ),
             ghl_version_id: std::env::var("GHL_VERSION_ID")
                 .ok()
                 .filter(|value| !value.is_empty()),

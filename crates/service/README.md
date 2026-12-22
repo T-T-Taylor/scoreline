@@ -78,7 +78,7 @@ sheet-band loops are many times slower in a debug build:
 | `GHL_AUTHORIZE_URL` | `https://marketplace.gohighlevel.com` | chooselocation base (use `marketplace.leadconnectorhq.com` for white-label) |
 | `GHL_TOKEN_URL` | `https://services.leadconnectorhq.com/oauth/token` | |
 | `GHL_API_BASE` | `https://services.leadconnectorhq.com` | `GET /locations/{id}` and `GET /users/{id}` |
-| `GHL_SCOPE` | `locations.readonly oauth.readonly` | must be enabled on the app's live version; add `users.readonly` for real user names/emails |
+| `GHL_SCOPE` | `locations.readonly oauth.readonly medias.write socialplanner/account.readonly socialplanner/post.write` | must be enabled on the app's live version; add `users.readonly` for real user names/emails; the last three scopes enable GHL Media Library / Social Planner export delivery (reconnect once after adding them) |
 | `GHL_VERSION_ID` | — | optional `version_id` pin for the authorize URL (from the portal Install Link) |
 | `SCORELINE_PDFIUM_LIB` | — | path to `libpdfium.so` (pipeline) |
 
@@ -122,18 +122,28 @@ POST  /api/projects/{p}/renders             { score_asset_id, recording_asset_id
                                               falling_style?: "classic"|"neon"|"minimal",
                                               theme?, band?, start_sec?, end_sec?,
                                               opacity?, background_asset_id?,
+                                              ghl?: { upload_media, social_post?: {
+                                                account_ids, caption, schedule_at,
+                                                post_type?: "post"|"reel" } },
                                               timeout_sec?, timeout_text?,
                                               timeout_text_scale?, timeout_text_style?,
                                               timeout_text_color?,
                                               output_width?, output_height?, crop?,
                                               preview? } → render
 GET   /api/projects/{p}/renders             → [render]
-GET   /api/projects/{p}/renders/{r}         → render (status, progress_json, error, result_key)
+GET   /api/projects/{p}/renders/{r}         → render (status, progress_json, error, result_key,
+                                              GHL delivery request/status fields)
 POST  /api/projects/{p}/renders/{r}/cancel  → render (status: cancelling)
+POST  /api/projects/{p}/renders/{r}/ghl-delivery/retry
+                                              { schedule_at? } → render (re-queues failed GHL delivery;
+                                              reuses uploaded Media Library video)
 GET   /api/projects/{p}/renders/{r}/events  → SSE: event "progress" (Progress JSON),
                                               event "status" (final render), then close
 GET   /api/projects/{p}/renders/{r}/output  → annotated MP4 (when completed; inline for <video>,
                                               supports Range; ?download=1 saves)
+GET   /api/ghl/social-accounts              → { connected, login_available, accounts: [
+                                              { id, name, platform, kind, is_expired } ],
+                                              error, reconnect_required }
 
 POST  /api/feedback                         { FeedbackReport } → feedback row
 GET   /api/feedback?project_id=&kind=       → [feedback row]
@@ -304,6 +314,51 @@ API process seeing that lease answers `202 building` and polls the shared
 crashes mid-build, the lease expires within 45 s and the next poll claims
 it and restarts the build. A finished/failed build releases its lease (and
 writes `error.json` on failure); expired rows are swept by housekeeping.
+
+### GoHighLevel export delivery
+
+Full exports can optionally be delivered to the tenant's GoHighLevel
+workspace after the MP4 finishes encoding (quick drafts are never
+delivered):
+
+1. **Media Library** — `POST {GHL_API_BASE}/medias/upload-file` streams the
+   rendered MP4 as multipart form data (`file`, `name`; `Version: v3`,
+   `medias.write`). GHL caps video uploads at 500 MB. The returned
+   `{ fileId, url }` is stored on the render (`ghl_media_*`).
+2. **Scheduled Social Planner post** — when `ghl.social_post` is present
+   (which automatically includes the Media Library upload), the worker
+   calls `POST {GHL_API_BASE}/social-media-posting/{locationId}/posts` with
+   `status: "scheduled"`, `scheduleDate`, the selected `accountIds`, the
+   caption (`summary`) and `media: [{ url, type: "video/mp4" }]`
+   (`socialplanner/post.write`). GHL requires a schedule time at least one
+   minute ahead; if the original time passes while rendering, the worker
+   records a clear failure and the Renders panel offers a retry that asks
+   for a new time.
+3. **Social account picker** — `GET /api/ghl/social-accounts` refreshes the
+   tenant token when needed, lists `GET /social-media-posting/{locationId}/accounts`
+   (`socialplanner/account.readonly`) and returns reconnect guidance when
+   the stored token lacks the scopes.
+
+The worker performs delivery after storing the MP4 and before marking the
+render `completed`, so the SSE stream's final status event already carries
+the outcome; delivery progress lines (`GhlDelivery`) appear in the live
+log. A delivery failure never fails or discards the render: the video stays
+completed and `ghl_delivery_status = failed` with per-stage errors is shown
+in the Renders dropdown. `POST .../ghl-delivery/retry` re-queues the
+delivery task for a completed render (workers claim `ghl_delivery_status =
+queued` rows separately, heartbeat them, and requeue interrupted retries
+after the lease). An already uploaded Media Library file is reused on retry.
+Tenant access tokens are refreshed under a row lock when they are within
+two minutes of expiry (or rejected once with a generic 401) and the new
+access/refresh tokens and granted scope are saved on `tenants`.
+
+The marketplace app must have `medias.write`,
+`socialplanner/account.readonly` and `socialplanner/post.write` enabled on
+its live version and `GHL_SCOPE` must request them. Tokens issued before
+those scopes were added do not gain them automatically: users reconnect
+GoHighLevel once (the Export panel shows a **Reconnect GoHighLevel**
+button when the accounts call reports a permission problem). The API logs
+a startup warning when `GHL_SCOPE` omits any of the three scopes.
 
 ### Render workers and scaling
 

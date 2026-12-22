@@ -19,6 +19,15 @@ pub fn status_is_terminal(status: &str) -> bool {
     matches!(status, STATUS_COMPLETED | STATUS_FAILED | STATUS_CANCELLED)
 }
 
+/// GHL delivery status values stored on a render.
+pub const GHL_DELIVERY_NONE: &str = "none";
+pub const GHL_DELIVERY_PENDING: &str = "pending";
+pub const GHL_DELIVERY_QUEUED: &str = "queued";
+pub const GHL_DELIVERY_UPLOADING: &str = "uploading";
+pub const GHL_DELIVERY_SCHEDULING: &str = "scheduling";
+pub const GHL_DELIVERY_COMPLETED: &str = "completed";
+pub const GHL_DELIVERY_FAILED: &str = "failed";
+
 /// Asset kinds.
 pub const KIND_SCORE: &str = "score";
 pub const KIND_RECORDING: &str = "recording";
@@ -119,6 +128,37 @@ pub struct Render {
     /// Quick low-res draft (`ultrafast` + downscaled source) for the
     /// settings loop — cheap to iterate on, not for delivery.
     pub preview: bool,
+    /// GoHighLevel Media Library upload requested for this render.
+    pub ghl_upload_media: bool,
+    /// JSON array of GHL Social Planner account ids when a scheduled post
+    /// was requested (`NULL` otherwise).
+    pub ghl_social_account_ids_json: Option<String>,
+    /// Caption for the scheduled GHL social post.
+    pub ghl_social_caption: Option<String>,
+    /// When the GHL social post should publish (UTC).
+    pub ghl_social_schedule_at: Option<DateTime<Utc>>,
+    /// GHL post format: `post` or `reel`.
+    pub ghl_social_post_type: String,
+    /// GHL user id of the person who requested the export, passed to
+    /// Social Planner when creating the post.
+    pub ghl_user_id: Option<String>,
+    /// Overall GoHighLevel delivery state (`none`, `pending`, `queued`,
+    /// `uploading`, `scheduling`, `completed`, `failed`).
+    pub ghl_delivery_status: String,
+    /// Summary error for the overall GoHighLevel delivery.
+    pub ghl_delivery_error: Option<String>,
+    /// Media Library upload state (`none`, `pending`, `uploading`,
+    /// `uploaded`, `failed`).
+    pub ghl_media_status: String,
+    pub ghl_media_file_id: Option<String>,
+    pub ghl_media_url: Option<String>,
+    pub ghl_media_error: Option<String>,
+    /// Scheduled social post state (`none`, `pending`, `scheduling`,
+    /// `scheduled`, `failed`).
+    pub ghl_social_status: String,
+    pub ghl_social_post_id: Option<String>,
+    pub ghl_social_error: Option<String>,
+    pub ghl_delivery_updated_at: Option<DateTime<Utc>>,
     pub status: String,
     pub progress_json: Option<String>,
     pub error: Option<String>,
@@ -158,6 +198,11 @@ pub struct RenderInput {
     /// Optional background asset (image or video) replacing the
     /// recording's video picture in the export and preview.
     pub background_asset_id: Option<String>,
+    /// Optional GoHighLevel delivery: upload the finished video to the
+    /// tenant's GHL Media Library and/or schedule a GHL Social Planner
+    /// post that uses it. Ignored/forbidden for quick drafts.
+    #[serde(default)]
+    pub ghl: Option<GhlDeliveryInput>,
     /// Falling-notes visual variant: `classic`, `neon`, or `minimal`.
     pub falling_style: Option<String>,
     /// Seconds from the start of the rendered video after which the
@@ -184,6 +229,49 @@ pub struct RenderInput {
     pub preview: bool,
 }
 
+/// GoHighLevel delivery options on a render request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GhlDeliveryInput {
+    /// Upload the finished video to the tenant's GHL Media Library.
+    /// Automatically true when `social_post` is set, because Social
+    /// Planner posts need a GHL-hosted media URL.
+    #[serde(default)]
+    pub upload_media: bool,
+    /// Schedule a GoHighLevel Social Planner post using the uploaded
+    /// video.
+    #[serde(default)]
+    pub social_post: Option<GhlSocialPostInput>,
+}
+
+/// One scheduled GoHighLevel social post.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GhlSocialPostInput {
+    /// GHL Social Planner account ids (from `GET /social-media-posting/…/accounts`).
+    pub account_ids: Vec<String>,
+    /// Post caption (may be empty).
+    #[serde(default)]
+    pub caption: String,
+    /// RFC 3339 timestamp; converted to UTC and stored as `TIMESTAMPTZ`.
+    pub schedule_at: String,
+    /// `post` (default) or `reel`.
+    #[serde(default = "default_ghl_post_type")]
+    pub post_type: String,
+}
+
+pub fn default_ghl_post_type() -> String {
+    "post".to_string()
+}
+
+/// Normalized GoHighLevel delivery request ready for the `renders` row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GhlDeliveryPlan {
+    pub upload_media: bool,
+    pub social_account_ids: Option<Vec<String>>,
+    pub social_caption: Option<String>,
+    pub social_schedule_at: Option<DateTime<Utc>>,
+    pub social_post_type: String,
+}
+
 /// One tenant: a GHL `location_id` in production, the `local` tenant in
 /// dev. Carries its GHL OAuth tokens so later API calls (refresh,
 /// notifications) can act as the tenant.
@@ -195,6 +283,7 @@ pub struct Tenant {
     pub ghl_access_token: Option<String>,
     pub ghl_refresh_token: Option<String>,
     pub ghl_expires_at: Option<DateTime<Utc>>,
+    pub ghl_scope: Option<String>,
     pub status: String,
 }
 
