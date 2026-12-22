@@ -190,6 +190,21 @@ const SCHEMA: &[&str] = &[
     )",
     "CREATE INDEX IF NOT EXISTS uploads_tenant_idx ON uploads (tenant_id, updated_at DESC)",
     "CREATE INDEX IF NOT EXISTS uploads_project_idx ON uploads (project_id, updated_at DESC)",
+    // Per-user bearer tokens for external MCP clients (team chat bots).
+    // Only the SHA-256 hash is stored; the plaintext token is shown once
+    // when it is created and can be revoked at any time.
+    "CREATE TABLE IF NOT EXISTS mcp_tokens (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        user_id TEXT,
+        name TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        token_prefix TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        last_used_at TIMESTAMPTZ,
+        revoked_at TIMESTAMPTZ
+    )",
+    "CREATE INDEX IF NOT EXISTS mcp_tokens_tenant_idx ON mcp_tokens (tenant_id, created_at DESC)",
     // Cross-process live-preview build leases: only the holder builds a
     // pair; other API replicas report "building". Expired leases are
     // reclaimed automatically, so a crashed API never wedges a pair.

@@ -15,6 +15,8 @@ pub enum ApiError {
     #[error("unauthorized")]
     Unauthorized,
     #[error("{0}")]
+    Forbidden(String),
+    #[error("{0}")]
     Conflict(String),
     #[error("{0}")]
     TooManyRequests(String),
@@ -44,6 +46,7 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(message) => (StatusCode::BAD_REQUEST, message.clone()),
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
             ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".into()),
+            ApiError::Forbidden(message) => (StatusCode::FORBIDDEN, message.clone()),
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message.clone()),
             ApiError::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message.clone()),
             ApiError::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message.clone()),

@@ -23,6 +23,7 @@ use chrono::{TimeDelta, Utc};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::config::Config;
@@ -78,6 +79,14 @@ pub enum AuthContext {
         name: String,
         email: Option<String>,
     },
+    /// Tenant-scoped bearer token created for an external MCP client
+    /// (a team member's chat bot). Carries the creating user so GHL
+    /// Social Planner posts keep their author.
+    McpToken {
+        token_id: String,
+        user_id: Option<String>,
+        tenant_id: String,
+    },
     /// Phase-1 API key fallback; everything scopes to the `local` tenant.
     ApiKey,
 }
@@ -86,19 +95,111 @@ impl AuthContext {
     /// The tenant every row touched by this request belongs to.
     pub fn tenant_id(&self) -> &str {
         match self {
-            Self::Session { tenant_id, .. } => tenant_id,
+            Self::Session { tenant_id, .. } | Self::McpToken { tenant_id, .. } => tenant_id,
             Self::ApiKey => LOCAL_TENANT,
         }
     }
 
-    /// The signed-in user's id, when the session carries one (the API
+    /// The signed-in user's id, when the credential carries one (the API
     /// key fallback has no user).
     pub fn user_id(&self) -> Option<&str> {
         match self {
             Self::Session { user_id, .. } => Some(user_id),
+            Self::McpToken { user_id, .. } => user_id.as_deref(),
             Self::ApiKey => None,
         }
     }
+
+    /// True for a browser session or the shared tooling key. MCP tokens
+    /// are deliberately excluded from minting/list/revoking more tokens.
+    pub fn can_manage_mcp_tokens(&self) -> bool {
+        matches!(self, Self::Session { .. } | Self::ApiKey)
+    }
+}
+
+/// Prefix for tenant-scoped MCP bearer tokens. The prefix makes tokens
+/// easy to recognize (and to scrub from logs) without being secret.
+pub const MCP_TOKEN_PREFIX: &str = "slmcp_";
+
+/// Generates a fresh MCP token: `slmcp_` followed by 64 hex characters
+/// (256 bits from two v4 UUIDs).
+pub fn generate_mcp_token() -> String {
+    format!(
+        "{MCP_TOKEN_PREFIX}{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// SHA-256 hex digest stored in `mcp_tokens.token_hash`.
+pub fn hash_mcp_token(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Short, non-secret display prefix for the token list UI.
+pub fn mcp_token_preview(token: &str) -> String {
+    let short: String = token.chars().take(MCP_TOKEN_PREFIX.len() + 8).collect();
+    format!("{short}…")
+}
+
+/// Signed claims for a time-limited render output link returned to an
+/// MCP client (or anyone the link is shared with).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutputShareClaims {
+    /// Always `render_output`; separates these links from session JWTs.
+    pub typ: String,
+    /// tenants.id that owns the render.
+    pub tenant: String,
+    pub project: String,
+    pub render: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+/// Signs a time-limited download/playback link for a finished render.
+pub fn issue_output_share(
+    secret: &str,
+    tenant_id: &str,
+    project_id: &str,
+    render_id: &str,
+    ttl_secs: i64,
+) -> Result<String, ApiError> {
+    let now = Utc::now().timestamp();
+    let claims = OutputShareClaims {
+        typ: "render_output".into(),
+        tenant: tenant_id.to_string(),
+        project: project_id.to_string(),
+        render: render_id.to_string(),
+        iat: now,
+        exp: now + ttl_secs.max(60),
+    };
+    jsonwebtoken::encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(|error| ApiError::Internal(format!("signing output link: {error}")))
+}
+
+/// Verifies a render output share token.
+pub fn verify_output_share(secret: &str, token: &str) -> Result<OutputShareClaims, ApiError> {
+    let claims = jsonwebtoken::decode::<OutputShareClaims>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &Validation::new(Algorithm::HS256),
+    )
+    .map_err(|_| ApiError::Unauthorized)?
+    .claims;
+    if claims.typ != "render_output" {
+        return Err(ApiError::Unauthorized);
+    }
+    Ok(claims)
 }
 
 /// True when a request came directly from a loopback origin
@@ -1383,5 +1484,48 @@ mod tests {
             email: None,
         };
         assert_eq!(empty.display_name(), None);
+    }
+
+    #[test]
+    fn mcp_tokens_have_prefix_hash_and_preview() {
+        let token = generate_mcp_token();
+        assert!(token.starts_with(MCP_TOKEN_PREFIX));
+        assert_eq!(token.len(), MCP_TOKEN_PREFIX.len() + 64);
+        assert_ne!(token, generate_mcp_token());
+        let hash = hash_mcp_token(&token);
+        assert_eq!(hash.len(), 64);
+        assert_eq!(hash, hash_mcp_token(&token));
+        assert_ne!(hash, hash_mcp_token("slmcp_something_else"));
+        let preview = mcp_token_preview(&token);
+        assert!(preview.starts_with(MCP_TOKEN_PREFIX));
+        assert!(preview.ends_with('…'));
+        assert!(!preview.contains(&token[MCP_TOKEN_PREFIX.len() + 8..]));
+    }
+
+    #[test]
+    fn output_share_tokens_carry_render_scope_and_expire() {
+        let secret = "test-secret-for-output-share-0123456789";
+        let token = issue_output_share(secret, "tenant-1", "proj-1", "render-1", 300).unwrap();
+        let claims = verify_output_share(secret, &token).unwrap();
+        assert_eq!(claims.typ, "render_output");
+        assert_eq!(claims.tenant, "tenant-1");
+        assert_eq!(claims.project, "proj-1");
+        assert_eq!(claims.render, "render-1");
+        assert!(claims.exp > claims.iat);
+        assert!(verify_output_share("wrong-secret", &token).is_err());
+        // Session JWTs are not accepted as output share tokens.
+        let session = issue_session(
+            secret,
+            &SessionClaims {
+                sub: "u1".into(),
+                tenant: "tenant-1".into(),
+                name: "Ada".into(),
+                email: None,
+                iat: Utc::now().timestamp(),
+                exp: Utc::now().timestamp() + 300,
+            },
+        )
+        .unwrap();
+        assert!(verify_output_share(secret, &session).is_err());
     }
 }

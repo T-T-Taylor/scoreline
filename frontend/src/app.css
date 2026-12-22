@@ -2580,3 +2580,202 @@ textarea {
 .ghl-expired-hint {
   color: #ecc560;
 }
+
+/* ---- MCP / chat bot connection modal --------------------------------- */
+
+.modal.mcp-modal {
+  width: min(43rem, 100%);
+}
+
+.mcp-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.8rem;
+}
+
+.mcp-head h2 {
+  margin: 0 0 0.25rem;
+}
+
+.mcp-head .hint {
+  margin: 0;
+}
+
+.mcp-endpoint-box,
+.mcp-created,
+.mcp-section {
+  background: var(--stage);
+  border: 1px solid var(--panel-edge);
+  border-radius: 10px;
+  padding: 0.75rem 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.mcp-created {
+  border-color: color-mix(in srgb, var(--accent-mint) 50%, var(--panel-edge));
+}
+
+.mcp-endpoint-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.mcp-endpoint-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.mcp-endpoint-text code,
+.mcp-secret,
+.mcp-token-info code {
+  font-size: 0.82rem;
+  color: var(--text);
+}
+
+.mcp-endpoint-text code {
+  overflow-wrap: anywhere;
+}
+
+.mcp-endpoint-box .hint,
+.mcp-created .hint {
+  margin: 0;
+}
+
+.mcp-copy-note {
+  color: var(--accent-mint) !important;
+}
+
+.mcp-secret-row {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  background: var(--panel);
+  border: 1px solid var(--panel-edge);
+  border-radius: 8px;
+  padding: 0.45rem 0.55rem;
+}
+
+.mcp-secret {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.mcp-created-actions {
+  gap: 0.5rem;
+}
+
+.mcp-snippet-label {
+  font-size: 0.78rem;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.mcp-snippet {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.74rem;
+  line-height: 1.35;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--panel-edge);
+  border-radius: 8px;
+  padding: 0.5rem 0.55rem;
+  resize: none;
+  width: 100%;
+}
+
+.mcp-create-row {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.mcp-create-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.mcp-token-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.mcp-token-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  background: var(--panel);
+  border: 1px solid var(--panel-edge);
+  border-radius: 8px;
+  padding: 0.5rem 0.6rem;
+}
+
+.mcp-token-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.mcp-token-info .muted {
+  font-size: 0.76rem;
+  overflow-wrap: anywhere;
+}
+
+.mcp-help {
+  font-size: 0.86rem;
+  color: var(--muted);
+}
+
+.mcp-help summary {
+  cursor: pointer;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.mcp-help ul {
+  margin: 0.5rem 0 0.35rem;
+  padding-left: 1.2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+}
+
+.mcp-help .hint {
+  margin: 0;
+}
+
+@media (max-width: 560px) {
+  .mcp-endpoint-row,
+  .mcp-secret-row,
+  .mcp-token-row {
+    flex-wrap: wrap;
+  }
+
+  .mcp-secret-row .primary,
+  .mcp-token-row .ghost {
+    flex: none;
+  }
+
+  .mcp-create-row {
+    flex-wrap: wrap;
+  }
+
+  .mcp-create-row input {
+    flex-basis: 100%;
+  }
+}

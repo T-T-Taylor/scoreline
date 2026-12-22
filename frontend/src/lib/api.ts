@@ -921,3 +921,48 @@ export function formatBytes(bytes: number): string {
   }
   return `${value.toFixed(value < 10 ? 1 : 0)} ${unit}`;
 }
+// ---------------------------------------------------------------------------
+// MCP access (team chat bots)
+// ---------------------------------------------------------------------------
+
+export interface McpToken {
+  id: string;
+  name: string;
+  token_prefix: string;
+  created_at: string;
+  last_used_at: string | null;
+  created_by: string | null;
+}
+
+export interface McpTokenCreated extends McpToken {
+  /** Plaintext token; only returned once at creation time. */
+  token: string;
+}
+
+export function listMcpTokens(): Promise<McpToken[]> {
+  return request<McpToken[]>("/api/mcp/tokens");
+}
+
+export function createMcpToken(name: string): Promise<McpTokenCreated> {
+  return request<McpTokenCreated>("/api/mcp/tokens", {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ name }),
+  });
+}
+
+export async function revokeMcpToken(tokenId: string): Promise<void> {
+  const res = await fetch(`/api/mcp/tokens/${encodeURIComponent(tokenId)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    try {
+      const body = await res.json();
+      if (typeof body?.error === "string") message = body.error;
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new Error(message);
+  }
+}

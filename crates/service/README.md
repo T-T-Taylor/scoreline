@@ -152,6 +152,63 @@ POST  /api/feedback/{id}/status             { status: open|reviewed|planned|decl
 GET   /api/feedback/{id}/report             → report.json
 GET   /api/feedback/{id}/markdown           → report.md
 GET   /api/feedback/{id}/screenshot         → screenshot.png (when attached)
+
+GET   /api/mcp/tokens                       → [MCP token] (prefix/creator/last used; never the secret)
+POST  /api/mcp/tokens                       { name } → { token, ...record } (secret shown once)
+DELETE /api/mcp/tokens/{id}                 → 204, revokes the token immediately
+POST  /mcp                                  → MCP Streamable HTTP endpoint (JSON-RPC 2.0)
+GET   /api/share/render-output?token=…      → signed temporary playback/download link for one MP4
+```
+
+## MCP server (team chat bots)
+
+Team members can drive Scoreline from an MCP-capable chat bot. The API
+serves a stateless **MCP Streamable HTTP** endpoint at `POST /mcp`
+(`initialize`, `ping`, `tools/list`, `tools/call`; JSON responses, or a
+single SSE event when a client only accepts `text/event-stream`).
+
+**Authentication.** Sign in to the web app and click **Connect AI** in the
+top bar (Projects dashboard or workspace). Create a named token there and
+copy it immediately — only its SHA-256 hash is stored. Each token is
+scoped to that user's tenant and remembers the creating user so GHL
+Social Planner posts keep their author. Send it as
+`Authorization: Bearer slmcp_…` (or `X-Api-Key`); clients that can only
+configure a URL may use `https://…/mcp?token=slmcp_…`. Tokens can be
+listed and revoked from the same dialog; revocation takes effect on the
+next request.
+
+```json
+{
+  "mcpServers": {
+    "scoreline": {
+      "type": "http",
+      "url": "https://scoreline.trafficgrowthpros.com/mcp",
+      "headers": { "Authorization": "Bearer slmcp_…" }
+    }
+  }
+}
+```
+
+**Tools.** `list_projects`, `get_project`, `create_project`,
+`list_renders`, `get_render`, `create_export`, `cancel_render`,
+`retry_ghl_delivery`, `get_render_output_link`,
+`get_ghl_social_accounts`. `create_export` accepts the same options as
+`POST /api/projects/{p}/renders` (clip window, style, theme/band, crop and
+keyframes, output size, teaser promo, GHL delivery) but always creates a
+full-quality export (`preview` is rejected, quick drafts stay web-only).
+It validates and rate-limits through the same shared `ops` layer as the
+HTTP API. `get_render` exposes progress, errors and GHL delivery stages;
+finished exports get a temporary signed output link (24 h by default,
+up to 30 days). All tools are tenant-scoped by the bearer token.
+
+Example:
+
+```console
+$ curl -sS https://scoreline.trafficgrowthpros.com/mcp \
+    -H "Authorization: Bearer $SCORELINE_MCP_TOKEN" \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
 Feedback rows are tenant-scoped and live in `feedback`, with the full

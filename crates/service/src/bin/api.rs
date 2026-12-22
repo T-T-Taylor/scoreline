@@ -33,21 +33,18 @@ use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio_util::io::ReaderStream;
 
-use scoreline_core::{
-    Color, CropKeyframe, FallingStyle, Theme, TimeoutTextStyle, DEFAULT_TIMEOUT_TEXT_SCALE,
-    DEFAULT_TIMEOUT_TEXT_X, DEFAULT_TIMEOUT_TEXT_Y, TIMEOUT_TEXT_SCALE_MAX, TIMEOUT_TEXT_SCALE_MIN,
-};
 use scoreline_feedback::{FeedbackReport, SCHEMA_VERSION};
 
 use scoreline_service::auth::{self, AuthContext};
 use scoreline_service::error::ApiError;
 use scoreline_service::ghl;
 use scoreline_service::housekeeping::upload_temp_path;
+use scoreline_service::mcp;
 use scoreline_service::models::{
-    default_ghl_post_type, infer_kind, is_image_extension, is_video_extension, Asset, FeedbackRow,
-    Project, Render, RenderInput, GHL_DELIVERY_COMPLETED, GHL_DELIVERY_NONE, GHL_DELIVERY_PENDING,
-    KIND_BACKGROUND, KIND_RECORDING, KIND_SCORE,
+    infer_kind, is_image_extension, is_video_extension, Asset, FeedbackRow, Project, Render,
+    RenderInput, KIND_BACKGROUND, KIND_RECORDING, KIND_SCORE,
 };
+use scoreline_service::ops::{self, check_rate, ensure_project};
 use scoreline_service::preview::{self, PreviewBundle};
 use scoreline_service::AppState;
 
@@ -62,8 +59,6 @@ const UPLOAD_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 /// while streaming and never buffered in memory; clients should follow
 /// `chunk_size` from the upload session.
 const MAX_UPLOAD_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
-/// Upper bound on moving crop-frame keyframes in one render request.
-const MAX_CROP_KEYFRAMES: usize = 500;
 
 /// Builds the API router. Accepts session cookies or `X-Api-Key`;
 /// optionally serves the built frontend from `SCORELINE_STATIC_DIR`.
@@ -75,6 +70,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/dev", post(auth::dev_login))
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/me", get(auth::me))
+        .route(
+            "/api/mcp/tokens",
+            get(list_mcp_tokens).post(create_mcp_token),
+        )
+        .route("/api/mcp/tokens/{token_id}", delete(revoke_mcp_token))
+        .route("/mcp", post(mcp::http_post).get(mcp::http_get).delete(mcp::http_delete))
+        .route("/api/share/render-output", get(share_render_output))
         .route("/api/projects", post(create_project).get(list_projects))
         .route("/api/projects/{project_id}", delete(delete_project))
         .route(
@@ -254,7 +256,7 @@ async fn main() -> anyhow::Result<()> {
 /// read via `Extension<AuthContext>`.
 async fn require_auth(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    if path == "/health" || path.starts_with("/api/auth/") {
+    if path == "/health" || path.starts_with("/api/auth/") || path == "/api/share/render-output" {
         return next.run(request).await;
     }
 
@@ -269,25 +271,73 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
     }
 
     // Tooling and the native preview send the shared API key either as
-    // `X-Api-Key` or as a bearer token (the preview's upload path).
-    let api_key = request
+    // `X-Api-Key` or as a bearer token (the preview's upload path). MCP
+    // clients use a tenant-scoped `slmcp_…` bearer token; clients that
+    // can only configure a URL may pass it as `?token=` on `/mcp`.
+    let mut credential = request
         .headers()
         .get("x-api-key")
         .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .or_else(|| {
             request
                 .headers()
                 .get(header::AUTHORIZATION)
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.strip_prefix("Bearer "))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .map(str::to_owned);
+    if credential.is_none() && path == "/mcp" {
+        credential = request.uri().query().and_then(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .find(|(key, _)| key == "token")
+                .map(|(_, value)| value.into_owned())
         });
-    let key_matches = api_key.is_some_and(|key| key == state.config.api_key);
-    if key_matches {
-        request.extensions_mut().insert(AuthContext::ApiKey);
-        return next.run(request).await;
+    }
+    if let Some(token) = credential {
+        if token == state.config.api_key {
+            request.extensions_mut().insert(AuthContext::ApiKey);
+            return next.run(request).await;
+        }
+        let token_hash = auth::hash_mcp_token(&token);
+        let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, tenant_id, user_id FROM mcp_tokens
+              WHERE token_hash = $1 AND revoked_at IS NULL",
+        )
+        .bind(&token_hash)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+        if let Some((token_id, tenant_id, user_id)) = row {
+            // Best-effort activity timestamp, throttled so a busy bot does
+            // not write on every request.
+            let _ = sqlx::query(
+                "UPDATE mcp_tokens SET last_used_at = now()
+                  WHERE id = $1
+                    AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')",
+            )
+            .bind(&token_id)
+            .execute(&state.db)
+            .await;
+            request.extensions_mut().insert(AuthContext::McpToken {
+                token_id,
+                user_id,
+                tenant_id,
+            });
+            return next.run(request).await;
+        }
     }
 
-    StatusCode::UNAUTHORIZED.into_response()
+    let mut response = StatusCode::UNAUTHORIZED.into_response();
+    response.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        header::HeaderValue::from_static("Bearer"),
+    );
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -428,22 +478,7 @@ async fn create_project(
     Extension(ctx): Extension<AuthContext>,
     Json(body): Json<CreateProject>,
 ) -> Result<(StatusCode, Json<Project>), ApiError> {
-    check_rate(&state, ctx.tenant_id(), "projects")?;
-    let name = body.name.trim();
-    if name.is_empty() {
-        return Err(ApiError::BadRequest("project name is required".into()));
-    }
-    if name.chars().count() > 200 {
-        return Err(ApiError::BadRequest("project name is too long".into()));
-    }
-    let row = sqlx::query_as::<_, Project>(
-        "INSERT INTO projects (id, tenant_id, name) VALUES ($1, $2, $3) RETURNING *",
-    )
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(ctx.tenant_id())
-    .bind(name)
-    .fetch_one(&state.db)
-    .await?;
+    let row = ops::create_project(&state, &ctx, &body.name).await?;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
@@ -451,13 +486,7 @@ async fn list_projects(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<Vec<Project>>, ApiError> {
-    let rows = sqlx::query_as::<_, Project>(
-        "SELECT * FROM projects WHERE tenant_id = $1 ORDER BY created_at DESC",
-    )
-    .bind(ctx.tenant_id())
-    .fetch_all(&state.db)
-    .await?;
-    Ok(Json(rows))
+    Ok(Json(ops::list_projects(&state, &ctx).await?))
 }
 
 /// Deletes a project and everything under it: assets, renders and their
@@ -1235,315 +1264,7 @@ async fn create_render(
     Path(project): Path<ProjectId>,
     Json(body): Json<RenderInput>,
 ) -> Result<(StatusCode, Json<Render>), ApiError> {
-    ensure_project(&state, ctx.tenant_id(), &project.project_id).await?;
-    check_rate(&state, ctx.tenant_id(), "renders")?;
-
-    let score_kind = fetch_asset_kind(
-        &state,
-        ctx.tenant_id(),
-        &project.project_id,
-        &body.score_asset_id,
-    )
-    .await?;
-    if score_kind != "score" {
-        return Err(ApiError::BadRequest(
-            "score_asset_id must reference a PDF asset".into(),
-        ));
-    }
-    let recording_kind = fetch_asset_kind(
-        &state,
-        ctx.tenant_id(),
-        &project.project_id,
-        &body.recording_asset_id,
-    )
-    .await?;
-    if recording_kind != "recording" {
-        return Err(ApiError::BadRequest(
-            "recording_asset_id must reference a recording asset".into(),
-        ));
-    }
-    if let Some(background_id) = body.background_asset_id.as_deref() {
-        let background_kind =
-            fetch_asset_kind(&state, ctx.tenant_id(), &project.project_id, background_id).await?;
-        if background_kind != KIND_BACKGROUND {
-            return Err(ApiError::BadRequest(
-                "background_asset_id must reference a background asset".into(),
-            ));
-        }
-    }
-    let falling_style = match body.falling_style.as_deref() {
-        None => FallingStyle::Classic,
-        Some(value) => FallingStyle::parse(value).ok_or_else(|| {
-            ApiError::BadRequest(format!(
-                "falling_style must be 'classic', 'neon', or 'minimal', got {value}"
-            ))
-        })?,
-    };
-    let falling_style = falling_style.as_str().to_owned();
-    if let Some(seconds) = body.timeout_sec {
-        if !seconds.is_finite() || !(0.0..=86_400.0).contains(&seconds) {
-            return Err(ApiError::BadRequest(
-                "timeout_sec must be between 0 and 86400 seconds".into(),
-            ));
-        }
-    }
-    if body
-        .timeout_text
-        .as_deref()
-        .is_some_and(|text| text.chars().count() > 2000)
-    {
-        return Err(ApiError::BadRequest(
-            "timeout_text must be at most 2000 characters".into(),
-        ));
-    }
-    if let Some(scale) = body.timeout_text_scale {
-        if !scale.is_finite()
-            || !(f64::from(TIMEOUT_TEXT_SCALE_MIN)..=f64::from(TIMEOUT_TEXT_SCALE_MAX))
-                .contains(&scale)
-        {
-            return Err(ApiError::BadRequest(format!(
-                "timeout_text_scale must be between {TIMEOUT_TEXT_SCALE_MIN} and {TIMEOUT_TEXT_SCALE_MAX}"
-            )));
-        }
-    }
-    let timeout_text_style = match body.timeout_text_style.as_deref() {
-        None => TimeoutTextStyle::Bold,
-        Some(value) => TimeoutTextStyle::parse(value).ok_or_else(|| {
-            ApiError::BadRequest(format!(
-                "timeout_text_style must be 'bold', 'regular', 'italic', or 'bold-italic', got {value}"
-            ))
-        })?,
-    };
-    let timeout_text_style = timeout_text_style.as_str().to_owned();
-    let timeout_text_color = match body.timeout_text_color.as_deref() {
-        None => "#FFFFFF".to_owned(),
-        Some(value) => Color::from_hex(value)
-            .ok_or_else(|| {
-                ApiError::BadRequest(format!(
-                    "timeout_text_color must be a hex color like #RRGGBB, got {value}"
-                ))
-            })?
-            .to_hex(),
-    };
-    let timeout_text_scale = body
-        .timeout_text_scale
-        .unwrap_or(f64::from(DEFAULT_TIMEOUT_TEXT_SCALE));
-    let timeout_text_x = match body.timeout_text_x {
-        None => f64::from(DEFAULT_TIMEOUT_TEXT_X),
-        Some(value) if value.is_finite() && (0.0..=1.0).contains(&value) => value,
-        Some(_) => {
-            return Err(ApiError::BadRequest(
-                "timeout_text_x must be between 0 and 1".into(),
-            ))
-        }
-    };
-    let timeout_text_y = match body.timeout_text_y {
-        None => f64::from(DEFAULT_TIMEOUT_TEXT_Y),
-        Some(value) if value.is_finite() && (0.0..=1.0).contains(&value) => value,
-        Some(_) => {
-            return Err(ApiError::BadRequest(
-                "timeout_text_y must be between 0 and 1".into(),
-            ))
-        }
-    };
-
-    let style = body.style.unwrap_or_else(|| "sheet".into());
-    let style = style.to_ascii_lowercase();
-    if !matches!(style.as_str(), "sheet" | "falling") {
-        return Err(ApiError::BadRequest(format!(
-            "style must be 'sheet' or 'falling', got {style}"
-        )));
-    }
-    if body.start_sec.is_some() != body.end_sec.is_some() {
-        return Err(ApiError::BadRequest(
-            "start_sec and end_sec go together".into(),
-        ));
-    }
-    if let (Some(start), Some(end)) = (body.start_sec, body.end_sec) {
-        if !start.is_finite() || !end.is_finite() || start < 0.0 || end < start {
-            return Err(ApiError::BadRequest(
-                "window must satisfy 0 ≤ start_sec ≤ end_sec".into(),
-            ));
-        }
-    }
-    if body.output_width.is_some() != body.output_height.is_some() {
-        return Err(ApiError::BadRequest(
-            "output_width and output_height go together".into(),
-        ));
-    }
-    if let (Some(width), Some(height)) = (body.output_width, body.output_height) {
-        if !(2..=8192).contains(&width) || !(2..=8192).contains(&height) {
-            return Err(ApiError::BadRequest(
-                "output_width and output_height must be between 2 and 8192 px".into(),
-            ));
-        }
-    }
-    // Validate the overrides parse to real theme/band/crop types rather
-    // than storing user-supplied JSON the worker would choke on later.
-    let theme_json = validate_override::<Theme>(body.theme, "theme")?;
-    let band_json = validate_override::<scoreline_core::Rect>(body.band, "band")?;
-    let crop_json = match body.crop {
-        None => None,
-        Some(value) => {
-            let rect: scoreline_core::Rect = serde_json::from_value(value)
-                .map_err(|error| ApiError::BadRequest(format!("crop: {error}")))?;
-            if !rect.is_valid_crop() {
-                return Err(ApiError::BadRequest(
-                    "crop must be a normalized rectangle inside 0..1 with positive width and height"
-                        .into(),
-                ));
-            }
-            Some(
-                serde_json::to_string(&rect)
-                    .map_err(|error| ApiError::Internal(format!("serializing crop: {error}")))?,
-            )
-        }
-    };
-    let crop_keyframes_json = validate_crop_keyframes(body.crop_keyframes)?;
-
-    let ghl_plan =
-        ghl::normalize_delivery_input(body.ghl.clone(), body.preview, chrono::Utc::now())
-            .map_err(ApiError::BadRequest)?;
-    if ghl_plan.is_some() {
-        let connected = ghl::tenant_has_ghl_connection(&state.db, ctx.tenant_id()).await?;
-        if !connected {
-            return Err(ApiError::BadRequest(
-                "GoHighLevel delivery is only available when signed in with GoHighLevel.".into(),
-            ));
-        }
-    }
-    let ghl_user_id: Option<String> = if ghl_plan.is_some() {
-        match ctx.user_id() {
-            Some(user_id) => {
-                sqlx::query_scalar("SELECT ghl_user_id FROM users WHERE id = $1 AND tenant_id = $2")
-                    .bind(user_id)
-                    .bind(ctx.tenant_id())
-                    .fetch_optional(&state.db)
-                    .await?
-                    .flatten()
-                    // Fallback synthetic ids ("location-…") are not real GHL users.
-                    .filter(|id: &String| !id.trim().is_empty() && !id.starts_with("location-"))
-            }
-            None => None,
-        }
-    } else {
-        None
-    };
-    let ghl_upload_media = ghl_plan.as_ref().is_some_and(|plan| plan.upload_media);
-    let ghl_social_account_ids_json = match ghl_plan
-        .as_ref()
-        .and_then(|plan| plan.social_account_ids.as_ref())
-    {
-        Some(ids) => Some(serde_json::to_string(ids).map_err(|error| {
-            ApiError::Internal(format!("serializing social accounts: {error}"))
-        })?),
-        None => None,
-    };
-    let ghl_social_caption = ghl_plan
-        .as_ref()
-        .and_then(|plan| plan.social_caption.clone());
-    let ghl_social_schedule_at = ghl_plan.as_ref().and_then(|plan| plan.social_schedule_at);
-    let ghl_social_post_type = ghl_plan
-        .as_ref()
-        .map(|plan| plan.social_post_type.clone())
-        .unwrap_or_else(default_ghl_post_type);
-    let ghl_delivery_status = if ghl_plan.is_some() {
-        GHL_DELIVERY_PENDING
-    } else {
-        GHL_DELIVERY_NONE
-    };
-    let ghl_media_status = if ghl_upload_media { "pending" } else { "none" };
-    let ghl_social_status = if ghl_social_account_ids_json.is_some() {
-        "pending"
-    } else {
-        "none"
-    };
-    let ghl_delivery_updated_at = ghl_plan.is_some().then(chrono::Utc::now);
-
-    // Previews default to the first 15 s when the caller gave no window —
-    // the point is a fast look-check, not the whole song.
-    let (start_sec, end_sec) = if body.preview && body.start_sec.is_none() && body.end_sec.is_none()
-    {
-        (Some(0.0), Some(15.0))
-    } else {
-        (body.start_sec, body.end_sec)
-    };
-
-    // Serialize queue admission per tenant so parallel requests cannot
-    // overshoot the per-tenant active-render quota. The count includes
-    // every non-terminal render (queued, running, cancelling), keeping
-    // one workspace from monopolizing the shared FIFO.
-    let mut tx = state.db.begin().await?;
-    let _locked: Option<String> =
-        sqlx::query_scalar("SELECT id FROM tenants WHERE id = $1 FOR UPDATE")
-            .bind(ctx.tenant_id())
-            .fetch_optional(&mut *tx)
-            .await?;
-    let active: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM renders
-          WHERE tenant_id = $1 AND status IN ('queued', 'running', 'cancelling')",
-    )
-    .bind(ctx.tenant_id())
-    .fetch_one(&mut *tx)
-    .await?;
-    if active >= state.config.max_active_renders_per_tenant as i64 {
-        return Err(ApiError::TooManyRequests(format!(
-            "too many active renders (limit {}); wait for or cancel an existing render",
-            state.config.max_active_renders_per_tenant
-        )));
-    }
-    let row = sqlx::query_as::<_, Render>(
-        "INSERT INTO renders
-            (id, tenant_id, project_id, score_asset_id, recording_asset_id, style,
-             theme_json, band_json, start_sec, end_sec, opacity, output_width,
-             output_height, crop_json, crop_keyframes_json, background_asset_id,
-             falling_style, timeout_sec, timeout_text, timeout_text_scale,
-             timeout_text_style, timeout_text_color, timeout_text_x, timeout_text_y,
-             preview, ghl_upload_media, ghl_social_account_ids_json, ghl_social_caption,
-             ghl_social_schedule_at, ghl_social_post_type, ghl_user_id,
-             ghl_delivery_status, ghl_media_status, ghl_social_status,
-             ghl_delivery_updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35)
-         RETURNING *",
-    )
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(ctx.tenant_id())
-    .bind(&project.project_id)
-    .bind(&body.score_asset_id)
-    .bind(&body.recording_asset_id)
-    .bind(&style)
-    .bind(theme_json)
-    .bind(band_json)
-    .bind(start_sec)
-    .bind(end_sec)
-    .bind(body.opacity)
-    .bind(body.output_width.map(|value| value as i32))
-    .bind(body.output_height.map(|value| value as i32))
-    .bind(crop_json)
-    .bind(crop_keyframes_json)
-    .bind(&body.background_asset_id)
-    .bind(&falling_style)
-    .bind(body.timeout_sec)
-    .bind(body.timeout_text.as_deref())
-    .bind(timeout_text_scale)
-    .bind(&timeout_text_style)
-    .bind(&timeout_text_color)
-    .bind(timeout_text_x)
-    .bind(timeout_text_y)
-    .bind(body.preview)
-    .bind(ghl_upload_media)
-    .bind(ghl_social_account_ids_json.as_deref())
-    .bind(ghl_social_caption.as_deref())
-    .bind(ghl_social_schedule_at)
-    .bind(&ghl_social_post_type)
-    .bind(ghl_user_id.as_deref())
-    .bind(ghl_delivery_status)
-    .bind(ghl_media_status)
-    .bind(ghl_social_status)
-    .bind(ghl_delivery_updated_at)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
+    let row = ops::create_render(&state, &ctx, &project.project_id, body).await?;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
@@ -1552,13 +1273,7 @@ async fn list_renders(
     Extension(ctx): Extension<AuthContext>,
     Path(project): Path<ProjectId>,
 ) -> Result<Json<Vec<Render>>, ApiError> {
-    let rows = sqlx::query_as::<_, Render>(
-        "SELECT * FROM renders WHERE project_id = $1 AND tenant_id = $2 ORDER BY created_at DESC",
-    )
-    .bind(&project.project_id)
-    .bind(ctx.tenant_id())
-    .fetch_all(&state.db)
-    .await?;
+    let rows = ops::list_renders(&state, ctx.tenant_id(), &project.project_id).await?;
     Ok(Json(rows))
 }
 
@@ -1573,15 +1288,13 @@ async fn get_render(
     Extension(ctx): Extension<AuthContext>,
     Path(ids): Path<RenderIds>,
 ) -> Result<Json<Render>, ApiError> {
-    let row = sqlx::query_as::<_, Render>(
-        "SELECT * FROM renders WHERE id = $1 AND project_id = $2 AND tenant_id = $3",
+    let row = ops::get_render(
+        &state,
+        ctx.tenant_id(),
+        &ids.project_id,
+        &ids.render_id,
     )
-    .bind(&ids.render_id)
-    .bind(&ids.project_id)
-    .bind(ctx.tenant_id())
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(ApiError::NotFound)?;
+    .await?;
     Ok(Json(row))
 }
 
@@ -1590,24 +1303,13 @@ async fn cancel_render(
     Extension(ctx): Extension<AuthContext>,
     Path(ids): Path<RenderIds>,
 ) -> Result<Json<Render>, ApiError> {
-    // A queued render never starts — mark it cancelled outright. A
-    // running one can't be interrupted mid-phase, so flag `cancelling`
-    // and let the worker stop it at the next phase boundary.
-    let row = sqlx::query_as::<_, Render>(
-        "UPDATE renders
-            SET status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE 'cancelling' END,
-                updated_at = now()
-          WHERE id = $1 AND project_id = $2 AND tenant_id = $3 AND status IN ('queued', 'running')
-          RETURNING *",
+    let row = ops::cancel_render(
+        &state,
+        ctx.tenant_id(),
+        &ids.project_id,
+        &ids.render_id,
     )
-    .bind(&ids.render_id)
-    .bind(&ids.project_id)
-    .bind(ctx.tenant_id())
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| {
-        ApiError::BadRequest("render is not queued/running (already terminal or unknown)".into())
-    })?;
+    .await?;
     Ok(Json(row))
 }
 
@@ -2601,94 +2303,16 @@ async fn retry_ghl_delivery(
     Path(ids): Path<RenderIds>,
     body: Option<Json<RetryGhlDeliveryInput>>,
 ) -> Result<Json<Render>, ApiError> {
-    check_rate(&state, ctx.tenant_id(), "renders")?;
     let input = body.map(|Json(body)| body).unwrap_or_default();
-    let render = sqlx::query_as::<_, Render>(
-        "SELECT * FROM renders WHERE id = $1 AND project_id = $2 AND tenant_id = $3",
+    let row = ops::retry_ghl_delivery(
+        &state,
+        &ctx,
+        &ids.project_id,
+        &ids.render_id,
+        input.schedule_at,
     )
-    .bind(&ids.render_id)
-    .bind(&ids.project_id)
-    .bind(ctx.tenant_id())
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(ApiError::NotFound)?;
-
-    if render.status != "completed" || render.result_key.is_none() {
-        return Err(ApiError::BadRequest(
-            "Only completed exports can be retried for GoHighLevel delivery.".into(),
-        ));
-    }
-    if render.ghl_delivery_status == GHL_DELIVERY_NONE {
-        return Err(ApiError::BadRequest(
-            "This export was not configured for GoHighLevel delivery.".into(),
-        ));
-    }
-    if render.ghl_delivery_status == GHL_DELIVERY_COMPLETED
-        || render.ghl_social_status == "scheduled"
-    {
-        return Err(ApiError::BadRequest(
-            "GoHighLevel delivery is already complete for this export.".into(),
-        ));
-    }
-
-    let social_requested = render.ghl_social_account_ids_json.is_some();
-    let new_schedule = match input.schedule_at.as_deref() {
-        Some(raw) => {
-            if !social_requested {
-                return Err(ApiError::BadRequest(
-                    "This export has no scheduled social post to reschedule.".into(),
-                ));
-            }
-            Some(ghl::parse_retry_schedule(raw, chrono::Utc::now()).map_err(ApiError::BadRequest)?)
-        }
-        None => None,
-    };
-    let connected = ghl::tenant_has_ghl_connection(&state.db, ctx.tenant_id()).await?;
-    if !connected {
-        return Err(ApiError::BadRequest(
-            "GoHighLevel delivery is only available when signed in with GoHighLevel.".into(),
-        ));
-    }
-
-    let retain_media = render.ghl_media_status == "uploaded" && render.ghl_media_url.is_some();
-    let media_status = if retain_media {
-        "uploaded"
-    } else if render.ghl_upload_media || social_requested {
-        "pending"
-    } else {
-        "none"
-    };
-    let social_status = if social_requested { "pending" } else { "none" };
-
-    let updated = sqlx::query_as::<_, Render>(
-        "UPDATE renders
-            SET ghl_delivery_status = 'queued',
-                ghl_delivery_error = NULL,
-                ghl_media_status = $4,
-                ghl_media_file_id = CASE WHEN $4::text = 'uploaded' THEN ghl_media_file_id ELSE NULL END,
-                ghl_media_url = CASE WHEN $4::text = 'uploaded' THEN ghl_media_url ELSE NULL END,
-                ghl_media_error = NULL,
-                ghl_social_status = $5,
-                ghl_social_post_id = NULL,
-                ghl_social_error = NULL,
-                ghl_social_schedule_at = COALESCE($6, ghl_social_schedule_at),
-                worker_id = NULL,
-                claimed_at = NULL,
-                ghl_delivery_updated_at = now(),
-                updated_at = now()
-          WHERE id = $1 AND project_id = $2 AND tenant_id = $3 AND status = 'completed'
-          RETURNING *",
-    )
-    .bind(&ids.render_id)
-    .bind(&ids.project_id)
-    .bind(ctx.tenant_id())
-    .bind(media_status)
-    .bind(social_status)
-    .bind(new_schedule)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(ApiError::NotFound)?;
-    Ok(Json(updated))
+    .await?;
+    Ok(Json(row))
 }
 
 async fn ghl_social_accounts(
@@ -2705,31 +2329,187 @@ async fn download_output(
     headers: HeaderMap,
     Query(query): Query<DownloadQuery>,
 ) -> Result<Response, ApiError> {
-    let render: Render = sqlx::query_as::<_, Render>(
-        "SELECT * FROM renders WHERE id = $1 AND project_id = $2 AND tenant_id = $3",
+    let render = ops::get_render(
+        &state,
+        ctx.tenant_id(),
+        &ids.project_id,
+        &ids.render_id,
     )
-    .bind(&ids.render_id)
-    .bind(&ids.project_id)
-    .bind(ctx.tenant_id())
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(ApiError::NotFound)?;
+    .await?;
+    serve_render_output(&state, &render, wants_download(&query), range_header(&headers)).await
+}
+
+/// Streams a completed render's MP4; shared by the authenticated output
+/// route and time-limited share links returned to MCP clients.
+async fn serve_render_output(
+    state: &AppState,
+    render: &Render,
+    download: bool,
+    range: Option<&str>,
+) -> Result<Response, ApiError> {
     let key = render
         .result_key
+        .as_deref()
         .ok_or_else(|| ApiError::BadRequest("render has no output yet".into()))?;
     let display_name = if render.preview {
         "annotated-preview.mp4"
     } else {
         "annotated.mp4"
     };
-    stream_file(
-        &state,
-        &key,
-        display_name,
-        wants_download(&query),
-        range_header(&headers),
+    stream_file(state, key, display_name, download, range).await
+}
+
+#[derive(Deserialize)]
+struct ShareOutputQuery {
+    token: String,
+    download: Option<String>,
+}
+
+/// Public, signed playback/download link for a single completed render.
+/// The JWT carries tenant + project + render ids and expires; no session
+/// cookie is needed, so chat bots can hand the link straight to a person.
+async fn share_render_output(
+    State(state): State<AppState>,
+    Query(query): Query<ShareOutputQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let claims = auth::verify_output_share(&state.config.session_secret, &query.token)?;
+    let render = ops::get_render(&state, &claims.tenant, &claims.project, &claims.render).await?;
+    let download = matches!(
+        query.download.as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    );
+    serve_render_output(&state, &render, download, range_header(&headers)).await
+}
+
+// ---------------------------------------------------------------------------
+// MCP access tokens (managed from the signed-in web UI)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+struct McpTokenRecord {
+    id: String,
+    name: String,
+    token_prefix: String,
+    created_at: chrono::DateTime<chrono::Utc>,
+    last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+    created_by: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CreatedMcpToken {
+    /// Plaintext token, returned once at creation time only.
+    token: String,
+    #[serde(flatten)]
+    record: McpTokenRecord,
+}
+
+#[derive(Deserialize)]
+struct CreateMcpToken {
+    name: String,
+}
+
+async fn list_mcp_tokens(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Result<Json<Vec<McpTokenRecord>>, ApiError> {
+    if !ctx.can_manage_mcp_tokens() {
+        return Err(ApiError::Forbidden(
+            "MCP tokens can only be managed from the signed-in web app.".into(),
+        ));
+    }
+    let rows = sqlx::query_as::<_, McpTokenRecord>(
+        "SELECT t.id, t.name, t.token_prefix, t.created_at, t.last_used_at,
+                COALESCE(NULLIF(u.name, ''), NULLIF(u.email, '')) AS created_by
+           FROM mcp_tokens t
+           LEFT JOIN users u ON u.id = t.user_id
+          WHERE t.tenant_id = $1 AND t.revoked_at IS NULL
+          ORDER BY t.created_at DESC",
     )
-    .await
+    .bind(ctx.tenant_id())
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(rows))
+}
+
+async fn create_mcp_token(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+    Json(body): Json<CreateMcpToken>,
+) -> Result<(StatusCode, Json<CreatedMcpToken>), ApiError> {
+    if !ctx.can_manage_mcp_tokens() {
+        return Err(ApiError::Forbidden(
+            "MCP tokens can only be created from the signed-in web app.".into(),
+        ));
+    }
+    check_rate(&state, ctx.tenant_id(), "mcp_tokens")?;
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::BadRequest("token name is required".into()));
+    }
+    if name.chars().count() > 80 {
+        return Err(ApiError::BadRequest(
+            "token name must be at most 80 characters".into(),
+        ));
+    }
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mcp_tokens WHERE tenant_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(ctx.tenant_id())
+    .fetch_one(&state.db)
+    .await?;
+    if active >= 100 {
+        return Err(ApiError::BadRequest(
+            "too many active MCP tokens; revoke an unused token first".into(),
+        ));
+    }
+    let token = auth::generate_mcp_token();
+    let token_hash = auth::hash_mcp_token(&token);
+    let token_prefix = auth::mcp_token_preview(&token);
+    let creator: Option<String> = match &ctx {
+        AuthContext::Session { name, .. } => Some(name.clone()),
+        _ => None,
+    };
+    let record = sqlx::query_as::<_, McpTokenRecord>(
+        "INSERT INTO mcp_tokens (id, tenant_id, user_id, name, token_hash, token_prefix)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, name, token_prefix, created_at, last_used_at, $7::text AS created_by",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(ctx.tenant_id())
+    .bind(ctx.user_id())
+    .bind(name)
+    .bind(token_hash)
+    .bind(token_prefix)
+    .bind(creator)
+    .fetch_one(&state.db)
+    .await?;
+    Ok((StatusCode::CREATED, Json(CreatedMcpToken { token, record })))
+}
+
+async fn revoke_mcp_token(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(token_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if !ctx.can_manage_mcp_tokens() {
+        return Err(ApiError::Forbidden(
+            "MCP tokens can only be revoked from the signed-in web app.".into(),
+        ));
+    }
+    let revoked: Option<String> = sqlx::query_scalar(
+        "UPDATE mcp_tokens SET revoked_at = now()
+          WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL
+          RETURNING id",
+    )
+    .bind(&token_id)
+    .bind(ctx.tenant_id())
+    .fetch_optional(&state.db)
+    .await?;
+    if revoked.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// One parsed `Range` request against a known file length.
@@ -2930,39 +2710,6 @@ fn percent_encoded(name: &str) -> String {
 // Small helpers
 // ---------------------------------------------------------------------------
 
-/// Enforces the per-tenant mutation budget; returns 429 with a retry hint.
-fn check_rate(state: &AppState, tenant_id: &str, action: &str) -> Result<(), ApiError> {
-    state
-        .rate_limiter
-        .check(tenant_id, action)
-        .map_err(|retry_after| {
-            ApiError::TooManyRequests(format!(
-                "rate limit exceeded; try again in {retry_after}s"
-            ))
-        })
-}
-
-/// Every project-scoped handler checks the project is the tenant's —
-/// foreign rows read as "not found", never as a leak.
-async fn ensure_project(
-    state: &AppState,
-    tenant_id: &str,
-    project_id: &str,
-) -> Result<(), ApiError> {
-    let owned = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = $1 AND tenant_id = $2)",
-    )
-    .bind(project_id)
-    .bind(tenant_id)
-    .fetch_one(&state.db)
-    .await?;
-    if owned {
-        Ok(())
-    } else {
-        Err(ApiError::NotFound)
-    }
-}
-
 async fn fetch_asset_owned(state: &AppState, tenant_id: &str, id: &str) -> Result<Asset, ApiError> {
     sqlx::query_as::<_, Asset>("SELECT * FROM assets WHERE id = $1 AND tenant_id = $2")
         .bind(id)
@@ -2970,23 +2717,6 @@ async fn fetch_asset_owned(state: &AppState, tenant_id: &str, id: &str) -> Resul
         .fetch_optional(&state.db)
         .await?
         .ok_or(ApiError::NotFound)
-}
-
-async fn fetch_asset_kind(
-    state: &AppState,
-    tenant_id: &str,
-    project_id: &str,
-    id: &str,
-) -> Result<String, ApiError> {
-    let kind: Option<String> = sqlx::query_scalar(
-        "SELECT kind FROM assets WHERE id = $1 AND tenant_id = $2 AND project_id = $3",
-    )
-    .bind(id)
-    .bind(tenant_id)
-    .bind(project_id)
-    .fetch_optional(&state.db)
-    .await?;
-    kind.ok_or(ApiError::NotFound)
 }
 
 /// Fetches a full asset row scoped to the project/tenant.
@@ -3012,69 +2742,11 @@ fn internal(error: impl std::fmt::Display) -> ApiError {
     ApiError::Internal(error.to_string())
 }
 
-/// Serializes an optional validated JSON override back to its string
-/// (overrides are stored as raw JSON strings the worker reparses).
-/// Rejects values that don't deserialize to the typed model.
-/// Validates moving output-frame keyframes and canonicalizes them to the
-/// JSON string stored on the render row: finite non-negative times in
-/// strictly increasing order, each rectangle normalized inside 0..1.
-fn validate_crop_keyframes(value: Option<serde_json::Value>) -> Result<Option<String>, ApiError> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let keyframes: Vec<CropKeyframe> = serde_json::from_value(value)
-        .map_err(|error| ApiError::BadRequest(format!("crop_keyframes: {error}")))?;
-    if keyframes.len() > MAX_CROP_KEYFRAMES {
-        return Err(ApiError::BadRequest(format!(
-            "crop_keyframes must contain at most {MAX_CROP_KEYFRAMES} keyframes"
-        )));
-    }
-    let mut previous: Option<f64> = None;
-    for (index, keyframe) in keyframes.iter().enumerate() {
-        if !keyframe.time.is_finite() || keyframe.time < 0.0 {
-            return Err(ApiError::BadRequest(format!(
-                "crop_keyframes[{index}].time must be a finite number >= 0"
-            )));
-        }
-        if previous.is_some_and(|previous| keyframe.time <= previous) {
-            return Err(ApiError::BadRequest(
-                "crop_keyframes must be sorted by strictly increasing time".into(),
-            ));
-        }
-        previous = Some(keyframe.time);
-        if !keyframe.rect().is_valid_crop() {
-            return Err(ApiError::BadRequest(format!(
-                "crop_keyframes[{index}] must be a normalized rectangle inside 0..1 with positive width and height"
-            )));
-        }
-    }
-    if keyframes.is_empty() {
-        return Ok(None);
-    }
-    serde_json::to_string(&keyframes)
-        .map(Some)
-        .map_err(|error| ApiError::Internal(format!("serializing crop_keyframes: {error}")))
-}
-
-fn validate_override<T: serde::de::DeserializeOwned + serde::Serialize>(
-    value: Option<serde_json::Value>,
-    label: &str,
-) -> Result<Option<String>, ApiError> {
-    match value {
-        Some(json) => {
-            let typed: T = serde_json::from_value(json)
-                .map_err(|error| ApiError::BadRequest(format!("{label}: {error}")))?;
-            serde_json::to_string(&typed)
-                .map(Some)
-                .map_err(|error| ApiError::Internal(format!("serializing {label}: {error}")))
-        }
-        None => Ok(None),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scoreline_core::CropKeyframe;
+    use scoreline_service::ops::validate_crop_keyframes;
 
     #[test]
     fn range_parsing_handles_the_standard_forms() {

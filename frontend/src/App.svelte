@@ -10,6 +10,7 @@
     assetFileUrl,
     cancelRender,
     createFeedback,
+    createMcpToken,
     createProject,
     deleteProject,
     describeProgress,
@@ -23,6 +24,7 @@
     isTerminal,
     listAssets,
     listFeedback,
+    listMcpTokens,
     listProjects,
     listRenders,
     logout,
@@ -30,6 +32,7 @@
     openRenderStream,
     outputUrl,
     retryGhlDelivery,
+    revokeMcpToken,
     uploadAsset,
     type Asset,
     type FeedbackKind,
@@ -37,6 +40,8 @@
     type FeedbackRow,
     type FeedbackScreenshot,
     type FeedbackStatus,
+    type McpToken,
+    type McpTokenCreated,
     type Me,
     type Project,
     type Render,
@@ -108,6 +113,19 @@
   /** Polling timers for GoHighLevel delivery retries on completed renders
    * (their SSE stream already closed when the video finished). */
   const deliveryPolls = new Map<string, number | null>();
+
+  // MCP access modal: team members mint/revoke bearer tokens for their
+  // chat bots; the plaintext token is shown once right after creation.
+  let mcpOpen = $state(false);
+  let mcpEndpoint = $state("");
+  let mcpTokens = $state<McpToken[]>([]);
+  let mcpLoading = $state(false);
+  let mcpError = $state("");
+  let mcpName = $state("");
+  let mcpBusy = $state(false);
+  let mcpRevoking = $state<string | null>(null);
+  let mcpCreated = $state<McpTokenCreated | null>(null);
+  let mcpCopyNote = $state("");
 
   // Feedback: the frozen-frame issue form and the project's filed
   // reports. The shape matches the desktop preview's local bundle, so
@@ -187,6 +205,15 @@
       window.removeEventListener("keydown", onKeyDown);
       window.clearInterval(refreshTimer);
     };
+  });
+
+  $effect(() => {
+    if (!mcpOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") closeMcpModal();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   });
 
   onMount(() => {
@@ -408,6 +435,114 @@
     }
   }
 
+  function openMcpModal() {
+    rendersOpen = false;
+    feedbackOpen = false;
+    mcpOpen = true;
+    mcpEndpoint = `${window.location.origin}/mcp`;
+    mcpError = "";
+    mcpCopyNote = "";
+    mcpCreated = null;
+    mcpName = "";
+    void loadMcpTokens();
+  }
+
+  function closeMcpModal() {
+    if (mcpBusy) return;
+    mcpOpen = false;
+    mcpCreated = null;
+    mcpCopyNote = "";
+    mcpError = "";
+  }
+
+  async function loadMcpTokens() {
+    if (mcpLoading) return;
+    mcpLoading = true;
+    mcpError = "";
+    try {
+      mcpTokens = await listMcpTokens();
+    } catch (error) {
+      mcpError = error instanceof Error ? error.message : String(error);
+    } finally {
+      mcpLoading = false;
+    }
+  }
+
+  async function makeMcpToken() {
+    const name = mcpName.trim();
+    if (!name || mcpBusy) return;
+    mcpBusy = true;
+    mcpError = "";
+    mcpCopyNote = "";
+    try {
+      const created = await createMcpToken(name);
+      mcpCreated = created;
+      const { id, token_prefix, created_at, last_used_at, created_by } = created;
+      const record: McpToken = {
+        id,
+        name: created.name,
+        token_prefix,
+        created_at,
+        last_used_at,
+        created_by,
+      };
+      mcpTokens = [record, ...mcpTokens.filter((token) => token.id !== created.id)];
+      mcpName = "";
+    } catch (error) {
+      mcpError = error instanceof Error ? error.message : String(error);
+    } finally {
+      mcpBusy = false;
+    }
+  }
+
+  async function removeMcpToken(token: McpToken) {
+    if (mcpRevoking) return;
+    mcpRevoking = token.id;
+    mcpError = "";
+    try {
+      await revokeMcpToken(token.id);
+      mcpTokens = mcpTokens.filter((item) => item.id !== token.id);
+      if (mcpCreated?.id === token.id) mcpCreated = null;
+    } catch (error) {
+      mcpError = error instanceof Error ? error.message : String(error);
+    } finally {
+      mcpRevoking = null;
+    }
+  }
+
+  async function copyMcp(text: string, label: string) {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      mcpCopyNote = `${label} copied`;
+      window.setTimeout(() => {
+        if (mcpCopyNote === `${label} copied`) mcpCopyNote = "";
+      }, 3000);
+    } catch {
+      mcpCopyNote = "Could not copy automatically — select the text and copy it.";
+    }
+  }
+
+  function mcpTokenUrl(token: string): string {
+    return `${mcpEndpoint}?token=${encodeURIComponent(token)}`;
+  }
+
+  function mcpConfigSnippet(token: string): string {
+    return JSON.stringify(
+      {
+        mcpServers: {
+          scoreline: {
+            type: "http",
+            url: mcpEndpoint,
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        },
+      },
+      null,
+      2,
+    );
+  }
+
   async function openDashboard(options: { history?: HistoryMode } = {}) {
     const seq = ++navSeq;
     const historyMode = options.history ?? "push";
@@ -465,6 +600,9 @@
       view = "login";
       rendersOpen = false;
       feedbackOpen = false;
+      mcpOpen = false;
+      mcpTokens = [];
+      mcpCreated = null;
       sentFeedback = [];
       sentFeedbackError = "";
       project = null;
@@ -1223,6 +1361,15 @@
           {#if session.auth === "dev"}<em class="dev-badge">dev</em>{/if}
         </span>
       {/if}
+      <button
+        class="ghost small feature-btn mcp-btn"
+        onclick={openMcpModal}
+        title="Connect a chat bot via MCP"
+        aria-label="Connect a chat bot via MCP"
+      >
+        <span class="feature-btn-full">Connect AI</span>
+        <span class="feature-btn-short" aria-hidden="true">AI</span>
+      </button>
       {@render feedbackMenu()}
       <button class="ghost small" onclick={signOut}>Sign out</button>
     </header>
@@ -1305,6 +1452,15 @@
         >
           <span class="feature-btn-full">Request a feature</span>
           <span class="feature-btn-short" aria-hidden="true">+ Feature</span>
+        </button>
+        <button
+          class="ghost small feature-btn mcp-btn"
+          onclick={openMcpModal}
+          title="Connect a chat bot via MCP"
+          aria-label="Connect a chat bot via MCP"
+        >
+          <span class="feature-btn-full">Connect AI</span>
+          <span class="feature-btn-short" aria-hidden="true">AI</span>
         </button>
         {@render feedbackMenu()}
         <div class="renders-menu" bind:this={rendersMenuEl}>
@@ -1704,6 +1860,165 @@
       </div>
     </div>
   {/if}
+{/if}
+
+{#if mcpOpen}
+  <div class="modal-backdrop">
+    <div
+      class="modal mcp-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Connect a chat bot via MCP"
+    >
+      <header class="mcp-head">
+        <div>
+          <h2>Connect a chat bot</h2>
+          <p class="hint">
+            Team members can control Scoreline from their chat bot with the Model
+            Context Protocol — browse projects, queue full exports, check renders,
+            share finished videos and trigger GoHighLevel delivery.
+          </p>
+        </div>
+        <button class="ghost tiny" onclick={closeMcpModal} disabled={mcpBusy}>Close</button>
+      </header>
+
+      <div class="mcp-endpoint-box">
+        <div class="mcp-endpoint-row">
+          <div class="mcp-endpoint-text">
+            <span class="muted">MCP endpoint (Streamable HTTP)</span>
+            <code>{mcpEndpoint}</code>
+          </div>
+          <button class="ghost small" onclick={() => void copyMcp(mcpEndpoint, "Endpoint")}>
+            Copy
+          </button>
+        </div>
+        <p class="hint">
+          Authenticate with <code>Authorization: Bearer &lt;token&gt;</code>. Chat bots
+          that only accept a URL can use <code>{mcpEndpoint}?token=&lt;token&gt;</code>
+          instead — the token is then part of the URL, so treat it as a secret.
+        </p>
+        {#if mcpCopyNote}
+          <p class="hint mcp-copy-note" role="status">{mcpCopyNote}</p>
+        {/if}
+      </div>
+
+      {#if mcpCreated}
+        {@const created = mcpCreated}
+        <div class="mcp-created">
+          <div class="mcp-created-head">
+            <strong>Token “{created.name}” created</strong>
+          </div>
+          <p class="hint">Copy it now — it won't be shown again.</p>
+          <div class="mcp-secret-row">
+            <code class="mcp-secret">{created.token}</code>
+            <button
+              class="primary small"
+              onclick={() => void copyMcp(created.token, "Token")}
+            >
+              Copy token
+            </button>
+          </div>
+          <div class="row mcp-created-actions">
+            <button
+              class="ghost small"
+              onclick={() => void copyMcp(mcpTokenUrl(created.token), "URL with token")}
+            >
+              Copy URL + token
+            </button>
+            <button
+              class="ghost small"
+              onclick={() =>
+                void copyMcp(mcpConfigSnippet(created.token), "Client config")}
+            >
+              Copy client config
+            </button>
+          </div>
+          <label class="mcp-snippet-label">
+            Client config (bearer header)
+            <textarea class="mcp-snippet" rows="7" readonly
+              >{mcpConfigSnippet(created.token)}</textarea>
+          </label>
+        </div>
+      {/if}
+
+      <div class="mcp-section">
+        <div class="field-label">
+          <span>Access tokens</span>
+          <span class="muted">{mcpTokens.length} active</span>
+        </div>
+        <form
+          class="mcp-create-row"
+          onsubmit={(event: SubmitEvent) => {
+            event.preventDefault();
+            void makeMcpToken();
+          }}
+        >
+          <input
+            type="text"
+            placeholder="Token name (e.g. Team ChatGPT)"
+            aria-label="New token name"
+            maxlength="80"
+            bind:value={mcpName}
+          />
+          <button
+            class="primary small"
+            type="submit"
+            disabled={mcpBusy || !mcpName.trim()}
+          >
+            {mcpBusy ? "Creating…" : "Create token"}
+          </button>
+        </form>
+        {#if mcpError}<p class="error">{mcpError}</p>{/if}
+        {#if mcpLoading && mcpTokens.length === 0}
+          <p class="hint">Loading tokens…</p>
+        {:else if mcpTokens.length === 0}
+          <p class="hint">
+            No tokens yet. Create one per team member or chat bot so access can be
+            revoked individually.
+          </p>
+        {:else}
+          <ul class="mcp-token-list">
+            {#each mcpTokens as token (token.id)}
+              <li class="mcp-token-row">
+                <div class="mcp-token-info">
+                  <strong>{token.name}</strong>
+                  <span class="muted">
+                    <code>{token.token_prefix}</code> · created
+                    {new Date(token.created_at).toLocaleDateString()}
+                    {#if token.created_by}· by {token.created_by}{/if}
+                    · {token.last_used_at
+                      ? `last used ${new Date(token.last_used_at).toLocaleString()}`
+                      : "never used"}
+                  </span>
+                </div>
+                <button
+                  class="ghost tiny danger"
+                  onclick={() => void removeMcpToken(token)}
+                  disabled={mcpRevoking !== null}
+                >
+                  {mcpRevoking === token.id ? "Revoking…" : "Revoke"}
+                </button>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
+
+      <details class="mcp-help">
+        <summary>What can the bot do?</summary>
+        <ul>
+          <li>List projects and assets, create projects, and open workspace links.</li>
+          <li>Queue full-quality exports with clip range, crop, style, teaser and GHL options.</li>
+          <li>Check render progress, cancel renders, and create temporary output links.</li>
+          <li>Upload to the GHL Media Library, schedule Social Planner posts, and retry failed delivery.</li>
+        </ul>
+        <p class="hint">
+          Tokens grant this workspace's Scoreline access. Revoke one here at any time
+          to disconnect that chat bot immediately.
+        </p>
+      </details>
+    </div>
+  </div>
 {/if}
 
 {#if updateReady}

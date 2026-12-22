@@ -21,7 +21,10 @@ output; `--style falling` opts back into the waterfall). Batch export
 jobs (score + recording pairs on worker threads, with progress events
 and cancellation) live in the export queue. The product client is the
 hosted web app (`crates/service` + `frontend/`): projects and assets,
-queued renders, live progress, inline playback and feedback triage.
+queued renders, live progress, inline playback and feedback triage. An
+MCP server at `POST /mcp` exposes the same projects, exports, output
+links and GoHighLevel delivery to team chat bots with revocable tokens
+created from the web app's **Connect AI** dialog.
 The CLI and the diagnostic examples remain the local development and
 verification path.
 
