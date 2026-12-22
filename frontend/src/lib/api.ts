@@ -360,9 +360,12 @@ export async function fetchHealth(): Promise<HealthStatus> {
   }
 }
 
-/** The GHL Marketplace authorize URL to navigate the browser to. */
-export async function ghlLoginUrl(): Promise<string> {
-  const body = await request<{ url: string }>("/api/auth/login");
+/** The GHL Marketplace authorize URL to navigate the browser to.
+ * `mode: "export"` additionally requests the Media Library + Social
+ * Planner scopes (used by the Export panel's reconnect button). */
+export async function ghlLoginUrl(mode?: "export"): Promise<string> {
+  const query = mode === "export" ? "?scope=export" : "";
+  const body = await request<{ url: string }>(`/api/auth/login${query}`);
   return body.url;
 }
 

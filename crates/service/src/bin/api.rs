@@ -207,7 +207,7 @@ async fn main() -> anyhow::Result<()> {
         if !missing.is_empty() {
             tracing::warn!(
                 ?missing,
-                "GHL_SCOPE omits GoHighLevel export scopes; Media Library upload / Social Planner scheduling will need the scopes enabled on the marketplace app, GHL_SCOPE updated, and users reconnected"
+                "GHL_SCOPE omits GoHighLevel export scopes; normal sign-in will not request them (the Export panel reconnect flow requests them on demand), so enable medias.write / socialplanner/account.readonly / socialplanner/post.write on the marketplace app and reconnect users"
             );
         }
     }

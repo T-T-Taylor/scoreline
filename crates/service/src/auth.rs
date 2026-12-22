@@ -218,9 +218,21 @@ fn clear_state_cookie(response: &mut Response, secure: bool) {
 // Handlers
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Default, Deserialize)]
+pub struct LoginQuery {
+    /// `scope=export` adds the GHL Media Library + Social Planner scopes
+    /// to the authorize request (used by the Export panel's reconnect
+    /// button so existing deployments can grant them on demand).
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
 /// Starts the GHL OAuth dance: returns the marketplace authorize URL the
 /// browser should navigate to (and sets the CSRF state cookie).
-pub async fn login(State(state): State<AppState>) -> Result<Response, ApiError> {
+pub async fn login(
+    State(state): State<AppState>,
+    Query(query): Query<LoginQuery>,
+) -> Result<Response, ApiError> {
     let config = &*state.config;
     let client_id = config
         .ghl_client_id
@@ -238,11 +250,20 @@ pub async fn login(State(state): State<AppState>) -> Result<Response, ApiError> 
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
+    let scope = if query
+        .scope
+        .as_deref()
+        .is_some_and(|scope| scope.eq_ignore_ascii_case("export"))
+    {
+        crate::ghl::scope_with_export_scopes(&config.ghl_scope)
+    } else {
+        config.ghl_scope.clone()
+    };
     let url = build_authorize_url(
         &config.ghl_marketplace_base,
         &client_id,
         &config.ghl_redirect_uri,
-        &config.ghl_scope,
+        &scope,
         &state_token,
         config.ghl_version_id.as_deref(),
     )?;

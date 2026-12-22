@@ -687,6 +687,23 @@ pub fn missing_export_scopes(configured_scope: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// The configured login scope plus any missing export-delivery scopes.
+/// Used by the explicit reconnect flow from the Export panel so existing
+/// deployments can pick up new scopes without editing `GHL_SCOPE` first
+/// (the marketplace app must still have those scopes enabled).
+pub fn scope_with_export_scopes(configured_scope: &str) -> String {
+    let mut scope = configured_scope.trim().to_string();
+    for wanted in [SCOPE_MEDIA_WRITE, SCOPE_SOCIAL_ACCOUNTS, SCOPE_SOCIAL_POST] {
+        if !has_scope(&scope, wanted) {
+            if !scope.is_empty() {
+                scope.push(' ');
+            }
+            scope.push_str(wanted);
+        }
+    }
+    scope
+}
+
 #[derive(Debug, Clone)]
 struct TenantAuth {
     access_token: String,
@@ -1659,6 +1676,16 @@ mod tests {
         assert_eq!(
             missing_export_scopes("locations.readonly oauth.readonly"),
             vec![SCOPE_MEDIA_WRITE, SCOPE_SOCIAL_ACCOUNTS, SCOPE_SOCIAL_POST]
+        );
+        assert_eq!(
+            scope_with_export_scopes("locations.readonly oauth.readonly"),
+            "locations.readonly oauth.readonly medias.write socialplanner/account.readonly socialplanner/post.write"
+        );
+        assert_eq!(
+            scope_with_export_scopes(
+                "locations.readonly medias.write socialplanner/account.readonly socialplanner/post.write oauth.readonly"
+            ),
+            "locations.readonly medias.write socialplanner/account.readonly socialplanner/post.write oauth.readonly"
         );
     }
 

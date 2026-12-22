@@ -354,11 +354,14 @@ access/refresh tokens and granted scope are saved on `tenants`.
 
 The marketplace app must have `medias.write`,
 `socialplanner/account.readonly` and `socialplanner/post.write` enabled on
-its live version and `GHL_SCOPE` must request them. Tokens issued before
-those scopes were added do not gain them automatically: users reconnect
-GoHighLevel once (the Export panel shows a **Reconnect GoHighLevel**
-button when the accounts call reports a permission problem). The API logs
-a startup warning when `GHL_SCOPE` omits any of the three scopes.
+its live version. Normal sign-in requests `GHL_SCOPE` (the default includes
+those three scopes). Tokens issued before those scopes were added do not
+gain them automatically: users reconnect GoHighLevel once from the Export
+panel's **Reconnect GoHighLevel** button, which calls
+`GET /api/auth/login?scope=export` so the authorize request adds any missing
+export scopes even if an older deployment's `GHL_SCOPE` is still narrow.
+The API logs a startup warning when `GHL_SCOPE` omits any of the three
+scopes.
 
 ### Render workers and scaling
 

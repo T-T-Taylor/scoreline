@@ -3321,7 +3321,7 @@
     ghlReconnectBusy = true;
     ghlDirectoryError = "";
     try {
-      const url = await ghlLoginUrl();
+      const url = await ghlLoginUrl("export");
       window.location.assign(url);
     } catch (error) {
       ghlDirectoryError = error instanceof Error ? error.message : String(error);
