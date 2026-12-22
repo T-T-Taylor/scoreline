@@ -150,6 +150,25 @@ fn beat_unit_quarters(unit: &str, dots: usize) -> Option<f64> {
     Some(base * (2.0 - 0.5_f64.powi(dots as i32)))
 }
 
+/// Quarter-note length of a MusicXML `<time>` signature: `beats ×
+/// (4 / beat-type)`. Additive signatures (`3+2`) sum their components.
+fn time_signature_quarters(time: Node<'_, '_>) -> Option<f64> {
+    let beats_text = child_text(time, "beats")?.trim();
+    let beat_type = child_text(time, "beat-type")?.trim().parse::<f64>().ok()?;
+    let mut beats = 0.0_f64;
+    for component in beats_text.split('+') {
+        let value = component.trim().parse::<f64>().ok()?;
+        if value <= 0.0 {
+            return None;
+        }
+        beats += value;
+    }
+    if beats <= 0.0 || beat_type <= 0.0 {
+        return None;
+    }
+    Some(beats * 4.0 / beat_type)
+}
+
 fn child_text<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<&'a str> {
     node.children()
         .find(|child| child.tag_name().name() == name)
@@ -294,6 +313,9 @@ struct PartWalk {
     clefs: Vec<Option<Clef>>,
     /// The largest `<staves>` count seen so far in this part.
     staves: usize,
+    /// Nominal bar length in quarter notes from the last `<time>`
+    /// declaration, carried across measures until the meter changes.
+    time_q: Option<f64>,
 }
 
 /// A `<clef>` as far as staff placement cares: sign, line, and octave
@@ -313,6 +335,10 @@ struct RawMeasure {
     start_q: f64,
     end_q: f64,
     length_q: f32,
+    /// Nominal bar length in quarter notes from MusicXML `<time>`, when
+    /// the page declared one for this measure. `None` falls back to the
+    /// page's majority walked length.
+    time_q: Option<f64>,
 }
 
 /// The repeat structure one written measure carries, read from its
@@ -509,6 +535,7 @@ fn parse_raw_page(xml: &str) -> Result<RawPage, MusicXmlError> {
             measure_max_q: 0.0,
             clefs: Vec::new(),
             staves: 1,
+            time_q: None,
         };
 
         for measure in part
@@ -545,6 +572,14 @@ fn parse_raw_page(xml: &str) -> Result<RawPage, MusicXmlError> {
                         // lines; later parts reuse the walk's table.
                         if part_index == 0 {
                             read_clefs(element, &mut walk);
+                        }
+                        for time in element
+                            .children()
+                            .filter(|child| child.tag_name().name() == "time")
+                        {
+                            if let Some(quarters) = time_signature_quarters(time) {
+                                walk.time_q = Some(quarters);
+                            }
                         }
                     }
                     "direction" => {
@@ -674,6 +709,7 @@ fn parse_raw_page(xml: &str) -> Result<RawPage, MusicXmlError> {
                     start_q: walk.measure_start_q,
                     end_q: walk.measure_max_q,
                     length_q,
+                    time_q: walk.time_q,
                 });
             }
             walked_measures.push(WalkedMeasure {
@@ -1062,7 +1098,8 @@ const BAR_EPS_Q: f64 = 0.25;
 /// `whole` durations (a 4-quarter chord in a 3-quarter bar), barlines
 /// go missing entirely (three bars walk as one 9-quarter measure), and
 /// the melody that follows an inflated chord overshoots the barline.
-/// Against the bar length the page's first part walks most often, this
+/// Against each measure's declared MusicXML `<time>` when present and
+/// otherwise the bar length the page's first part walks most often, this
 /// pass:
 ///
 /// 1. splits measures whose walk spans k whole bars with onsets on
@@ -1086,13 +1123,18 @@ fn repair_timing(
     raw_measures: &[RawMeasure],
     walked: &[WalkedMeasure],
 ) -> Vec<RawMeasure> {
-    let Some(bar_q) = majority_bar_q(walked) else {
+    let majority = majority_bar_q(walked);
+    if majority.is_none() && raw_measures.iter().all(|measure| measure.time_q.is_none()) {
         return raw_measures.to_vec();
-    };
+    }
 
     /// What to do with one walked measure, decided from the first
     /// part's evidence and applied to every part.
     struct Plan {
+        /// Nominal bar length this measure is repaired against, in
+        /// quarter notes (the measure's declared `<time>` when present,
+        /// otherwise the page's majority walked length).
+        bar_q: f64,
         /// Bar count after splitting (1 = structure untouched).
         bars: usize,
         /// Overshoot translation: (cluster start, delta ≤ 0).
@@ -1111,8 +1153,19 @@ fn repair_timing(
         let span = walked
             .iter()
             .find(|span| span.part == 0 && span.measure == entry.measure);
+        let Some(bar_q) = entry.time_q.or(majority) else {
+            plans.push(Plan {
+                bar_q: entry.length_q as f64,
+                bars: 1,
+                translate: None,
+                clamp: false,
+                compress: false,
+            });
+            continue;
+        };
         let Some(span) = span else {
             plans.push(Plan {
+                bar_q,
                 bars: 1,
                 translate: None,
                 clamp: false,
@@ -1144,6 +1197,7 @@ fn repair_timing(
         };
         let compress = overfull && last_after <= bars as f64 * bar_q + BAR_EPS_Q;
         plans.push(Plan {
+            bar_q,
             bars,
             translate,
             clamp,
@@ -1156,11 +1210,12 @@ fn repair_timing(
                 .iter()
                 .find(|span| span.part == 0 && span.measure == entry.measure);
             eprintln!(
-                "[repair] raw m{} start_q {:8.3} end_q {:8.3} walked {:6.3} -> bars {} translate {:?} clamp {} compress {}",
+                "[repair] raw m{} start_q {:8.3} end_q {:8.3} walked {:6.3} bar {:4.2} -> bars {} translate {:?} clamp {} compress {}",
                 entry.measure,
                 entry.start_q,
                 entry.end_q,
                 walked.map(|s| s.walked_q).unwrap_or(-1.0),
+                plan.bar_q,
                 plan.bars,
                 plan.translate,
                 plan.clamp,
@@ -1181,11 +1236,11 @@ fn repair_timing(
             }
             if plan.clamp {
                 let end_q = if plan.compress {
-                    plan.bars as f64 * bar_q
+                    plan.bars as f64 * plan.bar_q
                 } else {
                     span.walked_q
                 };
-                clamp_overhangs(raw, span, bar_q, plan.bars, end_q);
+                clamp_overhangs(raw, span, plan.bar_q, plan.bars, end_q);
             }
         }
     }
@@ -1209,14 +1264,14 @@ fn repair_timing(
             .map(|span| span.walked_q)
             .unwrap_or(entry.length_q as f64);
         let new_len = if plan.compress {
-            plan.bars as f64 * bar_q
+            plan.bars as f64 * plan.bar_q
         } else {
             walked_q
         };
         for bar in 0..plan.bars {
-            let bar_start = entry.start_q - shift + bar as f64 * bar_q;
+            let bar_start = entry.start_q - shift + bar as f64 * plan.bar_q;
             let bar_end = if plan.compress {
-                bar_start + bar_q
+                bar_start + plan.bar_q
             } else {
                 entry.end_q - shift
             };
@@ -1225,6 +1280,7 @@ fn repair_timing(
                 start_q: bar_start,
                 end_q: bar_end.max(bar_start),
                 length_q: ((bar_end - bar_start).max(0.0)) as f32,
+                time_q: entry.time_q,
             });
             if std::env::var_os("SCORELINE_REPAIR_DEBUG").is_some() {
                 eprintln!(
@@ -1250,6 +1306,7 @@ fn repair_timing(
         note.start_q -= shifts[old];
         let group = if bars > 1 {
             let span_start = raw_measures[old].start_q;
+            let bar_q = plans[old].bar_q;
             (((old_start - span_start) / bar_q).floor().max(0.0) as usize).min(bars - 1)
         } else {
             0
@@ -1295,10 +1352,11 @@ fn repair_column_order(
     raw: &mut [RawNote],
     raw_measures: &mut Vec<RawMeasure>,
     walked: &mut [WalkedMeasure],
-    bar_q: f64,
+    majority_bar_q: f64,
 ) {
     let measure_ids: Vec<u32> = raw_measures.iter().map(|m| m.measure).collect();
     for (index, &measure_id) in measure_ids.iter().enumerate() {
+        let bar_q = raw_measures[index].time_q.unwrap_or(majority_bar_q);
         let Some(span_index) = walked
             .iter()
             .position(|span| span.part == 0 && span.measure == measure_id)
@@ -2257,6 +2315,65 @@ mod tests {
                 pair[0].measure,
             );
         }
+    }
+
+    #[test]
+    fn omr_repair_uses_each_measures_declared_time_signature() {
+        // The opening 4/4 bar walks 5 quarters (two quarters OMR read
+        // for a beamed eighth pair, plus a dotted half), followed by a
+        // 3/4 section that is the page's majority. Repair must use the
+        // 4/4 declaration for the opening bar rather than clamping it to
+        // the page's 3-quarter majority, which shifted every later bar
+        // of the opening section early.
+        let time_44 = "<time><beats>4</beats><beat-type>4</beat-type></time>";
+        let time_34 = "<time><beats>3</beats><beat-type>4</beat-type></time>";
+        let opening = format!(
+            "<attributes><divisions>2</divisions>{time_44}</attributes>{}{}{}",
+            note_xml("G", 4, 2, ""),
+            note_xml("C", 5, 2, ""),
+            note_xml("F", 4, 6, ""),
+        );
+        let bar34 = |with_time: bool| {
+            let time = if with_time { time_34 } else { "" };
+            format!(
+                "<attributes><divisions>2</divisions>{time}</attributes>{}{}{}",
+                note_xml("C", 4, 2, ""),
+                note_xml("C", 4, 2, ""),
+                note_xml("C", 4, 2, ""),
+            )
+        };
+        let second = bar34(true);
+        let third = bar34(false);
+        let xml = score(&[
+            ("1", opening.as_str()),
+            ("2", second.as_str()),
+            ("3", third.as_str()),
+            ("4", third.as_str()),
+            ("5", third.as_str()),
+        ]);
+        let parsed = parse_musicxml(&xml).expect("parses");
+
+        // First bar keeps its declared 4 quarters (2.0 s at 120 bpm):
+        // the G/C pair stays on beats 1/2 and F rings through the bar.
+        assert_eq!(parsed.measures.len(), 5);
+        assert!((parsed.measures[0].length_q - 4.0).abs() < 1e-5);
+        assert!((parsed.measures[0].duration - 2.0).abs() < 1e-9);
+        assert!((parsed.measures[1].start_time - 2.0).abs() < 1e-9);
+        assert!((parsed.measures[1].duration - 1.5).abs() < 1e-9);
+        let first: Vec<&NoteEvent> = parsed
+            .notes
+            .iter()
+            .filter(|note| note.start_time < 2.0)
+            .collect();
+        assert_eq!(first.len(), 3);
+        assert_eq!(starts(&parsed.notes)[..3], [0.0, 0.5, 1.0]);
+        assert!((first[0].end_time - 0.5).abs() < 1e-9);
+        assert!((first[1].end_time - 1.0).abs() < 1e-9);
+        assert!(
+            (first[2].end_time - 2.0).abs() < 1e-9,
+            "F4 rings to the 4/4 barline"
+        );
+        assert!((parsed.sheet[2].measure_len_q - 4.0).abs() < 1e-5);
     }
 
     #[test]

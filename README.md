@@ -522,7 +522,12 @@ API, worker and tunnel.
   defaulting to 120 BPM; chords share the previous note's start;
   `<backup>`/`<forward>` implement voices; ties merge into one long
   note; grace notes are skipped. Track = part × 16 + (staff − 1), so
-  two-staff piano scores keep hands colored separately.
+  two-staff piano scores keep hands colored separately. OMR timing
+  repair bounds each measure by its declared `<time>` signature when one
+  is present (carried until the next meter change), falling back to the
+  page's majority walked length only where no meter is declared — a page
+  that opens in 4/4 and later changes to 3/4 keeps its opening bars at
+  four quarters instead of compressing them onto the later meter.
 * **Video seeking is keyframe-granular:** decode resumes from the keyframe
   at-or-before the requested time and frames earlier than the requested
   time are filtered out, so callers see a clean monotonic timeline.
