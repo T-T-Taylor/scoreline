@@ -42,6 +42,7 @@
     type Render,
   } from "./lib/api";
   import Editor from "./lib/Editor.svelte";
+  import { clearProjectClipSelections } from "./lib/clipStorage";
 
   type View = "login" | "dashboard" | "project";
 
@@ -498,6 +499,7 @@
     deletingProjectId = target.id;
     try {
       await deleteProject(target.id);
+      clearProjectClipSelections(target.id);
       projects = projects.filter((p) => p.id !== target.id);
       if (project?.id === target.id) {
         closeAllStreams();

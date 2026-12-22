@@ -29,6 +29,7 @@
     type RenderInput,
   } from "./api";
   import { mipLevelFor } from "./sheetMipmap";
+  import { clipStorageKey as clipKeyFor } from "./clipStorage";
 
   interface Props {
     projectId: string;
@@ -3158,6 +3159,63 @@
     target.addEventListener("pointercancel", onUp);
   }
 
+  // ---- clip selection persistence ------------------------------------
+
+  function clipStorageKey(): string {
+    return clipKeyFor(projectId, scoreAssetId, recordingAssetId);
+  }
+
+  function loadClipSelection(key: string) {
+    if (!key) {
+      startSec = "";
+      endSec = "";
+      return;
+    }
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (!raw) {
+        startSec = "";
+        endSec = "";
+        return;
+      }
+      const saved = JSON.parse(raw) as { start?: unknown; end?: unknown };
+      startSec = typeof saved.start === "string" ? saved.start : "";
+      endSec = typeof saved.end === "string" ? saved.end : "";
+    } catch {
+      // Private browsing or corrupt storage: start from the full clip.
+      startSec = "";
+      endSec = "";
+    }
+  }
+
+  function saveClipSelection() {
+    const key = clipStorageKey();
+    if (!key) return;
+    try {
+      if (!startSec.trim() && !endSec.trim()) {
+        window.localStorage.removeItem(key);
+      } else {
+        window.localStorage.setItem(key, JSON.stringify({ start: startSec, end: endSec }));
+      }
+    } catch {
+      // Storage may be unavailable (private mode, quota); trimming still works.
+    }
+  }
+
+  function setClipSelection(start: string, end: string) {
+    startSec = start;
+    endSec = end;
+    saveClipSelection();
+  }
+
+  let loadedClipKey = "";
+  $effect(() => {
+    const key = clipStorageKey();
+    if (key === loadedClipKey) return;
+    loadedClipKey = key;
+    loadClipSelection(key);
+  });
+
   // ---- clip selection dragging ---------------------------------------
 
   function setClipRange(start: number, end: number) {
@@ -3170,13 +3228,11 @@
       if (s + minLen <= d) e = s + minLen;
       else s = Math.max(0, e - minLen);
     }
-    startSec = String(roundClip(s));
-    endSec = String(roundClip(e));
+    setClipSelection(String(roundClip(s)), String(roundClip(e)));
   }
 
   function clearClipSelection() {
-    startSec = "";
-    endSec = "";
+    setClipSelection("", "");
   }
 
   function setStartAtPlayhead() {
@@ -3185,12 +3241,10 @@
     let end = typeof parsedEnd === "number" ? parsedEnd : duration;
     if (!(end > now + 0.03)) end = Math.min(duration, now + 0.03);
     if (end <= now) {
-      startSec = String(roundClip(Math.max(0, end - 0.03)));
-      endSec = String(roundClip(end));
+      setClipSelection(String(roundClip(Math.max(0, end - 0.03))), String(roundClip(end)));
       return;
     }
-    startSec = String(roundClip(now));
-    endSec = String(roundClip(end));
+    setClipSelection(String(roundClip(now)), String(roundClip(end)));
   }
 
   function setEndAtPlayhead() {
@@ -3199,12 +3253,10 @@
     let start = typeof parsedStart === "number" ? parsedStart : 0;
     if (!(now > start + 0.03)) start = Math.max(0, now - 0.03);
     if (now <= start) {
-      startSec = String(roundClip(start));
-      endSec = String(roundClip(Math.min(duration, start + 0.03)));
+      setClipSelection(String(roundClip(start)), String(roundClip(Math.min(duration, start + 0.03))));
       return;
     }
-    startSec = String(roundClip(start));
-    endSec = String(roundClip(now));
+    setClipSelection(String(roundClip(start)), String(roundClip(now)));
   }
 
   function startClipDrag(event: PointerEvent, mode: "move" | "start" | "end") {
@@ -4309,7 +4361,10 @@
                         placeholder="0"
                         value={startSec}
                         oninput={(event: Event) =>
-                          (startSec = (event.currentTarget as HTMLInputElement).value)}
+                          setClipSelection(
+                            (event.currentTarget as HTMLInputElement).value,
+                            endSec,
+                          )}
                       />
                     </label>
 
@@ -4322,7 +4377,10 @@
                         placeholder={duration > 0 ? duration.toFixed(1) : "full"}
                         value={endSec}
                         oninput={(event: Event) =>
-                          (endSec = (event.currentTarget as HTMLInputElement).value)}
+                          setClipSelection(
+                            startSec,
+                            (event.currentTarget as HTMLInputElement).value,
+                          )}
                       />
                     </label>
 
