@@ -21,6 +21,12 @@ Thumbs.db
 
 # Local secrets (GHL client secret, session secret, DB password)
 .env
+.env.*
+!.env.example
+
+# Local agent/tool state and logs
+.opencode/
+*.log
 
 # Generated render output (any run of the CLI)
 /composed.mp4

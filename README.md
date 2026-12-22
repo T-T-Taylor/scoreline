@@ -49,9 +49,26 @@ verification path.
 
 ## Building
 
+Requirements: a stable Rust toolchain, a C compiler and `pkg-config`, and
+the FFmpeg development libraries (`libavcodec-dev`, `libavformat-dev`,
+`libavutil-dev`, `libswscale-dev`, `libswresample-dev`, `libavfilter-dev`
+— the `Dockerfile` lists the exact packages used by the container build).
+The pipeline also needs `libpdfium.so` at runtime (`SCORELINE_PDFIUM_LIB`),
+an oemer Python environment, and optionally Audiveris; see "Trying the
+whole pipeline" below for the versions that work together.
+
 ```console
-$ cargo test          # 138 tests, zero warnings
+$ cargo test --workspace
+$ (cd frontend && npm ci && npm run check && npm run build)   # Node 22+
 ```
+
+The web stack (Postgres + `api` + `worker`) is documented in
+`crates/service/README.md`. `docker compose up -d --build` runs it in
+containers, and `deploy/README.md` covers the reference user-level
+systemd setup. The `testdata/` directory (sheet-music PDFs, recordings,
+`libpdfium.so`) is private and not committed; examples and tests that
+reference those fixtures skip or fail with a clear message when they are
+absent.
 
 ## Trying the sheet-scroll view
 
@@ -428,7 +445,8 @@ $ journalctl --user -u scoreline-feedback-agent -f  # live log
 State, agent verdicts/results and per-item JSON/stderr transcripts live in
 `service-data/feedback-agent/`. Tuning knobs are documented in
 `.env.example`; `deploy/install-systemd.sh` installs the unit alongside the
-API, worker and tunnel.
+API, worker and tunnel (see `deploy/README.md` for the reference host and
+path assumptions).
 
 ## Conventions
 

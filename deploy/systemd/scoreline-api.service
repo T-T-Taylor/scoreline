@@ -1,6 +1,6 @@
+# Reference unit — see deploy/README.md for host and path assumptions.
 [Unit]
 Description=Scoreline web API
-Documentation=https://github.com/scoreline
 After=network-online.target
 Wants=network-online.target
 # Keep retrying forever while Postgres/Docker finishes coming up after a boot.

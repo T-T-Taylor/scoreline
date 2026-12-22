@@ -1,6 +1,6 @@
+# Reference unit — see deploy/README.md for host and path assumptions.
 [Unit]
 Description=Scoreline autonomous feedback intake and fix worker
-Documentation=https://github.com/scoreline
 After=network-online.target scoreline-api.service
 Wants=network-online.target
 # A provider credit outage can park the queue for a long time; never let

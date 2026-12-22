@@ -1227,7 +1227,7 @@ mod tests {
             assert!(is_loopback_request(&with_host(host), &uri), "{host}");
         }
         for host in [
-            "scoreline.trafficgrowthpros.com",
+            "scoreline.example.com",
             "10.0.0.5:8080",
             "localhost.evil.com",
             "127.0.0.2:8080",
@@ -1245,7 +1245,7 @@ mod tests {
         // Absolute-form URI authority counts when the Host header is absent.
         let local = "http://localhost:8080/health".parse::<Uri>().unwrap();
         assert!(is_loopback_request(&HeaderMap::new(), &local));
-        let public = "https://scoreline.trafficgrowthpros.com/health"
+        let public = "https://scoreline.example.com/health"
             .parse::<Uri>()
             .unwrap();
         assert!(!is_loopback_request(&HeaderMap::new(), &public));

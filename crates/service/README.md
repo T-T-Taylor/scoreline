@@ -72,7 +72,7 @@ sheet-band loops are many times slower in a debug build:
 | `SCORELINE_UPLOAD_RETENTION_HOURS` | `24` | age at which abandoned uploads/temp files/stale OMR scratch dirs are cleaned |
 | `SCORELINE_OUTPUT_RETENTION_DAYS` | `0` | delete completed render outputs older than N days (`0` keeps forever) |
 | `SCORELINE_PREVIEW_RETENTION_DAYS` | `0` | delete preview cache dirs untouched for N days (`0` keeps forever) |
-| `SCORELINE_APP_URL` | `http://localhost:5173` | where the browser lands post-login |
+| `SCORELINE_APP_URL` | `http://localhost:5173` | public base URL used for post-login redirects, MCP example links, and the feedback worker's post-deploy health check |
 | `GHL_CLIENT_ID` / `GHL_CLIENT_SECRET` | — | marketplace app — set to enable GHL login |
 | `GHL_REDIRECT_URI` | `http://localhost:5173/api/auth/callback/scoreline` | |
 | `GHL_AUTHORIZE_URL` | `https://marketplace.gohighlevel.com` | chooselocation base (use `marketplace.leadconnectorhq.com` for white-label) |
@@ -182,7 +182,7 @@ next request.
   "mcpServers": {
     "scoreline": {
       "type": "http",
-      "url": "https://scoreline.trafficgrowthpros.com/mcp",
+      "url": "https://scoreline.example.com/mcp",
       "headers": { "Authorization": "Bearer slmcp_…" }
     }
   }
@@ -204,7 +204,7 @@ up to 30 days). All tools are tenant-scoped by the bearer token.
 Example:
 
 ```console
-$ curl -sS https://scoreline.trafficgrowthpros.com/mcp \
+$ curl -sS https://scoreline.example.com/mcp \
     -H "Authorization: Bearer $SCORELINE_MCP_TOKEN" \
     -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \
@@ -500,10 +500,11 @@ The API runs a housekeeping pass at startup and hourly:
 - deletes expired `preview_leases` rows older than a day.
 
 `deploy/systemd/` contains user-level units for `scoreline-api`,
-`scoreline-worker` and `scoreline-tunnel` (working directory
-`~/scoreline`, environment from `~/scoreline/.env`, plus the OMR/pdfium
-paths the binaries need, and `Restart=always` with no start-rate limit).
-Install them with:
+`scoreline-worker`, `scoreline-tunnel` and `scoreline-feedback-agent`
+(working directory `~/scoreline`, environment from `~/scoreline/.env`, plus
+the OMR/pdfium paths the binaries need, and `Restart=always` with no
+start-rate limit). See `deploy/README.md` for the reference host and path
+assumptions before installing. Install them with:
 
 ```console
 $ bash deploy/install-systemd.sh

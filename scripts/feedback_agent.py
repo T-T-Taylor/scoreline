@@ -238,6 +238,9 @@ class Config:
             1, env_int("SCORELINE_AGENT_RETRY_BACKOFF_SECS", 60)
         )
         self.deploy = env_bool("SCORELINE_AGENT_DEPLOY", True)
+        self.app_url = (
+            os.environ.get("SCORELINE_APP_URL") or "http://127.0.0.1:8080"
+        ).rstrip("/")
         self.skip_db = env_bool("SCORELINE_AGENT_SKIP_DB", False)
         self.db_container = os.environ.get("SCORELINE_AGENT_DB_CONTAINER", "scoreline-pg")
         db_url = os.environ.get("SCORELINE_DATABASE_URL", "")
@@ -881,7 +884,7 @@ def work_prompt(cfg: Config, item: dict, result_path: Path) -> str:
             "ENABLED. When runtime code changed: rebuild/restart the affected local services "
             "(e.g. `cargo build --release -p scoreline-service` then `systemctl --user restart "
             "scoreline-api scoreline-worker` for service changes), verify "
-            "`curl -fsS https://scoreline.trafficgrowthpros.com/health`, and confirm the live "
+            f"`curl -fsS {cfg.app_url}/health`, and confirm the live "
             "site serves the change. A frontend-only change needs `cd frontend && npm run build` "
             "(the built dist/ is served directly). Docs/scripts-only changes need no restart. "
             "Use temporary projects for live verification and delete them afterwards; never "
@@ -920,7 +923,7 @@ Workflow:
   "deployed": true | false
 }}
 
-Then reply concisely with the outcome. This is a non-interactive headless run: never call the question tool or wait for user input — make reasonable decisions within scope, or write needs_info with what you need. Work only inside {REPO_DIR}; never access /mnt/c; never print secret values from .env."""
+Then reply concisely with the outcome. This is a non-interactive headless run: never call the question tool or wait for user input — make reasonable decisions within scope, or write needs_info with what you need. Work only inside {REPO_DIR}; never print secret values from .env."""
 
 
 def work_resume_prompt(cfg: Config, item: dict, result_path: Path) -> str:
