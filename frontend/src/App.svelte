@@ -22,6 +22,7 @@
     isGhlDeliveryActive,
     isTerminal,
     listAssets,
+    listFeedback,
     listProjects,
     listRenders,
     logout,
@@ -33,7 +34,9 @@
     type Asset,
     type FeedbackKind,
     type FeedbackReport,
+    type FeedbackRow,
     type FeedbackScreenshot,
+    type FeedbackStatus,
     type Me,
     type Project,
     type Render,
@@ -88,6 +91,11 @@
   let backgroundInput = $state<HTMLInputElement | null>(null);
   let rendersOpen = $state(false);
   let rendersMenuEl = $state<HTMLDivElement | null>(null);
+  let feedbackOpen = $state(false);
+  let feedbackMenuEl = $state<HTMLDivElement | null>(null);
+  let sentFeedback = $state<FeedbackRow[]>([]);
+  let sentFeedbackLoading = $state(false);
+  let sentFeedbackError = $state("");
   let ghlRetryBusy = $state<string | null>(null);
   interface GhlRetryFormState {
     render: Render;
@@ -154,6 +162,29 @@
     return () => {
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
+    };
+  });
+
+  // Feedback dropdown: same menu behavior, refreshed while open so a
+  // report's status moves from Received -> In progress -> Fixed live.
+  $effect(() => {
+    if (!feedbackOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (feedbackMenuEl && target instanceof Node && !feedbackMenuEl.contains(target)) {
+        feedbackOpen = false;
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") feedbackOpen = false;
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    const refreshTimer = window.setInterval(() => void loadSentFeedback(), 10_000);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.clearInterval(refreshTimer);
     };
   });
 
@@ -320,11 +351,68 @@
     });
   }
 
+  function toggleRendersMenu() {
+    rendersOpen = !rendersOpen;
+    if (rendersOpen) feedbackOpen = false;
+  }
+
+  function toggleFeedbackMenu() {
+    feedbackOpen = !feedbackOpen;
+    if (feedbackOpen) {
+      rendersOpen = false;
+      void loadSentFeedback();
+    }
+  }
+
+  async function loadSentFeedback() {
+    if (sentFeedbackLoading) return;
+    sentFeedbackLoading = true;
+    sentFeedbackError = "";
+    try {
+      sentFeedback = await listFeedback();
+    } catch (error) {
+      sentFeedbackError = error instanceof Error ? error.message : String(error);
+    } finally {
+      sentFeedbackLoading = false;
+    }
+  }
+
+  function feedbackStatusLabel(status: FeedbackStatus): string {
+    switch (status) {
+      case "open":
+        return "Received";
+      case "planned":
+        return "In progress";
+      case "reviewed":
+        return "Needs info";
+      case "fixed":
+        return "Fixed";
+      case "declined":
+        return "Declined";
+    }
+  }
+
+  function feedbackStatusHint(status: FeedbackStatus): string {
+    switch (status) {
+      case "open":
+        return "Submitted — waiting to be screened by the feedback worker.";
+      case "planned":
+        return "Accepted — queued or currently being worked on.";
+      case "reviewed":
+        return "Needs more information before this can move forward.";
+      case "fixed":
+        return "The fix or feature has been implemented.";
+      case "declined":
+        return "Reviewed and declined (duplicate, out of scope, retracted, or not reproducible).";
+    }
+  }
+
   async function openDashboard(options: { history?: HistoryMode } = {}) {
     const seq = ++navSeq;
     const historyMode = options.history ?? "push";
     view = "dashboard";
     rendersOpen = false;
+    feedbackOpen = false;
     project = null;
     assets = [];
     renders = [];
@@ -375,6 +463,9 @@
       session = null;
       view = "login";
       rendersOpen = false;
+      feedbackOpen = false;
+      sentFeedback = [];
+      sentFeedbackError = "";
       project = null;
       assets = [];
       renders = [];
@@ -435,6 +526,7 @@
     project = target;
     view = "project";
     rendersOpen = false;
+    feedbackOpen = false;
     assets = [];
     renders = [];
     scoreAssetId = "";
@@ -996,6 +1088,7 @@
     try {
       await createFeedback(report);
       feedbackNote = "Report filed — saved with its screenshot and diagnostics.";
+      if (feedbackOpen) void loadSentFeedback();
       const resume = form.resumeAfter;
       feedbackForm = null;
       if (resume && render) renderVideo(render.id)?.play().catch(() => {});
@@ -1007,6 +1100,82 @@
   }
 
 </script>
+
+{#snippet feedbackMenu()}
+  <div class="renders-menu feedback-menu" bind:this={feedbackMenuEl}>
+    <button
+      class="ghost small renders-toggle"
+      class:open={feedbackOpen}
+      aria-haspopup="true"
+      aria-expanded={feedbackOpen}
+      aria-label={`Feedback${sentFeedback.length > 0 ? ` (${sentFeedback.length} sent)` : ""}`}
+      onclick={toggleFeedbackMenu}
+    >
+      <span>Feedback</span>
+      {#if sentFeedback.length > 0}
+        <span class="renders-count">{sentFeedback.length}</span>
+      {/if}
+      <span class="renders-caret" aria-hidden="true">▾</span>
+    </button>
+    {#if feedbackOpen}
+      <section class="renders-dropdown feedback-dropdown" aria-label="Your feedback">
+        <header class="renders-dropdown-head">
+          <div>
+            <strong>Your feedback</strong>
+            <span class="muted">
+              {#if sentFeedback.length > 0}
+                {sentFeedback.length} sent
+              {:else if sentFeedbackLoading}
+                Loading…
+              {:else}
+                Issues and feature requests
+              {/if}
+            </span>
+          </div>
+          <button class="ghost tiny" onclick={() => (feedbackOpen = false)}>Close</button>
+        </header>
+        <div class="renders-dropdown-body">
+          {#if sentFeedbackError}
+            <p class="error">Could not load feedback: {sentFeedbackError}</p>
+          {/if}
+          {#if sentFeedback.length === 0}
+            {#if sentFeedbackLoading}
+              <p class="hint renders-empty">Loading your feedback…</p>
+            {:else if !sentFeedbackError}
+              <p class="hint renders-empty">
+                You haven't sent any issues or feature requests yet. Use “Request a feature”
+                or “flag issue” on a finished render to send one.
+              </p>
+            {/if}
+          {:else}
+            <ul class="feedback-list feedback-sent-list">
+              {#each sentFeedback as item (item.id)}
+                <li class="feedback-item">
+                  <div class="feedback-item-meta">
+                    <span class="badge {item.kind}">
+                      {item.kind === "issue" ? "Issue" : "Feature"}
+                    </span>
+                    <span
+                      class="badge feedback-status {item.status}"
+                      title={feedbackStatusHint(item.status)}
+                    >
+                      {feedbackStatusLabel(item.status)}
+                    </span>
+                    <span class="muted feedback-date">
+                      {new Date(item.created_at).toLocaleString()}
+                    </span>
+                  </div>
+                  <strong class="feedback-title">{item.title}</strong>
+                  <p class="feedback-body">{item.description}</p>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+      </section>
+    {/if}
+  </div>
+{/snippet}
 
 {#if booting}
   <div class="boot">Loading…</div>
@@ -1052,6 +1221,7 @@
           {#if session.auth === "dev"}<em class="dev-badge">dev</em>{/if}
         </span>
       {/if}
+      {@render feedbackMenu()}
       <button class="ghost small" onclick={signOut}>Sign out</button>
     </header>
 
@@ -1107,8 +1277,14 @@
   <div class="workspace">
     <header class="workspace-topbar">
       <div class="topbar-left">
-        <button class="ghost small" onclick={() => void openDashboard()} title="Back to projects">
-          ← Projects
+        <button
+          class="ghost small back-btn"
+          onclick={() => void openDashboard()}
+          title="Back to projects"
+          aria-label="Back to projects"
+        >
+          <span class="back-btn-full">← Projects</span>
+          <span class="back-btn-short" aria-hidden="true">←</span>
         </button>
         <strong class="project-title" title={project.name}>{project.name}</strong>
       </div>
@@ -1119,9 +1295,16 @@
             {#if session.auth === "dev"}<em class="dev-badge">dev</em>{/if}
           </span>
         {/if}
-        <button class="ghost small feature-btn" onclick={openFeatureRequest}>
-          Request a feature
+        <button
+          class="ghost small feature-btn"
+          onclick={openFeatureRequest}
+          title="Request a feature"
+          aria-label="Request a feature"
+        >
+          <span class="feature-btn-full">Request a feature</span>
+          <span class="feature-btn-short" aria-hidden="true">+ Feature</span>
         </button>
+        {@render feedbackMenu()}
         <div class="renders-menu" bind:this={rendersMenuEl}>
           <button
             class="ghost small renders-toggle"
@@ -1129,7 +1312,7 @@
             aria-haspopup="true"
             aria-expanded={rendersOpen}
             aria-label={`Renders${activeRenderCount > 0 ? ` (${activeRenderCount} active)` : ""}`}
-            onclick={() => (rendersOpen = !rendersOpen)}
+            onclick={toggleRendersMenu}
           >
             {#if activeRenderCount > 0}
               <span class="renders-pulse" aria-hidden="true"></span>
