@@ -409,10 +409,79 @@ async fn complete_callback(
     let location_id =
         resolve_location_id(state, &tokens, &client_id, params.location.as_deref()).await?;
 
+    // Sub-account (Location) endpoints — Media Library, Social Planner,
+    // render delivery — reject agency-level Company tokens. When the
+    // marketplace returned a Company token for a bulk/agency install,
+    // mint a Location token for the resolved sub-account and store that
+    // (keeping the Company refresh token so a fresh Location token can
+    // always be minted later). If the exchange fails, keep the Company
+    // token and remember the Company identity for runtime auto-upgrade.
+    let company_id = tokens
+        .company_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let is_location_token = tokens
+        .location_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    let mut effective_access = tokens.access_token.clone();
+    let mut effective_refresh = tokens.refresh_token.clone();
+    let mut effective_scope = tokens.scope.clone();
+    let mut effective_expires_in: Option<i64> = tokens.expires_in.map(|seconds| seconds as i64);
+    let mut company_refresh_token: Option<String> = None;
+    if !is_location_token {
+        if let Some(company_id) = company_id.as_deref() {
+            company_refresh_token = tokens.refresh_token.clone();
+            match crate::ghl::exchange_location_token(
+                state,
+                &tokens.access_token,
+                company_id,
+                &location_id,
+            )
+            .await
+            {
+                Ok(location_tokens) => {
+                    tracing::info!(
+                        location_id = %location_id,
+                        "exchanged GoHighLevel company token for a location token"
+                    );
+                    effective_access = location_tokens.access_token;
+                    if location_tokens
+                        .refresh_token
+                        .as_deref()
+                        .is_some_and(|value| !value.trim().is_empty())
+                    {
+                        effective_refresh = location_tokens.refresh_token;
+                    }
+                    if location_tokens
+                        .scope
+                        .as_deref()
+                        .is_some_and(|value| !value.trim().is_empty())
+                    {
+                        effective_scope = location_tokens.scope;
+                    }
+                    if location_tokens.expires_in.is_some() {
+                        effective_expires_in = location_tokens.expires_in;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        location_id = %location_id,
+                        error = %error,
+                        "could not exchange GoHighLevel company token for a location token; keeping company token"
+                    );
+                }
+            }
+        }
+    }
+
     // Both profile lookups are best-effort: identity/tenancy keyed by
     // location_id already works if GHL's profile API hiccups or the app
     // lacks the optional `users.readonly` scope.
-    let location = fetch_location(state, &tokens.access_token, &location_id).await;
+    let location = fetch_location(state, &effective_access, &location_id).await;
     let location_name = location
         .as_ref()
         .and_then(|location| location.name.as_deref())
@@ -426,13 +495,13 @@ async fn complete_callback(
         .clone()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| format!("location-{location_id}"));
-    let has_user_scope = tokens.scope.as_deref().map_or(true, |scope| {
+    let has_user_scope = effective_scope.as_deref().map_or(true, |scope| {
         scope
             .split_whitespace()
             .any(|item| item == "users.readonly")
     });
     let profile = if has_user_scope {
-        fetch_user(state, &tokens.access_token, &ghl_user_id).await
+        fetch_user(state, &effective_access, &ghl_user_id).await
     } else {
         None
     };
@@ -447,7 +516,18 @@ async fn complete_callback(
         .filter(|email| !email.is_empty())
         .map(str::to_string);
 
-    upsert_tenant(state, &location_id, &location_name, &tokens).await?;
+    upsert_tenant(
+        state,
+        &location_id,
+        &location_name,
+        &effective_access,
+        effective_refresh.as_deref(),
+        effective_scope.as_deref(),
+        effective_expires_in,
+        company_id.as_deref(),
+        company_refresh_token.as_deref(),
+    )
+    .await?;
     let user_id = format!("ghl-{ghl_user_id}");
     let user = upsert_ghl_user(
         state,
@@ -882,39 +962,46 @@ async fn fetch_user(state: &AppState, access_token: &str, user_id: &str) -> Opti
 }
 
 /// Upserts the tenant/`location_id` with its fresh GHL tokens. The
-/// previous refresh token is kept if the token exchange didn't return a
-/// new one.
+/// previous refresh token (and agency refresh token) is kept if the
+/// exchange didn't return a new one.
+#[allow(clippy::too_many_arguments)]
 async fn upsert_tenant(
     state: &AppState,
     location_id: &str,
     name: &str,
-    tokens: &TokenResponse,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    scope: Option<&str>,
+    expires_in: Option<i64>,
+    company_id: Option<&str>,
+    company_refresh_token: Option<&str>,
 ) -> Result<(), ApiError> {
-    let expires_at = tokens
-        .expires_in
-        .map(|seconds| Utc::now() + TimeDelta::seconds(seconds as i64));
-    let scope = tokens
-        .scope
-        .as_deref()
-        .map(str::trim)
-        .filter(|scope| !scope.is_empty());
+    let expires_at = expires_in
+        .map(|seconds| Utc::now() + TimeDelta::seconds(seconds.clamp(60, 7 * 24 * 3600)));
+    let scope = scope.map(str::trim).filter(|scope| !scope.is_empty());
     sqlx::query(
-        "INSERT INTO tenants (id, name, status, ghl_access_token, ghl_refresh_token, ghl_expires_at, ghl_scope)
-         VALUES ($1, $2, 'active', $3, $4, $5, $6)
+        "INSERT INTO tenants
+            (id, name, status, ghl_access_token, ghl_refresh_token, ghl_expires_at,
+             ghl_scope, ghl_company_id, ghl_company_refresh_token)
+         VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8)
          ON CONFLICT (id) DO UPDATE SET
             name = EXCLUDED.name,
             status = 'active',
             ghl_access_token = EXCLUDED.ghl_access_token,
             ghl_refresh_token = COALESCE(EXCLUDED.ghl_refresh_token, tenants.ghl_refresh_token),
             ghl_expires_at = EXCLUDED.ghl_expires_at,
-            ghl_scope = COALESCE(EXCLUDED.ghl_scope, tenants.ghl_scope)",
+            ghl_scope = COALESCE(EXCLUDED.ghl_scope, tenants.ghl_scope),
+            ghl_company_id = COALESCE(EXCLUDED.ghl_company_id, tenants.ghl_company_id),
+            ghl_company_refresh_token = COALESCE(EXCLUDED.ghl_company_refresh_token, tenants.ghl_company_refresh_token)",
     )
     .bind(location_id)
     .bind(name)
-    .bind(&tokens.access_token)
-    .bind(&tokens.refresh_token)
+    .bind(access_token)
+    .bind(refresh_token.filter(|value| !value.trim().is_empty()))
     .bind(expires_at)
     .bind(scope)
+    .bind(company_id.filter(|value| !value.trim().is_empty()))
+    .bind(company_refresh_token.filter(|value| !value.trim().is_empty()))
     .execute(&state.db)
     .await?;
     Ok(())

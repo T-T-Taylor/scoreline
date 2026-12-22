@@ -24,7 +24,7 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 
 use crate::models::{
     GhlDeliveryInput, GhlDeliveryPlan, Render, Tenant, GHL_DELIVERY_COMPLETED, GHL_DELIVERY_FAILED,
@@ -196,13 +196,19 @@ pub enum GhlError {
     TooLarge(String),
     InvalidResponse(String),
     Storage(String),
+    /// Refreshing an OAuth token failed (expired/revoked refresh token).
+    TokenRefresh(String),
 }
 
 impl GhlError {
     pub fn needs_reconnect(&self) -> bool {
         matches!(
             self,
-            Self::Reconnect(_) | Self::Unauthorized(_) | Self::Scope(_) | Self::NotConnected
+            Self::Reconnect(_)
+                | Self::Unauthorized(_)
+                | Self::Scope(_)
+                | Self::NotConnected
+                | Self::TokenRefresh(_)
         )
     }
 
@@ -240,6 +246,7 @@ impl GhlError {
             Self::Storage(message) => {
                 format!("Could not read the GoHighLevel connection: {message}")
             }
+            Self::TokenRefresh(message) => message.clone(),
         }
     }
 }
@@ -721,6 +728,109 @@ struct RefreshTokenResponse {
     scope: Option<String>,
 }
 
+/// Response of `POST /oauth/location-token` (GHL returns both snake_case
+/// and camelCase copies of these fields).
+#[derive(Debug, Clone, Deserialize)]
+pub struct LocationTokenResponse {
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_in: Option<i64>,
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+/// Parses a GHL token payload into `T`. GHL sometimes returns the same
+/// field twice (for example `access_token` and `accessToken`); serde
+/// rejects duplicate aliases, so camelCase copies are folded into the
+/// snake_case keys before deserializing.
+fn parse_token_payload<T: serde::de::DeserializeOwned>(
+    text: &str,
+    what: &str,
+) -> Result<T, GhlError> {
+    let mut value: Value = serde_json::from_str(text)
+        .map_err(|error| GhlError::InvalidResponse(format!("{what}: {error}")))?;
+    if let Some(object) = value.as_object_mut() {
+        for (camel, snake) in [
+            ("accessToken", "access_token"),
+            ("refreshToken", "refresh_token"),
+            ("expiresIn", "expires_in"),
+            ("tokenType", "token_type"),
+        ] {
+            let camel_value = object.remove(camel);
+            if !object.contains_key(snake) {
+                if let Some(camel_value) = camel_value {
+                    object.insert(snake.to_string(), camel_value);
+                }
+            }
+        }
+    }
+    serde_json::from_value::<T>(value)
+        .map_err(|error| GhlError::InvalidResponse(format!("{what}: {error}")))
+}
+
+/// Exchanges an agency-level Company access token for a Location access
+/// token for `location_id`. Media Library and Social Planner endpoints
+/// reject Company tokens, so tenant rows store the Location token.
+pub async fn exchange_location_token(
+    state: &AppState,
+    company_access_token: &str,
+    company_id: &str,
+    location_id: &str,
+) -> Result<LocationTokenResponse, GhlError> {
+    let url = format!(
+        "{}/oauth/location-token",
+        state.config.ghl_api_base.trim_end_matches('/')
+    );
+    let response = state
+        .http
+        .post(&url)
+        .bearer_auth(company_access_token)
+        .header("Version", GHL_API_VERSION)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .form(&[("companyId", company_id), ("locationId", location_id)])
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(network_error)?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), &text));
+    }
+    parse_token_payload::<LocationTokenResponse>(&text, "location-token response")
+}
+
+#[derive(Debug, Clone)]
+struct TokenClaimsInfo {
+    auth_class: Option<String>,
+    auth_class_id: Option<String>,
+}
+
+/// Reads the unverified `authClass` / `authClassId` claims from a GHL
+/// JWT to decide whether a stored token is an agency (Company) token
+/// that must be exchanged for a Location token. The token is only ever
+/// sent back to GHL, which verifies its signature.
+fn token_claims_info(token: &str) -> Option<TokenClaimsInfo> {
+    use base64::Engine as _;
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    Some(TokenClaimsInfo {
+        auth_class: value
+            .get("authClass")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        auth_class_id: value
+            .get("authClassId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
 pub async fn tenant_has_ghl_connection(db: &PgPool, tenant_id: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
@@ -735,8 +845,204 @@ pub async fn tenant_has_ghl_connection(db: &PgPool, tenant_id: &str) -> Result<b
     .await
 }
 
-/// Returns a usable tenant access token, refreshing it (under a row lock)
-/// when it is near expiry or when `force_refresh` is set.
+fn nonempty_owned(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+async fn request_refresh_token(
+    state: &AppState,
+    refresh_token: &str,
+    user_type: &str,
+) -> Result<RefreshTokenResponse, GhlError> {
+    let client_id = state
+        .config
+        .ghl_client_id
+        .clone()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            GhlError::Reconnect("GoHighLevel login is not configured on this server.".to_string())
+        })?;
+    let client_secret = state
+        .config
+        .ghl_client_secret
+        .clone()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            GhlError::Reconnect("GoHighLevel login is not configured on this server.".to_string())
+        })?;
+    let response = state
+        .http
+        .post(&state.config.ghl_token_url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+            ("refresh_token", refresh_token),
+            ("user_type", user_type),
+        ])
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(network_error)?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let detail = extract_error_message(&text);
+        tracing::warn!(
+            status = status.as_u16(),
+            user_type,
+            %detail,
+            "GHL token refresh failed"
+        );
+        return Err(GhlError::TokenRefresh(format!(
+            "GoHighLevel session expired or was revoked (HTTP {}: {}). Reconnect GoHighLevel.",
+            status.as_u16(),
+            detail
+        )));
+    }
+    parse_token_payload::<RefreshTokenResponse>(&text, "token refresh response")
+}
+
+/// Refreshes an OAuth refresh token. Company refresh tokens may have been
+/// issued against either token type, so a failed Company request falls
+/// back once to `user_type=Location`.
+async fn refresh_oauth_tokens(
+    state: &AppState,
+    refresh_token: &str,
+    primary_user_type: &str,
+) -> Result<RefreshTokenResponse, GhlError> {
+    match request_refresh_token(state, refresh_token, primary_user_type).await {
+        Ok(refreshed) => Ok(refreshed),
+        Err(GhlError::TokenRefresh(_)) if primary_user_type != "Location" => {
+            request_refresh_token(state, refresh_token, "Location").await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn expiry_from_seconds(seconds: Option<i64>, default_seconds: i64) -> Option<DateTime<Utc>> {
+    let seconds = seconds
+        .unwrap_or(default_seconds)
+        .clamp(60, 7 * 24 * 3600);
+    Some(Utc::now() + TimeDelta::seconds(seconds))
+}
+
+async fn store_location_tokens(
+    conn: &mut PgConnection,
+    tenant_id: &str,
+    location_tokens: &LocationTokenResponse,
+    fallback_scope: Option<&str>,
+    company_id: Option<&str>,
+    company_refresh_token: Option<&str>,
+) -> Result<TenantAuth, GhlError> {
+    let expires_at = expiry_from_seconds(location_tokens.expires_in, 86_400);
+    let scope = nonempty_owned(location_tokens.scope.as_deref())
+        .or_else(|| nonempty_owned(fallback_scope));
+    sqlx::query(
+        "UPDATE tenants
+            SET ghl_access_token = $2,
+                ghl_refresh_token = COALESCE($3, ghl_refresh_token),
+                ghl_expires_at = $4,
+                ghl_scope = COALESCE($5, ghl_scope),
+                ghl_company_id = COALESCE($6, ghl_company_id),
+                ghl_company_refresh_token = COALESCE($7, ghl_company_refresh_token)
+          WHERE id = $1",
+    )
+    .bind(tenant_id)
+    .bind(&location_tokens.access_token)
+    .bind(nonempty_owned(location_tokens.refresh_token.as_deref()))
+    .bind(expires_at)
+    .bind(scope.as_deref())
+    .bind(nonempty_owned(company_id))
+    .bind(nonempty_owned(company_refresh_token))
+    .execute(&mut *conn)
+    .await
+    .map_err(db_error)?;
+    Ok(TenantAuth {
+        access_token: location_tokens.access_token.clone(),
+        scope,
+    })
+}
+
+async fn store_refreshed_tokens(
+    conn: &mut PgConnection,
+    tenant_id: &str,
+    refreshed: &RefreshTokenResponse,
+    fallback_scope: Option<&str>,
+) -> Result<TenantAuth, GhlError> {
+    let expires_at = expiry_from_seconds(refreshed.expires_in, 3600);
+    let scope = nonempty_owned(refreshed.scope.as_deref())
+        .or_else(|| nonempty_owned(fallback_scope));
+    sqlx::query(
+        "UPDATE tenants
+            SET ghl_access_token = $2,
+                ghl_refresh_token = COALESCE($3, ghl_refresh_token),
+                ghl_expires_at = $4,
+                ghl_scope = COALESCE($5, ghl_scope)
+          WHERE id = $1",
+    )
+    .bind(tenant_id)
+    .bind(&refreshed.access_token)
+    .bind(nonempty_owned(refreshed.refresh_token.as_deref()))
+    .bind(expires_at)
+    .bind(scope.as_deref())
+    .execute(&mut *conn)
+    .await
+    .map_err(db_error)?;
+    Ok(TenantAuth {
+        access_token: refreshed.access_token.clone(),
+        scope,
+    })
+}
+
+async fn store_company_tokens(
+    conn: &mut PgConnection,
+    tenant_id: &str,
+    refreshed: &RefreshTokenResponse,
+    company_id: &str,
+    fallback_scope: Option<&str>,
+    company_refresh_token: Option<&str>,
+) -> Result<(), GhlError> {
+    let expires_at = expiry_from_seconds(refreshed.expires_in, 86_400);
+    let scope = nonempty_owned(refreshed.scope.as_deref())
+        .or_else(|| nonempty_owned(fallback_scope));
+    let refresh = nonempty_owned(refreshed.refresh_token.as_deref())
+        .or_else(|| nonempty_owned(company_refresh_token));
+    sqlx::query(
+        "UPDATE tenants
+            SET ghl_access_token = $2,
+                ghl_refresh_token = COALESCE($3, ghl_refresh_token),
+                ghl_expires_at = $4,
+                ghl_scope = COALESCE($5, ghl_scope),
+                ghl_company_id = COALESCE($6, ghl_company_id),
+                ghl_company_refresh_token = COALESCE($3, ghl_company_refresh_token)
+          WHERE id = $1",
+    )
+    .bind(tenant_id)
+    .bind(&refreshed.access_token)
+    .bind(refresh.as_deref())
+    .bind(expires_at)
+    .bind(scope.as_deref())
+    .bind(nonempty_owned(Some(company_id)))
+    .execute(&mut *conn)
+    .await
+    .map_err(db_error)?;
+    Ok(())
+}
+
+/// Returns a usable tenant Location access token, refreshing it (under a
+/// row lock) when it is near expiry or when `force_refresh` is set.
+///
+/// Tenants that signed in through an agency/bulk install may still hold a
+/// Company token (or a newly refreshed/reconnected legacy row). Company
+/// tokens are transparently exchanged for a Location token for the
+/// tenant's sub-account, since Media Library and Social Planner APIs
+/// reject agency tokens. Minted Location tokens carry their own refresh
+/// token; the Company refresh token is kept as a fallback to mint again.
 async fn tenant_access_token(
     state: &AppState,
     tenant_id: &str,
@@ -760,6 +1066,121 @@ async fn tenant_access_token(
         .ghl_expires_at
         .map(|expires| expires <= Utc::now() + TimeDelta::seconds(TOKEN_REFRESH_MARGIN_SECS))
         .unwrap_or(false);
+    let claims = token_claims_info(&access_token);
+    let is_company_token =
+        claims.as_ref().and_then(|info| info.auth_class.as_deref()) == Some("Company");
+
+    if is_company_token {
+        if tenant.id == crate::db::LOCAL_TENANT {
+            return Err(GhlError::NotConnected);
+        }
+        let company_id = nonempty_owned(tenant.ghl_company_id.as_deref())
+            .or_else(|| {
+                claims
+                    .as_ref()
+                    .and_then(|info| nonempty_owned(info.auth_class_id.as_deref()))
+            })
+            .ok_or_else(|| {
+                GhlError::Reconnect(
+                    "GoHighLevel agency token is missing its company id. Reconnect GoHighLevel."
+                        .to_string(),
+                )
+            })?;
+        let refresh_token = tenant
+            .ghl_refresh_token
+            .clone()
+            .filter(|token| !token.trim().is_empty());
+        let refresh_is_company = refresh_token
+            .as_deref()
+            .and_then(token_claims_info)
+            .and_then(|info| info.auth_class)
+            .as_deref()
+            == Some("Company");
+        let company_refresh = nonempty_owned(tenant.ghl_company_refresh_token.as_deref())
+            .or_else(|| {
+                refresh_is_company
+                    .then(|| refresh_token.clone())
+                    .flatten()
+            });
+
+        // Fast path: current Company access token can still mint a fresh
+        // Location token for this sub-account.
+        if !force_refresh && !expires_soon {
+            match exchange_location_token(state, &access_token, &company_id, tenant_id).await {
+                Ok(location_tokens) => {
+                    let auth = store_location_tokens(
+                        &mut tx,
+                        tenant_id,
+                        &location_tokens,
+                        tenant.ghl_scope.as_deref(),
+                        Some(&company_id),
+                        company_refresh.as_deref(),
+                    )
+                    .await?;
+                    tx.commit().await.map_err(db_error)?;
+                    return Ok(auth);
+                }
+                Err(GhlError::Unauthorized(detail)) => {
+                    tracing::info!(
+                        %detail,
+                        "GHL company access token was rejected while minting a location token; refreshing"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        let Some(company_refresh) = company_refresh else {
+            return Err(GhlError::Reconnect(
+                "GoHighLevel agency session expired and cannot be refreshed. Reconnect GoHighLevel."
+                    .to_string(),
+            ));
+        };
+        let refreshed = refresh_oauth_tokens(state, &company_refresh, "Company").await?;
+        let location_tokens = match exchange_location_token(
+            state,
+            &refreshed.access_token,
+            &company_id,
+            tenant_id,
+        )
+        .await
+        {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                // Persist the fresh Company tokens so a later attempt does
+                // not start from an expired Company token again.
+                let _ = store_company_tokens(
+                    &mut tx,
+                    tenant_id,
+                    &refreshed,
+                    &company_id,
+                    tenant.ghl_scope.as_deref(),
+                    Some(&company_refresh),
+                )
+                .await;
+                let _ = tx.commit().await;
+                return Err(error);
+            }
+        };
+        let new_company_refresh = nonempty_owned(refreshed.refresh_token.as_deref())
+            .or(Some(company_refresh));
+        let auth = store_location_tokens(
+            &mut tx,
+            tenant_id,
+            &location_tokens,
+            refreshed
+                .scope
+                .as_deref()
+                .or(tenant.ghl_scope.as_deref()),
+            Some(&company_id),
+            new_company_refresh.as_deref(),
+        )
+        .await?;
+        tx.commit().await.map_err(db_error)?;
+        return Ok(auth);
+    }
+
+    // Normal Location-token path.
     if !force_refresh && !expires_soon {
         tx.commit().await.map_err(db_error)?;
         return Ok(TenantAuth {
@@ -768,100 +1189,82 @@ async fn tenant_access_token(
         });
     }
 
-    let refresh_token = tenant
+    let refresh_result = match tenant
         .ghl_refresh_token
-        .clone()
-        .filter(|token| !token.trim().is_empty())
-        .ok_or_else(|| {
-            GhlError::Reconnect(
-                "GoHighLevel session expired and has no refresh token. Reconnect GoHighLevel."
-                    .to_string(),
-            )
-        })?;
-    let client_id = state
-        .config
-        .ghl_client_id
-        .clone()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            GhlError::Reconnect("GoHighLevel login is not configured on this server.".to_string())
-        })?;
-    let client_secret = state
-        .config
-        .ghl_client_secret
-        .clone()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            GhlError::Reconnect("GoHighLevel login is not configured on this server.".to_string())
-        })?;
-
-    let response = state
-        .http
-        .post(&state.config.ghl_token_url)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("client_id", client_id.as_str()),
-            ("client_secret", client_secret.as_str()),
-            ("refresh_token", refresh_token.as_str()),
-            ("user_type", "Location"),
-        ])
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(network_error)?;
-    let status = response.status();
-    let text = response.text().await.unwrap_or_default();
-    if !status.is_success() {
-        let detail = extract_error_message(&text);
-        tracing::warn!(status = status.as_u16(), %detail, "GHL token refresh failed");
-        return Err(GhlError::Reconnect(format!(
-            "GoHighLevel session expired or was revoked (HTTP {}: {}). Reconnect GoHighLevel.",
-            status.as_u16(),
-            detail
-        )));
-    }
-    let refreshed: RefreshTokenResponse = serde_json::from_str(&text)
-        .map_err(|error| GhlError::InvalidResponse(format!("token refresh response: {error}")))?;
-    let expires_at = {
-        let seconds = refreshed
-            .expires_in
-            .unwrap_or(3600)
-            .clamp(60, 7 * 24 * 3600);
-        Some(Utc::now() + TimeDelta::seconds(seconds))
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        Some(refresh_token) => refresh_oauth_tokens(state, refresh_token, "Location").await,
+        None => Err(GhlError::TokenRefresh(
+            "GoHighLevel session expired and has no refresh token. Reconnect GoHighLevel."
+                .to_string(),
+        )),
     };
-    let scope = refreshed
-        .scope
-        .clone()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| tenant.ghl_scope.clone());
-    sqlx::query(
-        "UPDATE tenants
-            SET ghl_access_token = $2,
-                ghl_refresh_token = COALESCE($3, ghl_refresh_token),
-                ghl_expires_at = $4,
-                ghl_scope = COALESCE($5, ghl_scope)
-          WHERE id = $1",
-    )
-    .bind(tenant_id)
-    .bind(&refreshed.access_token)
-    .bind(
-        refreshed
-            .refresh_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty()),
-    )
-    .bind(expires_at)
-    .bind(scope.as_deref())
-    .execute(&mut *tx)
-    .await
-    .map_err(db_error)?;
-    tx.commit().await.map_err(db_error)?;
-    Ok(TenantAuth {
-        access_token: refreshed.access_token,
-        scope,
-    })
+    match refresh_result {
+        Ok(refreshed) => {
+            let auth = store_refreshed_tokens(
+                &mut tx,
+                tenant_id,
+                &refreshed,
+                tenant.ghl_scope.as_deref(),
+            )
+            .await?;
+            tx.commit().await.map_err(db_error)?;
+            Ok(auth)
+        }
+        Err(error) => {
+            // Fallback: refresh the stored Company token and mint a new
+            // Location token for the sub-account.
+            let company_refresh =
+                nonempty_owned(tenant.ghl_company_refresh_token.as_deref());
+            let company_id = nonempty_owned(tenant.ghl_company_id.as_deref());
+            let (Some(company_refresh), Some(company_id)) = (company_refresh, company_id) else {
+                return Err(GhlError::TokenRefresh(error.user_message()));
+            };
+            let refreshed =
+                refresh_oauth_tokens(state, &company_refresh, "Company").await?;
+            let location_tokens = match exchange_location_token(
+                state,
+                &refreshed.access_token,
+                &company_id,
+                tenant_id,
+            )
+            .await
+            {
+                Ok(tokens) => tokens,
+                Err(exchange_error) => {
+                    let _ = store_company_tokens(
+                        &mut tx,
+                        tenant_id,
+                        &refreshed,
+                        &company_id,
+                        tenant.ghl_scope.as_deref(),
+                        Some(&company_refresh),
+                    )
+                    .await;
+                    let _ = tx.commit().await;
+                    return Err(exchange_error);
+                }
+            };
+            let new_company_refresh = nonempty_owned(refreshed.refresh_token.as_deref())
+                .or(Some(company_refresh));
+            let auth = store_location_tokens(
+                &mut tx,
+                tenant_id,
+                &location_tokens,
+                refreshed
+                    .scope
+                    .as_deref()
+                    .or(tenant.ghl_scope.as_deref()),
+                Some(&company_id),
+                new_company_refresh.as_deref(),
+            )
+            .await?;
+            tx.commit().await.map_err(db_error)?;
+            Ok(auth)
+        }
+    }
 }
 
 /// Calls a GHL API with a tenant token, refreshing once on a generic 401
@@ -1687,6 +2090,76 @@ mod tests {
             ),
             "locations.readonly medias.write socialplanner/account.readonly socialplanner/post.write oauth.readonly"
         );
+    }
+
+    #[test]
+    fn token_claims_detect_company_and_location_tokens() {
+        use base64::Engine as _;
+        let make = |payload: Value| {
+            let enc = |value: &Value| {
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(serde_json::to_vec(value).unwrap())
+            };
+            format!(
+                "{}.{}.sig",
+                enc(&json!({"alg": "RS256", "typ": "JWT"})),
+                enc(&payload)
+            )
+        };
+        let company = make(json!({
+            "authClass": "Company",
+            "authClassId": "comp_123",
+            "oauthMeta": {"scopes": ["locations.readonly"]}
+        }));
+        let claims = token_claims_info(&company).unwrap();
+        assert_eq!(claims.auth_class.as_deref(), Some("Company"));
+        assert_eq!(claims.auth_class_id.as_deref(), Some("comp_123"));
+
+        let location = make(json!({
+            "authClass": "Location",
+            "authClassId": "loc_456"
+        }));
+        let claims = token_claims_info(&location).unwrap();
+        assert_eq!(claims.auth_class.as_deref(), Some("Location"));
+        assert_eq!(claims.auth_class_id.as_deref(), Some("loc_456"));
+        assert!(token_claims_info("not-a-jwt").is_none());
+        assert!(GhlError::TokenRefresh("expired".into()).needs_reconnect());
+    }
+
+    #[test]
+    fn token_payload_handles_duplicate_camel_and_snake_fields() {
+        let location = parse_token_payload::<LocationTokenResponse>(
+            &json!({
+                "access_token": "loc-access",
+                "accessToken": "loc-access",
+                "refresh_token": "loc-refresh",
+                "refreshToken": "loc-refresh",
+                "expires_in": 86400,
+                "expiresIn": 86400,
+                "scope": "medias.write"
+            })
+            .to_string(),
+            "location-token response",
+        )
+        .unwrap();
+        assert_eq!(location.access_token, "loc-access");
+        assert_eq!(location.refresh_token.as_deref(), Some("loc-refresh"));
+        assert_eq!(location.expires_in, Some(86_400));
+        assert_eq!(location.scope.as_deref(), Some("medias.write"));
+
+        let refreshed = parse_token_payload::<RefreshTokenResponse>(
+            &json!({
+                "accessToken": "new-access",
+                "refreshToken": "new-refresh",
+                "expiresIn": 3600
+            })
+            .to_string(),
+            "token refresh response",
+        )
+        .unwrap();
+        assert_eq!(refreshed.access_token, "new-access");
+        assert_eq!(refreshed.refresh_token.as_deref(), Some("new-refresh"));
+        assert_eq!(refreshed.expires_in, Some(3600));
     }
 
     #[test]

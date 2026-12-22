@@ -2444,3 +2444,13 @@ textarea {
   align-self: flex-start;
   margin-top: 0.15rem;
 }
+
+.ghl-link:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  text-decoration: none;
+}
+
+.ghl-expired-hint {
+  color: #ecc560;
+}

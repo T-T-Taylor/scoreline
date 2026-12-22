@@ -284,6 +284,12 @@ pub struct Tenant {
     pub ghl_refresh_token: Option<String>,
     pub ghl_expires_at: Option<DateTime<Utc>>,
     pub ghl_scope: Option<String>,
+    /// GHL company (agency) id when the connection came from a Company
+    /// token; needed to mint Location tokens for sub-account APIs.
+    pub ghl_company_id: Option<String>,
+    /// Company refresh token kept alongside a minted Location token so a
+    /// new Location token can be minted if the Location refresh expires.
+    pub ghl_company_refresh_token: Option<String>,
     pub status: String,
 }
 

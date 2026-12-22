@@ -4356,12 +4356,19 @@
                         </p>
                       {/if}
                     {:else}
+                      {#if ghlDirectory.accounts.every((account) => account.is_expired)}
+                        <p class="hint ghl-expired-hint">
+                          Every connected GoHighLevel social account is marked expired.
+                          Reconnect them in GHL Social Planner before scheduling a post.
+                        </p>
+                      {/if}
                       <div class="field-label">
                         <span>Social accounts</span>
                         <button
                           type="button"
                           class="ghl-link"
                           onclick={selectAllGhlAccounts}
+                          disabled={!ghlDirectory.accounts.some((account) => !account.is_expired)}
                         >
                           Select active
                         </button>

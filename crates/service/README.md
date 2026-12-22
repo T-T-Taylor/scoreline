@@ -215,15 +215,31 @@ served media supports single-range requests so `<video>` seeking works.
    callback's `location`, a single `approvedLocations` entry, or
    `GET /oauth/installed-locations` (needs `oauth.readonly`, newest
    install first).
-4. Workspace and user names are fetched best-effort from
+4. **Company → Location token exchange.** Sub-account APIs (Media
+   Library uploads, Social Planner posts) reject agency-level Company
+   tokens. When the install returned a Company token, the callback calls
+   `POST {GHL_API_BASE}/oauth/location-token` (`Version: v3`,
+   `Authorization: Bearer <company token>`, form `companyId` +
+   `locationId`, needs `oauth.write`) and stores the returned Location
+   token and its refresh token on the tenant, keeping the Company refresh
+   token + company id (`tenants.ghl_company_id`,
+   `tenants.ghl_company_refresh_token`) as a fallback for minting another
+   Location token later. Existing tenants still holding a Company token
+   are upgraded transparently on their next GHL API call
+   (`ghl::tenant_access_token`): it reads the token's `authClass` claim,
+   mints a Location token, and falls back to refreshing the Company token
+   and minting again if needed. If the exchange fails at login the
+   Company token is kept so sign-in still works and the runtime retries
+   later.
+5. Workspace and user names are fetched best-effort from
    `GET {GHL_API_BASE}/locations/{locationId}` (needs
    `locations.readonly`) and `GET {GHL_API_BASE}/users/{userId}` (needs
    the optional `users.readonly` scope, `Version: v3`). Failures fall
    back to "GoHighLevel workspace" / "GoHighLevel user".
-5. The location upserts a tenant row carrying the fresh tokens; the GHL
+6. The location upserts a tenant row carrying the fresh tokens; the GHL
    user (`ghl-<userId>`) upserts under it; a 30-day session cookie is
    issued and the browser redirects to `SCORELINE_APP_URL/?signed_in=1`.
-6. Any failure (cancelled consent, state mismatch, token exchange error)
+7. Any failure (cancelled consent, state mismatch, token exchange error)
    redirects back to `SCORELINE_APP_URL/?login_error=…`; the login page
    shows the message and strips the query param.
 
@@ -350,7 +366,11 @@ queued` rows separately, heartbeat them, and requeue interrupted retries
 after the lease). An already uploaded Media Library file is reused on retry.
 Tenant access tokens are refreshed under a row lock when they are within
 two minutes of expiry (or rejected once with a generic 401) and the new
-access/refresh tokens and granted scope are saved on `tenants`.
+access/refresh tokens and granted scope are saved on `tenants`. Location
+tokens refresh with `user_type=Location`; if that refresh fails, the
+stored Company refresh token is refreshed and a new Location token is
+minted via `/oauth/location-token` (this also upgrades legacy tenants
+that still have a Company token stored).
 
 The marketplace app must have `medias.write`,
 `socialplanner/account.readonly` and `socialplanner/post.write` enabled on

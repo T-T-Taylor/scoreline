@@ -143,6 +143,8 @@ const SCHEMA: &[&str] = &[
     "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS ghl_refresh_token TEXT",
     "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS ghl_expires_at TIMESTAMPTZ",
     "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS ghl_scope TEXT",
+    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS ghl_company_id TEXT",
+    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS ghl_company_refresh_token TEXT",
     "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active'",
     "CREATE UNIQUE INDEX IF NOT EXISTS users_ghl_user_id_key ON users (ghl_user_id) WHERE ghl_user_id IS NOT NULL",
     // Structured feedback from the preview GUI / hosted web app. The
