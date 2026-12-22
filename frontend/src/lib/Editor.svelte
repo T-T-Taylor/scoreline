@@ -28,6 +28,7 @@
     type Render,
     type RenderInput,
   } from "./api";
+  import { mipLevelFor } from "./sheetMipmap";
 
   interface Props {
     projectId: string;
@@ -396,6 +397,12 @@
   let highlightSprites: (HTMLCanvasElement | null)[] = [];
   let highlightBounds: (HighlightBounds | null)[] = [];
   const spriteCache = new Map<string, HTMLCanvasElement>();
+  // Power-of-two mip pyramid per mask strip image. Populated lazily down to
+  // the level the current band height needs; WeakMap lets old bundles GC.
+  const stripMips = new WeakMap<
+    HTMLImageElement,
+    (HTMLImageElement | HTMLCanvasElement)[]
+  >();
   let bandCanvas: HTMLCanvasElement | null = null;
   let bandCtx: CanvasRenderingContext2D | null = null;
   let tintCanvas: HTMLCanvasElement | null = null;
@@ -1135,6 +1142,49 @@
       image.onerror = () => reject(new Error("Could not load the preview sheet image."));
       image.src = url;
     });
+  }
+
+  function sourceWidth(source: HTMLImageElement | HTMLCanvasElement): number {
+    return source instanceof HTMLImageElement
+      ? source.naturalWidth || source.width
+      : source.width;
+  }
+
+  function sourceHeight(source: HTMLImageElement | HTMLCanvasElement): number {
+    return source instanceof HTMLImageElement
+      ? source.naturalHeight || source.height
+      : source.height;
+  }
+
+  function stripMipLevel(
+    image: HTMLImageElement,
+    level: number,
+  ): HTMLImageElement | HTMLCanvasElement {
+    let levels = stripMips.get(image);
+    if (!levels) {
+      levels = [image];
+      stripMips.set(image, levels);
+    }
+    while (levels.length <= level) {
+      const prev = levels[levels.length - 1];
+      const prevW = sourceWidth(prev);
+      const prevH = sourceHeight(prev);
+      const nextW = Math.max(1, Math.floor(prevW / 2));
+      const nextH = Math.max(1, Math.floor(prevH / 2));
+      if (nextW === prevW && nextH === prevH) break;
+      const canvas = document.createElement("canvas");
+      canvas.width = nextW;
+      canvas.height = nextH;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return prev;
+      // Each step is a <=2x reduction, so bilinear smoothing averages the
+      // source footprint instead of dropping thin lines between samples.
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(prev, 0, 0, prevW, prevH, 0, 0, nextW, nextH);
+      levels.push(canvas);
+    }
+    return levels[Math.min(level, levels.length - 1)];
   }
 
   function buildHighlightMasks(
@@ -2234,6 +2284,7 @@
 
     const scale = bh / stripH;
     const invScale = 1 / Math.max(scale, 1e-6);
+    const maskLevel = mipLevelFor(stripH, bh);
     const playheadX = bx + bw * sheet.playhead_fraction;
     const scrollX = scrollXAt(now, sheet.scroll_knots);
     const scrollLeft = scrollX - (playheadX - bx) * invScale;
@@ -2301,6 +2352,11 @@
       if (srcX1 <= srcX0) return;
       const dx = (srcX0 - scrollLeft) * scale;
       const dw = (srcX1 - srcX0) * scale;
+      const source = stripMipLevel(image, maskLevel);
+      const sourceW = sourceWidth(source);
+      const sourceH = sourceHeight(source);
+      const sx = (srcX0 * sourceW) / stripW;
+      const sw = ((srcX1 - srcX0) * sourceW) / stripW;
       tctx.setTransform(1, 0, 0, 1, 0, 0);
       tctx.globalAlpha = 1;
       tctx.globalCompositeOperation = "source-over";
@@ -2309,7 +2365,8 @@
       tctx.fillRect(0, 0, bw, bh);
       tctx.globalCompositeOperation = "destination-in";
       tctx.imageSmoothingEnabled = true;
-      tctx.drawImage(image, srcX0, 0, srcX1 - srcX0, stripH, dx, 0, dw, bh);
+      tctx.imageSmoothingQuality = "high";
+      tctx.drawImage(source, sx, 0, sw, sourceH, dx, 0, dw, bh);
       if (active.length > 0) {
         // Sounding heads take their track color outright: clear the
         // ordinary ink underneath before painting the tinted coverage.

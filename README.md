@@ -510,6 +510,11 @@ API, worker and tunnel.
 * **The sheet path uses no GPU:** `SheetLayer::draw` is pure CPU over
   RGBA buffers — exports compose headless, and the compositing GPU
   painter is only created for falling-style runs.
+* **Preview mask strips use a mip pyramid:** the live preview halves
+  the high-resolution ink/line masks into cached power-of-two levels
+  and draws the smallest level still at least as tall as the band, so
+  scaling the band small never point-samples thin staff or bar lines
+  into uneven/dropped rows.
 * **OMR results cache content-keyed:** with `TranscribeOptions::cache_dir`,
   each page's MusicXML lands in `<cache>/<key>/page-NNN.xml` where `<key>`
   is FNV-1a-64 over the PDF's bytes plus the DPI — deterministic, std-only,
