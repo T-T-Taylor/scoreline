@@ -831,6 +831,7 @@ fn parse_raw_page_with_printed_meters(
     if let Some(bar_q) = majority_bar_q(&walked_measures) {
         repair_column_order(&mut raw, &mut raw_measures, &mut walked_measures, bar_q);
     }
+    pad_underfull_meter_measures(&mut raw, &mut raw_measures, &mut walked_measures);
     // OMR timing repair runs before the tempo map, so note and measure
     // seconds derive from the repaired quarter positions.
     let raw_measures = if has_ties {
@@ -1563,6 +1564,67 @@ fn repair_column_order(
                 measure.end_q = measure_end;
                 measure.length_q = bar_q as f32;
             } else if j > index {
+                measure.start_q += deficit;
+                measure.end_q += deficit;
+            }
+        }
+        for span in walked.iter_mut() {
+            if span.part == 0 && span.measure == measure_id {
+                span.walked_q = bar_q;
+            } else if span.measure > measure_id {
+                span.start_q += deficit;
+            }
+        }
+    }
+}
+
+/// Pads internal measures whose walked extent is short of their known
+/// meter (the declared `<time>` carried until the next change). OMR
+/// often drops a beamed figure at the end of a bar — leaving a 9/8 bar
+/// walking 3/4 — and the short span then pulls the rest of the page's
+/// clock early and squeezes the bar's printed width. The missing notes
+/// stay ghosts lit by the recording's attacks; the bar itself must keep
+/// its real length. The first and last measures on a page are left on
+/// their walked extent because they can legitimately be an anacrusis or
+/// an incomplete closing bar.
+fn pad_underfull_meter_measures(
+    raw: &mut [RawNote],
+    raw_measures: &mut [RawMeasure],
+    walked: &mut [WalkedMeasure],
+) {
+    let measure_ids: Vec<u32> = raw_measures.iter().map(|m| m.measure).collect();
+    let last_index = measure_ids.len().saturating_sub(1);
+    for (index, &measure_id) in measure_ids.iter().enumerate() {
+        if index == 0 || index == last_index {
+            continue;
+        }
+        let Some(bar_q) = raw_measures[index].time_q else {
+            continue;
+        };
+        let Some(span_index) = walked
+            .iter()
+            .position(|span| span.part == 0 && span.measure == measure_id)
+        else {
+            continue;
+        };
+        let walked_q = walked[span_index].walked_q;
+        let deficit = bar_q - walked_q;
+        if deficit <= 1e-6 || deficit > bar_q * 0.5 {
+            continue;
+        }
+        let measure_start = raw_measures[index].start_q;
+        raw_measures[index].end_q += deficit;
+        raw_measures[index].length_q = bar_q as f32;
+        for note in raw.iter_mut() {
+            if note.measure == measure_id {
+                note.position_q = ((note.start_q - measure_start).max(0.0) as f32).max(0.0);
+                note.measure_len_q = bar_q as f32;
+            } else if note.measure > measure_id {
+                note.start_q += deficit;
+            }
+        }
+        for (j, measure) in raw_measures.iter_mut().enumerate() {
+            if j > index {
                 measure.start_q += deficit;
                 measure.end_q += deficit;
             }
@@ -2900,5 +2962,58 @@ mod tests {
             .find(|note| note.pitch == 77 && note.start_time == 7.0)
             .expect("F5 half");
         assert_eq!(f5.end_time, 7.25, "clamped to the next treble onset");
+    }
+
+    #[test]
+    fn underfull_meter_bars_keep_their_bar_length_and_shift_later_bars() {
+        // Four 4/4 bars; the third walks only three quarters (OMR
+        // dropped the last figure). The bar keeps its four-quarter
+        // length, the fourth bar starts on the grid, and no transcribed
+        // note is stretched across the missing figure.
+        let time_44 = "<attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>";
+        let full = format!(
+            "{}{}{}{}",
+            note_xml("C", 5, 4, ""),
+            note_xml("D", 5, 4, ""),
+            note_xml("E", 5, 4, ""),
+            note_xml("F", 5, 4, ""),
+        );
+        let short = format!(
+            "{}{}{}",
+            note_xml("G", 4, 4, ""),
+            note_xml("A", 4, 4, ""),
+            note_xml("B", 4, 4, ""),
+        );
+        let first = format!("{time_44}{full}");
+        let xml = score(&[
+            ("1", first.as_str()),
+            ("2", full.as_str()),
+            ("3", short.as_str()),
+            ("4", full.as_str()),
+            ("5", full.as_str()),
+        ]);
+        let parsed = parse_musicxml(&xml).expect("parses");
+        assert_eq!(parsed.measures.len(), 5);
+        assert_eq!(parsed.measures[2].start_time, 4.0);
+        assert_eq!(parsed.measures[2].duration, 2.0, "third bar keeps 4/4");
+        assert_eq!(parsed.measures[2].length_q, 4.0);
+        assert_eq!(
+            parsed.measures[3].start_time, 6.0,
+            "later bar shifts with the grid"
+        );
+        let b4 = parsed
+            .notes
+            .iter()
+            .find(|note| note.pitch == 71)
+            .expect("B4");
+        assert_eq!(b4.start_time, 5.0);
+        assert_eq!(b4.end_time, 5.5, "last note keeps its written eighth");
+        let c5 = parsed
+            .notes
+            .iter()
+            .filter(|note| note.pitch == 72)
+            .find(|note| note.start_time == 6.0)
+            .expect("first note of bar 4");
+        assert_eq!(c5.start_time, 6.0);
     }
 }

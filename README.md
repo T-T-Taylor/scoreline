@@ -172,7 +172,9 @@ same piece, but path cost alone can stay comfortable on same-key wrong music
 or a recording that performs only part of the score. The pipeline's
 reliability guard additionally checks note-level evidence from
 `AlignmentResult::quality` — median note confidence, share of printed onsets
-pinned to recorded attacks, and pitch-class agreement with the recording —
+pinned to recorded attacks, pitch-class agreement with the recording, and a
+plausible performance/score tempo ratio (0.25–4×, so a path that stretches the
+score across unrelated music cannot masquerade as a very slow performance) —
 and refuses to build a preview/export with a clear error rather than showing
 highlights that race ahead of the music. If the recording performs only a
 contiguous excerpt of the score — including a false start followed by a pause
@@ -566,7 +568,13 @@ path assumptions).
   is present (carried until the next meter change), falling back to the
   page's majority walked length only where no meter is declared — a page
   that opens in 4/4 and later changes to 3/4 keeps its opening bars at
-  four quarters instead of compressing them onto the later meter. On
+  four quarters instead of compressing them onto the later meter. An
+  internal bar the OMR walk leaves short of its declared/inherited meter
+  (dropped beamed figures or rests) keeps the full bar length, padded
+  with silence and followed by the shifted later bars, instead of
+  squeezing a 9/8 bar to 3/4's time and dragging the rest of the page
+  early; first/last measures on a page keep their walked extent because
+  they can be a pickup or an incomplete closing bar. On
   born-digital PDFs the printed time-signature digits are read from the
   PDF text layer and correct a misread `<time>` before that repair runs
   (a printed 9/8 read as 6/8 would otherwise compress the bar and put the

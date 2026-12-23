@@ -273,6 +273,21 @@ impl AlignmentQuality {
                 ));
             }
         }
+        if self.score_span_seconds > 0.0 && self.audio_span_seconds > 0.0 {
+            let ratio = self.audio_span_seconds / self.score_span_seconds;
+            if !(crate::MIN_RELIABLE_TEMPO_RATIO..=crate::MAX_RELIABLE_TEMPO_RATIO)
+                .contains(&ratio)
+            {
+                failures.push(format!(
+                    "tempo ratio {ratio:.1}x is outside the plausible {:.2}–{:.1}x range \
+                     (audio {:.1}s vs score {:.1}s)",
+                    crate::MIN_RELIABLE_TEMPO_RATIO,
+                    crate::MAX_RELIABLE_TEMPO_RATIO,
+                    self.audio_span_seconds,
+                    self.score_span_seconds
+                ));
+            }
+        }
         failures
     }
 
@@ -5829,6 +5844,31 @@ mod tests {
             .any(|f| f.contains("median note confidence")));
         assert!(failures.iter().any(|f| f.contains("printed onsets")));
         assert!(failures.iter().any(|f| f.contains("pitch class")));
+
+        // A plausible-looking note match can still be spread across the
+        // wrong recording span: good per-note metrics plus a 5x stretch
+        // must not pass. (This is the shape that let a full-recording
+        // alignment override the localized performance window.)
+        let stretched = AlignmentQuality {
+            score_span_seconds: 74.0,
+            audio_span_seconds: 367.0,
+            ..good.clone()
+        };
+        let failures = stretched.failures();
+        assert!(
+            failures.iter().any(|f| f.contains("tempo ratio")),
+            "stretched alignment must be rejected: {failures:?}"
+        );
+        let compressed = AlignmentQuality {
+            score_span_seconds: 74.0,
+            audio_span_seconds: 15.0,
+            ..good
+        };
+        let failures = compressed.failures();
+        assert!(
+            failures.iter().any(|f| f.contains("tempo ratio")),
+            "compressed alignment must be rejected: {failures:?}"
+        );
     }
 
     #[test]

@@ -84,6 +84,20 @@ pub const MIN_RELIABLE_ONSET_ALIGNMENT: f64 = 0.70;
 /// around 0.6 because the pitch-class vocabulary overlaps.
 pub const MIN_RELIABLE_PITCH_TOP3: f64 = 0.70;
 
+/// Lowest plausible audio-span / score-span ratio for a trusted
+/// alignment (the performance plays the score at least this fast).
+/// A match far outside this band is the tempo-corrupted shape of a
+/// wrong recording window or wrong-piece match, even when its note
+/// metrics happen to pass on tonal music.
+pub const MIN_RELIABLE_TEMPO_RATIO: f64 = 0.25;
+
+/// Highest plausible audio-span / score-span ratio for a trusted
+/// alignment (the performance plays the score at most this slowly).
+/// Matched piano recordings sit around 1–2×; a 5× stretch means the
+/// path is spreading the score across unrelated music instead of the
+/// actual performance.
+pub const MAX_RELIABLE_TEMPO_RATIO: f64 = 4.0;
+
 pub use dtw::{
     align, align_with_movements, align_with_movements_in_window, audio_attacks,
     audio_attacks_with_onsets, chroma_flux, find_recording_window, find_score_excerpt,
