@@ -536,7 +536,12 @@ path assumptions).
   is never recolored as if it were a notehead. Printed time-signature
   glyph clusters are reserved meter ink — stitched systems drop a
   repeated meter after a courtesy signature, and meter digits never
-  enter the notehead/highlight set.
+  enter the notehead/highlight set. A note past the matcher's x gate
+  prefers the nearer on-pitch head over an earlier dropped same-pitch
+  note, and consecutive untranscribed ghost heads with fewer attacks
+  than heads are read in print order between their lit neighbours, so
+  a dropped beamed run lights as the paper crosses it instead of
+  appearing behind the playhead.
 * **Sheet geometry reconciles two sources of truth:** detection boxes
   are geometry ground truth, oemer's measures are time ground truth;
   each page's boxes are distributed across its measures proportionally

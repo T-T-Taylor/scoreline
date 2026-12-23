@@ -869,17 +869,30 @@ impl SheetLayer {
             // The sounding instants of the printed events on either
             // side bound the attacks this ghost can own. `highlights`
             // is still in construction order, so this is a scan, not a
-            // sort — the ghost count is small.
-            let prev_start = highlights
-                .iter()
-                .filter(|h| h.spot.x < head.cx)
-                .map(|h| h.audio_start)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let next_start = highlights
-                .iter()
-                .filter(|h| h.spot.x > head.cx)
-                .map(|h| h.audio_start)
-                .fold(f64::INFINITY, f64::min);
+            // sort — the ghost count is small. Keep each boundary's
+            // column too: when a run of dropped heads has fewer attacks
+            // than heads, the leftovers share the interval by print
+            // order instead of sliding behind the playhead.
+            let (prev_start, prev_x) = highlights.iter().filter(|h| h.spot.x < head.cx).fold(
+                (f64::NEG_INFINITY, head.cx),
+                |(time, x), h| {
+                    if h.audio_start > time || (h.audio_start == time && h.spot.x > x) {
+                        (h.audio_start, h.spot.x)
+                    } else {
+                        (time, x)
+                    }
+                },
+            );
+            let (next_start, next_x) = highlights.iter().filter(|h| h.spot.x > head.cx).fold(
+                (f64::INFINITY, head.cx),
+                |(time, x), h| {
+                    if h.audio_start < time || (h.audio_start == time && h.spot.x < x) {
+                        (h.audio_start, h.spot.x)
+                    } else {
+                        (time, x)
+                    }
+                },
+            );
             // A printed chord shares one column. If a lit note already
             // sits on this column, the ghost is its untranscribed
             // member: take the chord's own window.
@@ -913,6 +926,25 @@ impl SheetLayer {
                 })
             {
                 audio_start = attack;
+            }
+            if chord_mate.is_none() && audio_start < prev_start - 1e-9 {
+                // A fallback scroll time behind an earlier printed
+                // light would put this head behind the playhead the
+                // moment it lights (and the monotone scroll merge drops
+                // its anchor). Read it in print order between its lit
+                // neighbours instead: a dropped beamed run lights one
+                // head after another as the paper crosses them.
+                if prev_start.is_finite()
+                    && next_start.is_finite()
+                    && next_start > prev_start
+                    && prev_x < head.cx
+                    && head.cx < next_x
+                {
+                    let frac = ((head.cx - prev_x) / (next_x - prev_x)).clamp(0.0, 1.0);
+                    audio_start = prev_start + (next_start - prev_start) * f64::from(frac);
+                } else {
+                    audio_start = prev_start.max(audio_start);
+                }
             }
             used.push(audio_start);
             let audio_end = chord_end
@@ -2297,6 +2329,123 @@ mod tests {
             (ghost.audio_end - 4.0).abs() < 1e-6,
             "release at the measure end: {}",
             ghost.audio_end
+        );
+    }
+
+    #[test]
+    fn consecutive_ghost_heads_stay_in_print_order_between_lit_neighbours() {
+        // A dropped beamed run: three printed heads lie between the
+        // previous chord and the next transcribed note, but the attack
+        // list carries only one strike in that span. The first ghost
+        // claims it; the remaining heads must read in print order after
+        // it, not fall back to earlier scroll times behind the playhead
+        // (the 194.93 s "playhead passed two dark notes" defect).
+        let head = |cx: f32, cy: f32, matched: bool| crate::ink::Head {
+            object_index: 0,
+            pixels: vec![(0, 0), (1, 0), (2, 0), (0, 1), (1, 1)],
+            cx,
+            cy,
+            kind: crate::ink::HeadKind::Filled,
+            matched,
+        };
+        let timeline =
+            AlignedTimeline::new(vec![aligned(0.0, 0), aligned(4.0, 0)], 10.0, 44_100, vec![])
+                .with_score_map((0..=10).map(|f| f as f64).collect(), 1.0);
+        let strip = SheetStrip {
+            rgba: Vec::new(),
+            width: 400,
+            height: 60,
+            measures: vec![crate::strip::MeasureBox {
+                measure: 0,
+                x0: 0.0,
+                x1: 400.0,
+                score_start: 0.0,
+                score_end: 4.0,
+                band: 0,
+            }],
+            measure_runs: vec![crate::strip::MeasureRun {
+                measure: 0,
+                system: 0,
+                x0: 0.0,
+                x1: 400.0,
+            }],
+            notes: vec![None],
+            skipped_notes: 0,
+            ink_snapped: 0,
+            inkless_notes: 0,
+            heads_matched: 2,
+            chord_completed: 0,
+            self_proved: 0,
+            rescued: 0,
+            unmatched_heads: 3,
+            rejected_cores: Vec::new(),
+            objects: Vec::new(),
+            heads: vec![
+                head(50.0, 50.0, true),
+                head(150.0, 50.0, false),
+                head(180.0, 50.0, false),
+                head(210.0, 50.0, false),
+                head(350.0, 50.0, true),
+            ],
+            staff_rows: vec![vec![
+                40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0,
+            ]],
+            note_space: vec![Some(10.0)],
+            sliced_bands: Vec::new(),
+            band_headers: Vec::new(),
+        };
+        let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
+        let spot = |x: f32| NoteSpot {
+            x,
+            y: 50.0,
+            half_w: 8.0,
+            half_h: 6.0,
+            pixels: vec![(0, 0), (1, 0), (2, 0), (0, 1), (1, 1)],
+            origin: NoteSpotOrigin::HeadInk,
+            track: 0,
+        };
+        let mut highlights = vec![
+            Highlight {
+                audio_start: 0.0,
+                audio_end: 0.5,
+                spot: spot(50.0),
+            },
+            Highlight {
+                audio_start: 3.0,
+                audio_end: 3.5,
+                spot: spot(350.0),
+            },
+        ];
+        let mut max_window = 0.5;
+        SheetLayer::adopt_untimed_ghost_heads(
+            &mut highlights,
+            &strip,
+            &[],
+            &scroll,
+            &[0.0, 2.2, 3.0],
+            &mut max_window,
+        );
+        let mut ghosts: Vec<&Highlight> = highlights
+            .iter()
+            .filter(|h| (150.0..=210.0).contains(&h.spot.x))
+            .collect();
+        ghosts.sort_by(|a, b| a.spot.x.total_cmp(&b.spot.x));
+        assert_eq!(ghosts.len(), 3, "all three ghosts light: {highlights:?}");
+        assert!(
+            (ghosts[0].audio_start - 2.2).abs() < 1e-6,
+            "first ghost claims the one attack: {}",
+            ghosts[0].audio_start
+        );
+        for pair in ghosts.windows(2) {
+            assert!(
+                pair[1].audio_start > pair[0].audio_start,
+                "ghost lights advance in print order: {:?}",
+                ghosts.iter().map(|h| (h.spot.x, h.audio_start)).collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            ghosts[2].audio_start < 3.0,
+            "the run still finishes before the next transcribed note"
         );
     }
 

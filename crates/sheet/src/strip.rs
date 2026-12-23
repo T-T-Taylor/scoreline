@@ -2348,8 +2348,17 @@ pub fn build_strip_with(
                 // is ground truth while the beat-fraction x is an
                 // estimate, so a head on the wrong row never wins on
                 // x proximity alone.
-                let reach = (dx / space).min(MATCH_GATE_X_SPACES);
-                cost[i][j] = reach * reach + (dy * dy) / (space * space) * 9.0;
+                let raw_reach = dx / space;
+                let reach = raw_reach.min(MATCH_GATE_X_SPACES);
+                // Past the gate every head costs the same skip floor
+                // so a far on-pitch head can still satisfy the order
+                // constraint. Keep a tiny slope on what lies beyond:
+                // when an identical-pitch head in the previous measure
+                // (a printed note the OMR dropped) and the note's own
+                // head in this measure are both saturated, the nearer
+                // one is the note's, not whichever prints earlier.
+                let far_slope = ((raw_reach - MATCH_GATE_X_SPACES).max(0.0) * 0.05).min(1.0);
+                cost[i][j] = reach * reach + far_slope + (dy * dy) / (space * space) * 9.0;
             }
         }
         // Skipping (note or head unmatched) costs what a full-gate
@@ -5370,6 +5379,39 @@ mod tests {
         }
         assert_eq!(strip.heads_matched, 4);
         assert_eq!(strip.unmatched_heads, 0, "no orphan left behind");
+    }
+
+    #[test]
+    fn a_chord_head_does_not_steal_a_dropped_previous_measure_note() {
+        // A printed note the OMR dropped (the stray upper-row head in
+        // measure 0) shares its pitch row with the first beat of measure
+        // 1. The next measure's chord prints staggered sideways (~1.2
+        // spaces, like the 194.93 s beamed run), with both its own upper
+        // head and the dropped note beyond the matcher's x gate. The
+        // nearer own head must win, not the earlier identical-pitch one.
+        let blobs = [(122.0, 35.0), (180.0, 45.0), (192.0, 35.4)];
+        let score = head_score(
+            &blobs,
+            vec![meta(1, 0.0, 4.0, 1), meta(1, 0.0, 4.0, 3)],
+        );
+        let strip = build_fixed(&score);
+        let lower = strip.notes[0].as_ref().expect("lower note placed");
+        let upper = strip.notes[1].as_ref().expect("upper note placed");
+        assert_eq!(lower.origin, NoteSpotOrigin::HeadInk);
+        assert_eq!(upper.origin, NoteSpotOrigin::HeadInk);
+        assert!(
+            (lower.x - (blobs[1].0 + 48.0)).abs() < 2.0,
+            "lower on its own head: {} vs {}",
+            lower.x,
+            blobs[1].0 + 48.0
+        );
+        assert!(
+            (upper.x - (blobs[2].0 + 48.0)).abs() < 2.0,
+            "upper on its own head, not the dropped previous-measure note: {} vs {}",
+            upper.x,
+            blobs[2].0 + 48.0
+        );
+        assert_eq!(strip.unmatched_heads, 1, "the dropped head stays unclaimed");
     }
 
     #[test]
