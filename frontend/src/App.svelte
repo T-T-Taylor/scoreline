@@ -5,7 +5,7 @@
   // Replaces the Tauri GUI's `invoke`/`listen` bridge with the API
   // client in `./lib/api` (fetch + EventSource).
 
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import {
     assetFileUrl,
     cancelRender,
@@ -52,6 +52,7 @@
   import Editor from "./lib/Editor.svelte";
   import { clearProjectClipSelections } from "./lib/clipStorage";
   import { clearProjectEditorSettings } from "./lib/editorStorage";
+  import { clearProjectPlaybackPositions } from "./lib/playbackStorage";
 
   type View = "login" | "dashboard" | "project";
 
@@ -118,6 +119,16 @@
   let sentFeedback = $state<FeedbackRow[]>([]);
   let sentFeedbackLoading = $state(false);
   let sentFeedbackError = $state("");
+  // Reports that flipped to "fixed" while this tab was open. Polling
+  // runs even when the Feedback dropdown is closed so those fixes
+  // surface a refresh prompt instead of silently waiting for a reload.
+  let fixedFeedbackQueue = $state<{ id: string; title: string }[]>([]);
+  let knownFeedbackStatuses: Map<string, FeedbackStatus> | null = null;
+  const dismissedFixedFeedbackIds = new Set<string>();
+  const fixedFeedbackNotice = $derived(
+    fixedFeedbackQueue.length > 0 ? fixedFeedbackQueue[0] : null,
+  );
+  const showUpdateToast = $derived(updateReady || fixedFeedbackNotice !== null);
   let ghlRetryBusy = $state<string | null>(null);
   interface GhlRetryFormState {
     render: Render;
@@ -200,8 +211,9 @@
     };
   });
 
-  // Feedback dropdown: same menu behavior, refreshed while open so a
-  // report's status moves from Received -> In progress -> Fixed live.
+  // Feedback dropdown: same menu behavior. Status polling itself lives
+  // in the session effect below so a report moving to Fixed is noticed
+  // even while the dropdown is closed.
   $effect(() => {
     if (!feedbackOpen) return;
     const onPointerDown = (event: PointerEvent) => {
@@ -215,11 +227,33 @@
     };
     window.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
-    const refreshTimer = window.setInterval(() => void loadSentFeedback(), 10_000);
     return () => {
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
-      window.clearInterval(refreshTimer);
+    };
+  });
+
+  // Poll the signed-in tenant's feedback even when the dropdown is
+  // closed. A report transitioning to "fixed" queues a refresh prompt.
+  $effect(() => {
+    const current = session;
+    if (!current) return;
+    untrack(() => {
+      knownFeedbackStatuses = null;
+      fixedFeedbackQueue = [];
+      dismissedFixedFeedbackIds.clear();
+      void loadSentFeedback();
+    });
+    const timer = window.setInterval(() => void loadSentFeedback(), 15_000);
+    const onVisible = () => {
+      if (!document.hidden) void loadSentFeedback();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
     };
   });
 
@@ -278,6 +312,11 @@
 
   function dismissUpdate() {
     dismissedWebVersion = latestWebVersion;
+    const notice = fixedFeedbackNotice;
+    if (notice) {
+      dismissedFixedFeedbackIds.add(notice.id);
+      fixedFeedbackQueue = fixedFeedbackQueue.slice(1);
+    }
   }
 
   // The current project (and the score/recording pair selected inside it)
@@ -408,12 +447,32 @@
     }
   }
 
+  function noteFeedbackStatuses(rows: FeedbackRow[]) {
+    const next = new Map<string, FeedbackStatus>();
+    for (const item of rows) next.set(item.id, item.status);
+    const previous = knownFeedbackStatuses;
+    knownFeedbackStatuses = next;
+    if (!previous) return;
+    for (const item of rows) {
+      if (
+        item.status === "fixed" &&
+        previous.get(item.id) !== "fixed" &&
+        !dismissedFixedFeedbackIds.has(item.id) &&
+        !fixedFeedbackQueue.some((notice) => notice.id === item.id)
+      ) {
+        fixedFeedbackQueue = [...fixedFeedbackQueue, { id: item.id, title: item.title }];
+      }
+    }
+  }
+
   async function loadSentFeedback() {
     if (sentFeedbackLoading) return;
     sentFeedbackLoading = true;
     sentFeedbackError = "";
     try {
-      sentFeedback = await listFeedback();
+      const rows = await listFeedback();
+      sentFeedback = rows;
+      noteFeedbackStatuses(rows);
     } catch (error) {
       sentFeedbackError = error instanceof Error ? error.message : String(error);
     } finally {
@@ -621,6 +680,9 @@
       mcpCreated = null;
       sentFeedback = [];
       sentFeedbackError = "";
+      fixedFeedbackQueue = [];
+      knownFeedbackStatuses = null;
+      dismissedFixedFeedbackIds.clear();
       project = null;
       assets = [];
       renders = [];
@@ -655,6 +717,7 @@
       await deleteProject(target.id);
       clearProjectClipSelections(target.id);
       clearProjectEditorSettings(target.id);
+      clearProjectPlaybackPositions(target.id);
       projects = projects.filter((p) => p.id !== target.id);
       if (project?.id === target.id) {
         closeAllStreams();
@@ -2216,11 +2279,24 @@
   </div>
 {/if}
 
-{#if updateReady}
+{#if showUpdateToast}
   <aside class="update-toast" role="status" aria-live="polite">
     <div class="update-copy">
-      <strong>New version available</strong>
-      <span>Scoreline was updated. Refresh to load the latest changes.</span>
+      {#if fixedFeedbackNotice}
+        <strong>Issue fixed</strong>
+        <span>
+          “{fixedFeedbackNotice.title}” was marked fixed. Refresh to load the update.
+          {#if fixedFeedbackQueue.length > 1}
+            (+{fixedFeedbackQueue.length - 1} more)
+          {/if}
+          {#if updateReady}
+            Scoreline also has a newer version.
+          {/if}
+        </span>
+      {:else}
+        <strong>New version available</strong>
+        <span>Scoreline was updated. Refresh to load the latest changes.</span>
+      {/if}
     </div>
     <div class="update-actions">
       <button class="primary small" onclick={refreshForUpdate}>Refresh now</button>

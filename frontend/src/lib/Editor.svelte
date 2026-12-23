@@ -31,6 +31,11 @@
   import { mipLevelFor } from "./sheetMipmap";
   import { clipStorageKey as clipKeyFor } from "./clipStorage";
   import {
+    playbackStorageKey,
+    readPlaybackPosition,
+    writePlaybackPosition,
+  } from "./playbackStorage";
+  import {
     readEditorSettings,
     writeEditorSettings,
   } from "./editorStorage";
@@ -468,6 +473,11 @@
   let frameEl = $state<HTMLDivElement | null>(null);
   let playing = $state(false);
   let currentTime = $state(0);
+  // Playhead persistence: restore the last position per score/recording
+  // pair once the bundle and video metadata are ready.
+  let pendingPlaybackRestore: { key: string; time: number } | null = null;
+  let lastPlaybackSaveAt = 0;
+  let lastSavedPlaybackTime = -1;
   let mediaDuration = $state(0);
   let videoAspect = $state(16 / 9);
 
@@ -1576,8 +1586,20 @@
     scoreId: string,
     recordingId: string,
     force = false,
+    resumeAt: number | null = null,
   ) {
     const seq = ++loadSeq;
+    const playbackKey = playbackStorageKey(project, scoreId, recordingId);
+    const savedPlayhead = resumeAt ?? readPlaybackPosition(project, scoreId, recordingId);
+    pendingPlaybackRestore =
+      playbackKey &&
+      savedPlayhead !== null &&
+      Number.isFinite(savedPlayhead) &&
+      savedPlayhead > 0.05
+        ? { key: playbackKey, time: savedPlayhead }
+        : null;
+    lastPlaybackSaveAt = 0;
+    lastSavedPlaybackTime = -1;
     bundle = null;
     bundleError = "";
     bundleErrorCopyNote = "";
@@ -1643,6 +1665,7 @@
       lineImage = line;
       bundle = result;
       bundleLoading = false;
+      maybeRestorePlayback();
       scheduleDraw();
     } catch (error) {
       if (seq !== loadSeq) return;
@@ -1695,9 +1718,7 @@
     if (!fresh || fresh === current) return;
     if (!bundle || bundleLoading || bundleRevision !== current) return;
     const resumeAt = currentTime;
-    void loadBundle(projectId, scoreAssetId, recordingAssetId).then(() => {
-      seekTo(resumeAt);
-    });
+    void loadBundle(projectId, scoreAssetId, recordingAssetId, false, resumeAt);
   }
 
   // OMR pages own the first 90% of the bar (one page ≈ minutes); the
@@ -1916,7 +1937,32 @@
     };
   });
 
+  // Retry restoring the saved playhead whenever the bundle or the
+  // recording's metadata becomes ready.
+  $effect(() => {
+    bundle;
+    bundleLoading;
+    videoEl;
+    mediaDuration;
+    maybeRestorePlayback();
+  });
+
+  // Save the playhead immediately when the tab is hidden or closed.
+  $effect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") persistPlayback(true);
+    };
+    const onPageHide = () => persistPlayback(true);
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+    };
+  });
+
   onDestroy(() => {
+    persistPlayback(true);
     destroyed = true;
     loadSeq++;
     stopProgressPoll();
@@ -2001,6 +2047,7 @@
     } else {
       videoAspect = 16 / 9;
     }
+    maybeRestorePlayback();
     scheduleDraw();
   }
 
@@ -2017,6 +2064,7 @@
   function handlePause() {
     playing = false;
     syncTime();
+    persistPlayback(true);
     syncBackgroundVideo();
     scheduleDraw();
   }
@@ -2024,12 +2072,15 @@
   function handleEnded() {
     playing = false;
     syncTime();
+    persistPlayback(true);
     syncBackgroundVideo(true);
     scheduleDraw();
   }
 
   function handleSeeked() {
+    maybeRestorePlayback();
     syncTime();
+    persistPlayback(true);
     syncBackgroundVideo(true);
     scheduleDraw();
   }
@@ -2041,6 +2092,63 @@
     if (Number.isFinite(time) && Math.abs(currentTime - time) > 0.005) {
       currentTime = time;
     }
+    persistPlayback();
+  }
+
+  function playbackKey(): string {
+    return playbackStorageKey(projectId, scoreAssetId, recordingAssetId);
+  }
+
+  function persistPlayback(force = false) {
+    if (!bundle || bundleLoading) return;
+    const key = playbackKey();
+    if (!key) return;
+    if (pendingPlaybackRestore && pendingPlaybackRestore.key === key) return;
+    const video = videoEl;
+    const live =
+      video &&
+      Number.isFinite(video.currentTime) &&
+      Math.abs(video.currentTime - currentTime) > 0.005
+        ? video.currentTime
+        : currentTime;
+    if (!Number.isFinite(live)) return;
+    const now = Date.now();
+    if (!force) {
+      if (now - lastPlaybackSaveAt < 1000) return;
+      if (Math.abs(live - lastSavedPlaybackTime) < 0.2) return;
+    }
+    lastPlaybackSaveAt = now;
+    lastSavedPlaybackTime = live;
+    writePlaybackPosition(projectId, scoreAssetId, recordingAssetId, live);
+  }
+
+  function maybeRestorePlayback() {
+    const pending = pendingPlaybackRestore;
+    if (!pending) return;
+    if (pending.key !== playbackKey()) return;
+    if (!bundle || bundleLoading) return;
+    const video = videoEl;
+    if (!video || video.readyState < 1) return;
+    const d = duration;
+    if (!(d > 0)) return;
+    pendingPlaybackRestore = null;
+    const time = clamp(pending.time, 0, Math.max(0, d - 0.05));
+    if (time <= 0.05) {
+      lastSavedPlaybackTime = 0;
+      return;
+    }
+    try {
+      currentTime = time;
+      video.currentTime = time;
+    } catch {
+      // Metadata may still be settling; retry on the next event.
+      pendingPlaybackRestore = pending;
+      return;
+    }
+    lastPlaybackSaveAt = Date.now();
+    lastSavedPlaybackTime = time;
+    syncBackgroundVideo(true);
+    scheduleDraw();
   }
 
   function togglePlay() {
@@ -2066,6 +2174,7 @@
         /* ignore */
       }
     }
+    persistPlayback(true);
     syncBackgroundVideo(true);
     scheduleDraw();
   }
