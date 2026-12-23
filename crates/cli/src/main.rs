@@ -119,6 +119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         band: cli.band,
         opacity: cli.opacity,
         uniform_measures: cli.uniform_measures,
+        allow_unreliable_alignment: false,
         preview: None,
         output_size: None,
         crop: None,
@@ -702,7 +703,10 @@ mod tests {
             "--band-opacity",
             "0.7",
         ]);
-        assert_eq!(cli.band, Some(Rect::new(0.0, 0.0, 1.0, 0.6)));
+        assert_eq!(
+            cli.band,
+            Some(Rect::new(0.0, DEFAULT_BAND.y, 1.0, 0.6))
+        );
         assert!((cli.opacity.expect("opacity") - 0.7).abs() < 1e-6);
     }
 

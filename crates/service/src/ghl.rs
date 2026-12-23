@@ -34,7 +34,8 @@ use crate::AppState;
 
 /// `Version` header for the GHL Media Library and Social Planner APIs.
 pub const GHL_API_VERSION: &str = "v3";
-/// OAuth scopes needed by GHL export delivery.
+/// OAuth scopes needed by GHL export delivery and the media picker.
+pub const SCOPE_MEDIA_READ: &str = "medias.readonly";
 pub const SCOPE_MEDIA_WRITE: &str = "medias.write";
 pub const SCOPE_SOCIAL_ACCOUNTS: &str = "socialplanner/account.readonly";
 pub const SCOPE_SOCIAL_POST: &str = "socialplanner/post.write";
@@ -231,7 +232,7 @@ impl GhlError {
                 }
             }
             Self::Scope(detail) => format!(
-                "GoHighLevel is missing the required permission ({}). Enable medias.write, socialplanner/account.readonly and socialplanner/post.write on the Scoreline marketplace app, then reconnect GoHighLevel.",
+                "GoHighLevel is missing the required permission ({}). Enable medias.readonly, medias.write, socialplanner/account.readonly and socialplanner/post.write on the Scoreline marketplace app, then reconnect GoHighLevel.",
                 detail.trim()
             ),
             Self::Api { status, message } => {
@@ -284,6 +285,32 @@ pub struct GhlAccountsResponse {
     pub reconnect_required: bool,
 }
 
+/// One file in the tenant's GoHighLevel Media Library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GhlMediaFile {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    /// Byte size when GHL reports it.
+    pub size_bytes: Option<u64>,
+    /// MIME type or GHL media type when reported.
+    pub content_type: Option<String>,
+    /// ISO timestamp of the last known change, when reported.
+    pub updated_at: Option<String>,
+}
+
+/// Directory of Media Library files for the import picker. Like the
+/// Social Planner directory, connection/scope problems are data so the
+/// UI can offer a reconnect prompt instead of a hard error.
+#[derive(Debug, Clone, Serialize)]
+pub struct GhlMediaResponse {
+    pub connected: bool,
+    pub login_available: bool,
+    pub files: Vec<GhlMediaFile>,
+    pub error: Option<String>,
+    pub reconnect_required: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GhlUploadedMedia {
     pub file_id: Option<String>,
@@ -312,6 +339,49 @@ impl<'a> GhlClient<'a> {
             http,
             base: base.trim_end_matches('/'),
         }
+    }
+
+    /// Lists files in the tenant's Media Library.
+    pub async fn list_media(
+        &self,
+        token: &str,
+        location_id: &str,
+        query: Option<&str>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<GhlMediaFile>, GhlError> {
+        let url = format!("{}/medias/files", self.base);
+        let limit = limit.clamp(1, 100).to_string();
+        let offset = offset.to_string();
+        let mut params: Vec<(&str, String)> = vec![
+            ("altType", "location".to_string()),
+            ("altId", location_id.to_string()),
+            ("sortBy", "createdAt".to_string()),
+            ("sortOrder", "desc".to_string()),
+            ("type", "file".to_string()),
+            ("limit", limit),
+            ("offset", offset),
+        ];
+        if let Some(query) = query.map(str::trim).filter(|value| !value.is_empty()) {
+            params.push(("query", query.to_string()));
+        }
+        let response = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .header("Version", GHL_API_VERSION)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .query(&params)
+            .timeout(Duration::from_secs(GHL_JSON_TIMEOUT_SECS))
+            .send()
+            .await
+            .map_err(network_error)?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(status_error(status.as_u16(), &text));
+        }
+        parse_media_response(&text)
     }
 
     /// Lists connected Social Planner accounts for a location.
@@ -478,6 +548,93 @@ fn status_error(status: u16, body: &str) -> GhlError {
         return GhlError::Unauthorized(message);
     }
     GhlError::Api { status, message }
+}
+
+fn json_string_field(object: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        object
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+fn json_u64_field(object: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|key| match object.get(*key) {
+        Some(Value::Number(number)) => number.as_u64(),
+        Some(Value::String(text)) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    })
+}
+
+/// Parses `GET /medias/files` (`{ files: [{ id, name, url, size, … }] }`,
+/// with tolerant field aliases across GHL API versions). Folders and
+/// entries without a usable id + URL are skipped.
+pub fn parse_media_response(text: &str) -> Result<Vec<GhlMediaFile>, GhlError> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| GhlError::InvalidResponse(format!("media files JSON: {error}")))?;
+    if value.get("success") == Some(&Value::Bool(false)) {
+        return Err(GhlError::Api {
+            status: 400,
+            message: extract_error_message(text),
+        });
+    }
+    let files = value
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| GhlError::InvalidResponse("media files list missing".to_string()))?;
+    let mut out = Vec::with_capacity(files.len());
+    for file in files {
+        let Some(object) = file.as_object() else {
+            continue;
+        };
+        let Some(id) = json_string_field(file, &["_id", "id", "fileId"]) else {
+            continue;
+        };
+        let Some(url) = json_string_field(file, &["url", "fileUrl", "link", "downloadUrl"])
+            .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+        else {
+            continue;
+        };
+        let folder = object
+            .get("isFolder")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || object
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("folder"));
+        if folder {
+            continue;
+        }
+        let name = json_string_field(file, &["name", "fileName", "filename", "originalName"])
+            .unwrap_or_else(|| {
+                url.rsplit('/')
+                    .next()
+                    .unwrap_or("media file")
+                    .split('?')
+                    .next()
+                    .unwrap_or("media file")
+                    .to_string()
+            });
+        out.push(GhlMediaFile {
+            id,
+            name,
+            url,
+            size_bytes: json_u64_field(file, &["size", "fileSize", "sizeBytes", "bytes"]),
+            content_type: json_string_field(
+                file,
+                &["mimeType", "contentType", "fileType", "contentTypeLabel"],
+            ),
+            updated_at: json_string_field(
+                file,
+                &["updatedAt", "createdAt", "dateAdded", "lastModified"],
+            ),
+        });
+    }
+    Ok(out)
 }
 
 /// Parses `GET /social-media-posting/{locationId}/accounts`.
@@ -688,10 +845,15 @@ fn missing_scope(scope: Option<&str>, wanted: &str) -> Option<String> {
 
 /// Export-delivery scopes absent from the configured login scope string.
 pub fn missing_export_scopes(configured_scope: &str) -> Vec<&'static str> {
-    [SCOPE_MEDIA_WRITE, SCOPE_SOCIAL_ACCOUNTS, SCOPE_SOCIAL_POST]
-        .into_iter()
-        .filter(|wanted| !has_scope(configured_scope, wanted))
-        .collect()
+    [
+        SCOPE_MEDIA_READ,
+        SCOPE_MEDIA_WRITE,
+        SCOPE_SOCIAL_ACCOUNTS,
+        SCOPE_SOCIAL_POST,
+    ]
+    .into_iter()
+    .filter(|wanted| !has_scope(configured_scope, wanted))
+    .collect()
 }
 
 /// The configured login scope plus any missing export-delivery scopes.
@@ -700,7 +862,12 @@ pub fn missing_export_scopes(configured_scope: &str) -> Vec<&'static str> {
 /// (the marketplace app must still have those scopes enabled).
 pub fn scope_with_export_scopes(configured_scope: &str) -> String {
     let mut scope = configured_scope.trim().to_string();
-    for wanted in [SCOPE_MEDIA_WRITE, SCOPE_SOCIAL_ACCOUNTS, SCOPE_SOCIAL_POST] {
+    for wanted in [
+        SCOPE_MEDIA_READ,
+        SCOPE_MEDIA_WRITE,
+        SCOPE_SOCIAL_ACCOUNTS,
+        SCOPE_SOCIAL_POST,
+    ] {
         if !has_scope(&scope, wanted) {
             if !scope.is_empty() {
                 scope.push(' ');
@@ -1365,6 +1532,69 @@ pub async fn social_accounts_directory(state: &AppState, tenant_id: &str) -> Ghl
             connected: true,
             login_available,
             accounts: Vec::new(),
+            error: Some(error.user_message()),
+            reconnect_required: error.needs_reconnect(),
+        },
+    }
+}
+
+/// Directory of Media Library files for the asset-import picker. Same
+/// failure-as-data contract as [`social_accounts_directory`].
+pub async fn media_directory(
+    state: &AppState,
+    tenant_id: &str,
+    query: Option<String>,
+    limit: u32,
+) -> GhlMediaResponse {
+    let login_available =
+        state.config.ghl_client_id.is_some() && state.config.ghl_client_secret.is_some();
+    let connected = match tenant_has_ghl_connection(&state.db, tenant_id).await {
+        Ok(connected) => connected,
+        Err(error) => {
+            return GhlMediaResponse {
+                connected: false,
+                login_available,
+                files: Vec::new(),
+                error: Some(format!(
+                    "Could not read the GoHighLevel connection: {error}"
+                )),
+                reconnect_required: false,
+            };
+        }
+    };
+    if !connected {
+        return GhlMediaResponse {
+            connected: false,
+            login_available,
+            files: Vec::new(),
+            error: None,
+            reconnect_required: false,
+        };
+    }
+    let client = GhlClient::new(&state.http, &state.config.ghl_api_base);
+    let location_id = tenant_id.to_string();
+    let result = call_with_tenant_token(state, tenant_id, SCOPE_MEDIA_READ, move |token| {
+        let location_id = location_id.clone();
+        let query = query.clone();
+        async move {
+            client
+                .list_media(&token, &location_id, query.as_deref(), limit, 0)
+                .await
+        }
+    })
+    .await;
+    match result {
+        Ok(files) => GhlMediaResponse {
+            connected: true,
+            login_available,
+            files,
+            error: None,
+            reconnect_required: false,
+        },
+        Err(error) => GhlMediaResponse {
+            connected: true,
+            login_available,
+            files: Vec::new(),
             error: Some(error.user_message()),
             reconnect_required: error.needs_reconnect(),
         },
@@ -2048,6 +2278,29 @@ mod tests {
     }
 
     #[test]
+    fn parses_media_library_listing_tolerantly() {
+        let files = parse_media_response(
+            r#"{"files":[
+                {"_id":"m1","name":"Morning Has Broken.pdf","url":"https://assets.cdn.filesafe.space/loc/media/m1.pdf","size":108856,"type":"file"},
+                {"id":"m2","fileName":"clip.mp4","url":"https://storage.googleapis.com/msgsndr/loc/media/m2.mp4","sizeBytes":"1024","mimeType":"video/mp4","updatedAt":"2026-12-23T00:00:00Z"},
+                {"id":"folder1","name":"Folder","type":"folder","url":"https://example.invalid/folder"},
+                {"id":"bad","name":"relative","url":"/relative/path"},
+                {"name":"no id","url":"https://assets.cdn.filesafe.space/loc/media/x.pdf"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].id, "m1");
+        assert_eq!(files[0].name, "Morning Has Broken.pdf");
+        assert_eq!(files[0].size_bytes, Some(108_856));
+        assert_eq!(files[1].id, "m2");
+        assert_eq!(files[1].name, "clip.mp4");
+        assert_eq!(files[1].content_type.as_deref(), Some("video/mp4"));
+        assert_eq!(files[1].size_bytes, Some(1024));
+        assert!(parse_media_response(r#"{"success":false,"message":"bad"}"#).is_err());
+    }
+
+    #[test]
     fn error_mapping_and_scope_checks() {
         let scope = status_error(
             401,
@@ -2073,22 +2326,27 @@ mod tests {
         assert_eq!(missing_scope(None, "medias.write"), None);
         assert_eq!(missing_scope(Some("medias.write"), "medias.write"), None);
         assert!(missing_export_scopes(
-            "locations.readonly oauth.readonly medias.write socialplanner/account.readonly socialplanner/post.write"
+            "locations.readonly oauth.readonly medias.readonly medias.write socialplanner/account.readonly socialplanner/post.write"
         )
         .is_empty());
         assert_eq!(
             missing_export_scopes("locations.readonly oauth.readonly"),
-            vec![SCOPE_MEDIA_WRITE, SCOPE_SOCIAL_ACCOUNTS, SCOPE_SOCIAL_POST]
+            vec![
+                SCOPE_MEDIA_READ,
+                SCOPE_MEDIA_WRITE,
+                SCOPE_SOCIAL_ACCOUNTS,
+                SCOPE_SOCIAL_POST,
+            ]
         );
         assert_eq!(
             scope_with_export_scopes("locations.readonly oauth.readonly"),
-            "locations.readonly oauth.readonly medias.write socialplanner/account.readonly socialplanner/post.write"
+            "locations.readonly oauth.readonly medias.readonly medias.write socialplanner/account.readonly socialplanner/post.write"
         );
         assert_eq!(
             scope_with_export_scopes(
-                "locations.readonly medias.write socialplanner/account.readonly socialplanner/post.write oauth.readonly"
+                "locations.readonly medias.readonly medias.write socialplanner/account.readonly socialplanner/post.write oauth.readonly"
             ),
-            "locations.readonly medias.write socialplanner/account.readonly socialplanner/post.write oauth.readonly"
+            "locations.readonly medias.readonly medias.write socialplanner/account.readonly socialplanner/post.write oauth.readonly"
         );
     }
 

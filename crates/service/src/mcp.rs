@@ -1136,6 +1136,7 @@ mod tests {
             timeout_text_x: 0.5,
             timeout_text_y: 0.5,
             preview: false,
+            allow_unreliable_alignment: false,
             ghl_upload_media: true,
             ghl_social_account_ids_json: Some("[\"acct-1\"]".into()),
             ghl_social_caption: Some("Hello".into()),

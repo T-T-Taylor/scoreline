@@ -228,7 +228,7 @@ impl Config {
             ghl_api_base: env_or("GHL_API_BASE", "https://services.leadconnectorhq.com"),
             ghl_scope: env_or(
                 "GHL_SCOPE",
-                "locations.readonly oauth.readonly medias.write socialplanner/account.readonly socialplanner/post.write",
+                "locations.readonly oauth.readonly medias.readonly medias.write socialplanner/account.readonly socialplanner/post.write",
             ),
             ghl_version_id: std::env::var("GHL_VERSION_ID")
                 .ok()

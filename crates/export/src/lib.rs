@@ -54,13 +54,16 @@ pub struct ExportJob {
     /// Band region override, normalized 0.0–1.0. `None` keeps the
     /// default full-width band across the top 45% of the frame.
     pub band: Option<Rect>,
-    /// Band opacity override. `None` keeps 1.0; below 1.0 the whole
-    /// band (paper and ink) lets the video through.
+    /// Band opacity override. `None` keeps the 0.7 default; below 1.0
+    /// the whole band (paper and ink) lets the video through.
     pub opacity: Option<f32>,
     /// Re-layout measures to widths proportional to their printed
     /// duration, so every measure reads the same size. On by default;
     /// off restores the engraved spacing.
     pub uniform_measures: bool,
+    /// Explicit user override: keep the best-effort alignment even when
+    /// the note-level reliability guard fails.
+    pub allow_unreliable_alignment: bool,
     /// Draft mode: decode the source downscaled to fit this box (aspect
     /// preserved) and encode `ultrafast`/higher-CRF. `None` renders full
     /// quality — the settings loop's quick look-check is the only setter.
@@ -117,6 +120,7 @@ impl Default for ExportJob {
             band: None,
             opacity: None,
             uniform_measures: true,
+            allow_unreliable_alignment: false,
             preview: None,
             output_size: None,
             crop: None,
@@ -286,6 +290,19 @@ pub fn prepare_alignment(
     chroma: &ChromaFeatures,
     strip_options: &StripOptions,
 ) -> Result<PreparedAlignment, ExportError> {
+    prepare_alignment_with_options(variants, chroma, strip_options, false)
+}
+
+/// [`prepare_alignment`] with an explicit `allow_unreliable_alignment`
+/// override: when set and no candidate passes the reliability guard,
+/// the best-scoring alignment (whole-score or localized recording
+/// window) is returned instead of failing.
+pub fn prepare_alignment_with_options(
+    variants: ScoreVariants,
+    chroma: &ChromaFeatures,
+    strip_options: &StripOptions,
+    allow_unreliable_alignment: bool,
+) -> Result<PreparedAlignment, ExportError> {
     let best_straight = choose_straight_variant(&variants, chroma)?;
     let score = variants.into_selected(best_straight);
     // Printed-duration truth: hollow heads (+ dots) override OMR's
@@ -316,11 +333,45 @@ pub fn prepare_alignment(
         });
     }
     let full_score = reliability_sum(&quality);
+    let full_available = full_failure.is_none();
+    // The recording may carry unrelated audio before/after the piece
+    // (another song in a sneak-peek medley, a spoken walkthrough). The
+    // global alignment stretches the score over all of it and fails the
+    // gate; locate the contiguous audio window that actually performs
+    // the score and align just that window.
+    let mut window_candidate: Option<scoreline_alignment::AlignmentResult> = None;
+    let mut window_score = f64::NEG_INFINITY;
+    if !full_available {
+        if let Some(window) =
+            scoreline_alignment::find_recording_window(&notes, chroma, Default::default())
+        {
+            let window_aligned = scoreline_alignment::align_with_movements_in_window(
+                &notes,
+                chroma,
+                Default::default(),
+                &movements,
+                &window,
+            )?;
+            let window_quality = window_aligned.quality(chroma);
+            if window_quality.failures().is_empty() {
+                return Ok(PreparedAlignment {
+                    score,
+                    notes,
+                    strip,
+                    aligned: window_aligned,
+                    excerpt: None,
+                });
+            }
+            window_score = reliability_sum(&window_quality);
+            window_candidate = Some(window_aligned);
+        }
+    }
     // Keep the full alignment available when a weak-looking opening
     // turns out to be a legitimate quiet measure rather than a false
     // start replaced by a later excerpt.
-    let full_available = full_failure.is_none();
     let (strip_for_excerpt, strip_for_full) = if full_available {
+        (strip.clone(), Some(strip))
+    } else if allow_unreliable_alignment {
         (strip.clone(), Some(strip))
     } else {
         (strip, None)
@@ -357,6 +408,27 @@ pub fn prepare_alignment(
             aligned,
             excerpt: None,
         }),
+        None if allow_unreliable_alignment => {
+            let fallback_strip = strip_for_full.expect("override keeps its strip");
+            if let Some(window_aligned) = window_candidate {
+                if window_score > full_score {
+                    return Ok(PreparedAlignment {
+                        score,
+                        notes,
+                        strip: fallback_strip,
+                        aligned: window_aligned,
+                        excerpt: None,
+                    });
+                }
+            }
+            Ok(PreparedAlignment {
+                score,
+                notes,
+                strip: fallback_strip,
+                aligned,
+                excerpt: None,
+            })
+        }
         None => Err(ExportError::UnreliableAlignment {
             details: full_details,
         }),
@@ -909,7 +981,12 @@ pub fn run_job(
         strip,
         aligned,
         excerpt: _excerpt,
-    } = prepare_alignment(variants, &chroma, &strip_options)?;
+    } = prepare_alignment_with_options(
+        variants,
+        &chroma,
+        &strip_options,
+        job.allow_unreliable_alignment,
+    )?;
     let confidence = aligned.overall_confidence();
     on_progress(Progress::Aligned { confidence });
 
@@ -928,7 +1005,7 @@ pub fn run_job(
                 style: StyleType::Horizontal,
                 position: job.band.unwrap_or(DEFAULT_BAND),
                 theme: job.theme.clone().unwrap_or_default(),
-                opacity: job.opacity.unwrap_or(1.0),
+                opacity: job.opacity.unwrap_or(0.7),
                 timeout_sec: job.timeout_sec,
                 timeout_text: job.timeout_text.clone(),
                 timeout_text_scale: job.timeout_text_scale,
@@ -946,7 +1023,7 @@ pub fn run_job(
                 style: StyleType::Falling,
                 position: Rect::default(),
                 theme: job.theme.clone().unwrap_or_default(),
-                opacity: job.opacity.unwrap_or(1.0),
+                opacity: job.opacity.unwrap_or(0.7),
                 falling_style: job.falling_style,
                 timeout_sec: job.timeout_sec,
                 timeout_text: job.timeout_text.clone(),

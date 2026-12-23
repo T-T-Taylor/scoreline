@@ -179,7 +179,17 @@ fn synthetic_clip_composes_notes_over_video_without_audio() {
         &clip,
         &composed,
         &timeline,
-        ComposeParams::default(),
+        ComposeParams {
+            config: RenderConfig {
+                opacity: 1.0,
+                theme: Theme {
+                    edge_fade: 0.0,
+                    ..Theme::default()
+                },
+                ..RenderConfig::default()
+            },
+            ..ComposeParams::default()
+        },
     ) {
         Ok(stats) => stats,
         Err(CompositingError::Render(RenderError::NoAdapter(_))) => return,
@@ -290,8 +300,10 @@ fn light_up_effects_render_through_the_compositor() {
     ] {
         let composed = temp_path(&format!("effects-{}", effect.as_str()));
         let config = RenderConfig {
+            opacity: 1.0,
             theme: Theme {
                 highlight_effect: effect,
+                edge_fade: 0.0,
                 ..Theme::default()
             },
             ..RenderConfig::default()
@@ -542,6 +554,14 @@ fn winter_composes_with_audio_passthrough() {
     );
     let params = ComposeParams {
         window: Some((0.5, 2.5)),
+        config: RenderConfig {
+            opacity: 1.0,
+            theme: Theme {
+                edge_fade: 0.0,
+                ..Theme::default()
+            },
+            ..RenderConfig::default()
+        },
         ..ComposeParams::default()
     };
 
@@ -630,7 +650,7 @@ fn winter_composes_with_audio_passthrough() {
 
 use scoreline_core::{MeasureSpan, NoteEvent, SheetNoteMeta, StyleType};
 use scoreline_pdf_input::{PageImage, PageTranscription, TranscribedScore};
-use scoreline_sheet::{DEFAULT_BAND, SheetLayer};
+use scoreline_sheet::SheetLayer;
 
 /// A 2-measure one-staff page, synthetic but detection-friendly —
 /// the same fixture shape the sheet crate's own tests use.
@@ -734,7 +754,12 @@ fn sheet_mode_composes_the_band_headlessly_without_a_gpu() {
     let layer = SheetLayer::build(&score, &timeline, score.staves_per_system).expect("layer");
     let config = RenderConfig {
         style: StyleType::Horizontal,
-        position: DEFAULT_BAND,
+        position: Rect::new(0.0, 0.0, 1.0, 0.5),
+        opacity: 1.0,
+        theme: Theme {
+            edge_fade: 0.0,
+            ..Theme::default()
+        },
         ..RenderConfig::default()
     };
 
@@ -808,9 +833,11 @@ fn sheet_mode_uses_background_and_show_line_toggle() {
     let layer = SheetLayer::build(&score, &timeline, score.staves_per_system).expect("layer");
     let config = RenderConfig {
         style: StyleType::Horizontal,
-        position: DEFAULT_BAND,
+        position: Rect::new(0.0, 0.0, 1.0, 0.5),
+        opacity: 1.0,
         theme: Theme {
             show_line: false,
+            edge_fade: 0.0,
             ..Theme::default()
         },
         ..RenderConfig::default()
@@ -960,7 +987,12 @@ fn sheet_timeout_fades_band_and_shows_promo_text_headlessly() {
     let layer = SheetLayer::build(&score, &timeline, score.staves_per_system).expect("layer");
     let config = RenderConfig {
         style: StyleType::Horizontal,
-        position: DEFAULT_BAND,
+        position: Rect::new(0.0, 0.0, 1.0, 0.5),
+        opacity: 1.0,
+        theme: Theme {
+            edge_fade: 0.0,
+            ..Theme::default()
+        },
         timeout_sec: Some(0.5),
         timeout_text: "More at example.com".into(),
         ..RenderConfig::default()
@@ -1033,7 +1065,12 @@ fn timeout_promo_text_disappears_when_the_music_ends() {
     let layer = SheetLayer::build(&score, &timeline, score.staves_per_system).expect("layer");
     let config = RenderConfig {
         style: StyleType::Horizontal,
-        position: DEFAULT_BAND,
+        position: Rect::new(0.0, 0.0, 1.0, 0.5),
+        opacity: 1.0,
+        theme: Theme {
+            edge_fade: 0.0,
+            ..Theme::default()
+        },
         timeout_sec: Some(0.2),
         timeout_text: "More at example.com".into(),
         timeout_text_x: 0.3,

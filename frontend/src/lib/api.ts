@@ -159,6 +159,9 @@ export interface RenderInput {
   /** Quick low-res draft for look-checking; the server defaults a
    * windowless preview to the first 15 s. */
   preview?: boolean;
+  /** Explicit override: export with a best-effort alignment even when
+   * the note-level reliability guard fails. */
+  allow_unreliable_alignment?: boolean;
 }
 
 export interface GhlSocialPostInput {
@@ -188,6 +191,41 @@ export interface GhlAccountsResponse {
   accounts: GhlSocialAccount[];
   error: string | null;
   reconnect_required: boolean;
+}
+
+export interface GhlMediaFile {
+  id: string;
+  name: string;
+  url: string;
+  size_bytes: number | null;
+  content_type: string | null;
+  updated_at: string | null;
+}
+
+export interface GhlMediaResponse {
+  connected: boolean;
+  login_available: boolean;
+  files: GhlMediaFile[];
+  error: string | null;
+  reconnect_required: boolean;
+}
+
+export function listGhlMedia(query = "", limit = 50): Promise<GhlMediaResponse> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (query.trim()) params.set("query", query.trim());
+  return request<GhlMediaResponse>(`/api/ghl/media?${params.toString()}`);
+}
+
+export function importGhlMedia(
+  projectId: string,
+  kind: "score" | "recording" | "background",
+  file: Pick<GhlMediaFile, "name" | "url">,
+): Promise<Asset> {
+  return request<Asset>(`/api/projects/${projectId}/ghl-media/import`, {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ kind, name: file.name, url: file.url }),
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -635,6 +673,7 @@ export async function startPreviewBundle(
   projectId: string,
   scoreAssetId: string,
   recordingAssetId: string,
+  force = false,
 ): Promise<PreviewBundleStatus> {
   const res = await fetch(`/api/projects/${projectId}/preview-bundle`, {
     method: "POST",
@@ -642,6 +681,7 @@ export async function startPreviewBundle(
     body: JSON.stringify({
       score_asset_id: scoreAssetId,
       recording_asset_id: recordingAssetId,
+      ...(force ? { force: true } : {}),
     }),
   });
   return readPreviewBundleResponse(res);
@@ -653,8 +693,9 @@ export async function pollPreviewBundle(
   projectId: string,
   scoreAssetId: string,
   recordingAssetId: string,
+  force = false,
 ): Promise<PreviewBundleStatus> {
-  const query = `score_asset_id=${encodeURIComponent(scoreAssetId)}&recording_asset_id=${encodeURIComponent(recordingAssetId)}`;
+  const query = `score_asset_id=${encodeURIComponent(scoreAssetId)}&recording_asset_id=${encodeURIComponent(recordingAssetId)}${force ? "&force=true" : ""}`;
   const res = await fetch(`/api/projects/${projectId}/preview-bundle?${query}`, {
     cache: "no-store",
   });
@@ -669,8 +710,9 @@ export async function previewVersion(
   projectId: string,
   scoreAssetId: string,
   recordingAssetId: string,
+  force = false,
 ): Promise<string | null> {
-  const query = `score_asset_id=${encodeURIComponent(scoreAssetId)}&recording_asset_id=${encodeURIComponent(recordingAssetId)}`;
+  const query = `score_asset_id=${encodeURIComponent(scoreAssetId)}&recording_asset_id=${encodeURIComponent(recordingAssetId)}${force ? "&force=true" : ""}`;
   try {
     const body = await request<{ revision: string }>(
       `/api/projects/${projectId}/preview-version?${query}`,

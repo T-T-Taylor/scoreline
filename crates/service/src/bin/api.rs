@@ -127,6 +127,11 @@ pub fn router(state: AppState) -> Router {
             post(retry_ghl_delivery),
         )
         .route("/api/ghl/social-accounts", get(ghl_social_accounts))
+        .route("/api/ghl/media", get(ghl_media_files))
+        .route(
+            "/api/projects/{project_id}/ghl-media/import",
+            post(import_ghl_media),
+        )
         .route(
             "/api/projects/{project_id}/preview-bundle",
             get(get_preview_bundle).post(create_preview_bundle),
@@ -557,14 +562,16 @@ async fn delete_project(
             if recording_kind != KIND_RECORDING {
                 continue;
             }
-            preview_keys.push(preview::preview_cache_key(
+            let base = preview::preview_cache_key(
                 score_id,
                 score_key,
                 *score_size,
                 recording_id,
                 recording_key,
                 *recording_size,
-            ));
+            );
+            preview_keys.push(base.clone());
+            preview_keys.push(preview_cache_key_for_force(base, true));
         }
     }
     for key in &preview_keys {
@@ -1321,12 +1328,30 @@ async fn cancel_render(
 struct PreviewBundleRequest {
     score_asset_id: String,
     recording_asset_id: String,
+    /// Explicit override: build with the best-effort alignment even when
+    /// the reliability guard fails (cached separately from the normal
+    /// bundle).
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Deserialize)]
 struct PreviewQuery {
     score_asset_id: String,
     recording_asset_id: String,
+    #[serde(default)]
+    force: bool,
+}
+
+/// Preview bundles built with the alignment override live beside the
+/// normal cache entry under their own key so neither overwrites the
+/// other. All preview-cache cleanup must sweep both variants.
+fn preview_cache_key_for_force(base: String, force: bool) -> String {
+    if force {
+        format!("{base}-force")
+    } else {
+        base
+    }
 }
 
 /// Cache keys for one preview pair's files, plus the error marker left
@@ -1451,6 +1476,7 @@ async fn start_preview_build(
     recording_path: std::path::PathBuf,
     ink_url: String,
     line_url: String,
+    allow_unreliable_alignment: bool,
 ) -> bool {
     let Some(claim) = state.preview_jobs.claim(&keys.cache_key) else {
         return false;
@@ -1510,6 +1536,7 @@ async fn start_preview_build(
                     &omer_cache_dir,
                     ink_url,
                     line_url,
+                    allow_unreliable_alignment,
                     &mut report_progress,
                 )
             })
@@ -1606,7 +1633,7 @@ async fn create_preview_bundle(
     Json(body): Json<PreviewBundleRequest>,
 ) -> Result<Response, ApiError> {
     ensure_project(&state, ctx.tenant_id(), &project.project_id).await?;
-    let (score, recording, cache_key) = resolve_preview_pair(
+    let (score, recording, base_key) = resolve_preview_pair(
         &state,
         ctx.tenant_id(),
         &project.project_id,
@@ -1614,6 +1641,7 @@ async fn create_preview_bundle(
         &body.recording_asset_id,
     )
     .await?;
+    let cache_key = preview_cache_key_for_force(base_key, body.force);
     let keys = PreviewKeys::new(cache_key);
     if let Some(response) = serve_cached_preview_bundle(&state, &keys).await {
         return Ok(response);
@@ -1627,10 +1655,13 @@ async fn create_preview_bundle(
         .read_path(&recording.storage_key)
         .map_err(|_| ApiError::NotFound)?;
     let mask_base = format!("/api/projects/{}/preview-bundle/masks", project.project_id);
-    let query = format!(
+    let mut query = format!(
         "score_asset_id={}&recording_asset_id={}",
         body.score_asset_id, body.recording_asset_id
     );
+    if body.force {
+        query.push_str("&force=true");
+    }
     start_preview_build(
         &state,
         keys,
@@ -1638,6 +1669,7 @@ async fn create_preview_bundle(
         recording_path,
         format!("{mask_base}/ink?{query}"),
         format!("{mask_base}/line?{query}"),
+        body.force,
     )
     .await;
     Ok((
@@ -1658,7 +1690,7 @@ async fn get_preview_bundle(
     Query(query): Query<PreviewQuery>,
 ) -> Result<Response, ApiError> {
     ensure_project(&state, ctx.tenant_id(), &project.project_id).await?;
-    let (score, recording, cache_key) = resolve_preview_pair(
+    let (score, recording, base_key) = resolve_preview_pair(
         &state,
         ctx.tenant_id(),
         &project.project_id,
@@ -1666,6 +1698,7 @@ async fn get_preview_bundle(
         &query.recording_asset_id,
     )
     .await?;
+    let cache_key = preview_cache_key_for_force(base_key, query.force);
     let keys = PreviewKeys::new(cache_key);
     if let Some(response) = serve_cached_preview_bundle(&state, &keys).await {
         return Ok(response);
@@ -1703,17 +1736,21 @@ async fn get_preview_bundle(
             .read_path(&recording.storage_key)
             .map_err(|_| ApiError::NotFound)?;
         let mask_base = format!("/api/projects/{}/preview-bundle/masks", project.project_id);
-        let query = format!(
+        let mut mask_query = format!(
             "score_asset_id={}&recording_asset_id={}",
             query.score_asset_id, query.recording_asset_id
         );
+        if query.force {
+            mask_query.push_str("&force=true");
+        }
         start_preview_build(
             &state,
             keys.clone(),
             score_path,
             recording_path,
-            format!("{mask_base}/ink?{query}"),
-            format!("{mask_base}/line?{query}"),
+            format!("{mask_base}/ink?{mask_query}"),
+            format!("{mask_base}/line?{mask_query}"),
+            query.force,
         )
         .await;
     }
@@ -1764,7 +1801,7 @@ async fn preview_version(
     Query(query): Query<PreviewQuery>,
 ) -> Result<Json<std::collections::BTreeMap<String, String>>, ApiError> {
     ensure_project(&state, ctx.tenant_id(), &project.project_id).await?;
-    let (_, _, cache_key) = resolve_preview_pair(
+    let (_, _, base_key) = resolve_preview_pair(
         &state,
         ctx.tenant_id(),
         &project.project_id,
@@ -1772,6 +1809,7 @@ async fn preview_version(
         &query.recording_asset_id,
     )
     .await?;
+    let cache_key = preview_cache_key_for_force(base_key, query.force);
     let bundle_key = format!("previews/{cache_key}/bundle.json");
     let mut body = std::collections::BTreeMap::new();
     body.insert(
@@ -1794,7 +1832,7 @@ async fn preview_mask(
         return Err(ApiError::NotFound);
     }
     ensure_project(&state, ctx.tenant_id(), &project_id).await?;
-    let (_, _, cache_key) = resolve_preview_pair(
+    let (_, _, base_key) = resolve_preview_pair(
         &state,
         ctx.tenant_id(),
         &project_id,
@@ -1802,6 +1840,7 @@ async fn preview_mask(
         &query.recording_asset_id,
     )
     .await?;
+    let cache_key = preview_cache_key_for_force(base_key, query.force);
     let key = format!("previews/{cache_key}/{mask}.png");
     let path = state
         .storage
@@ -1823,7 +1862,7 @@ async fn preview_progress(
     Query(query): Query<PreviewQuery>,
 ) -> Result<Json<preview::PreviewProgress>, ApiError> {
     ensure_project(&state, ctx.tenant_id(), &project.project_id).await?;
-    let (_, _, cache_key) = resolve_preview_pair(
+    let (_, _, base_key) = resolve_preview_pair(
         &state,
         ctx.tenant_id(),
         &project.project_id,
@@ -1831,6 +1870,7 @@ async fn preview_progress(
         &query.recording_asset_id,
     )
     .await?;
+    let cache_key = preview_cache_key_for_force(base_key, query.force);
     let key = format!("previews/{cache_key}/progress.json");
     read_preview_progress(&state, &key)
         .await
@@ -2320,6 +2360,188 @@ async fn ghl_social_accounts(
     Extension(ctx): Extension<AuthContext>,
 ) -> Json<ghl::GhlAccountsResponse> {
     Json(ghl::social_accounts_directory(&state, ctx.tenant_id()).await)
+}
+
+#[derive(Deserialize)]
+struct GhlMediaQuery {
+    query: Option<String>,
+    limit: Option<u32>,
+}
+
+async fn ghl_media_files(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+    Query(params): Query<GhlMediaQuery>,
+) -> Json<ghl::GhlMediaResponse> {
+    let limit = params.limit.unwrap_or(50).clamp(1, 100);
+    Json(ghl::media_directory(&state, ctx.tenant_id(), params.query, limit).await)
+}
+
+#[derive(Deserialize)]
+struct ImportGhlMediaInput {
+    kind: String,
+    name: String,
+    url: String,
+}
+
+/// Media URLs returned by the GHL Media Library live on GHL-controlled
+/// CDN/storage hosts. Restricting the import fetch to those hosts keeps
+/// the server-side download from becoming an arbitrary-URL (SSRF) fetch.
+fn allowed_ghl_media_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || parsed.port().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "assets.cdn.filesafe.space"
+        || host == "storage.googleapis.com"
+        || host == "firebasestorage.googleapis.com"
+        || host.ends_with(".filesafe.space")
+}
+
+fn ghl_media_extension_allowed(kind: &str, extension: &str) -> bool {
+    let ext = extension.to_ascii_lowercase();
+    match kind {
+        KIND_SCORE => ext == "pdf",
+        KIND_RECORDING => {
+            is_video_extension(&ext)
+                || matches!(
+                    ext.as_str(),
+                    "mp3" | "wav" | "m4a" | "aac" | "flac" | "ogg" | "oga" | "opus"
+                )
+        }
+        KIND_BACKGROUND => is_image_extension(&ext) || is_video_extension(&ext),
+        _ => false,
+    }
+}
+
+/// Imports one file selected from the tenant's GoHighLevel Media Library
+/// into the project as a normal asset. The server downloads the GHL CDN
+/// URL to the shared volume (never buffering it in memory) and inserts
+/// the same asset row a browser upload would create.
+async fn import_ghl_media(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(project): Path<ProjectId>,
+    Json(body): Json<ImportGhlMediaInput>,
+) -> Result<(StatusCode, Json<Asset>), ApiError> {
+    ensure_project(&state, ctx.tenant_id(), &project.project_id).await?;
+    check_rate(&state, ctx.tenant_id(), "uploads")?;
+    let name = body.name.trim();
+    if name.is_empty() || name.chars().count() > 500 {
+        return Err(ApiError::BadRequest(
+            "media file name is missing or too long".into(),
+        ));
+    }
+    if !allowed_ghl_media_url(&body.url) {
+        return Err(ApiError::BadRequest(
+            "media file URL is not a GoHighLevel Media Library URL".into(),
+        ));
+    }
+    let (extension, kind) = validate_upload_fields(name, Some(body.kind.trim().to_string()))?;
+    if !ghl_media_extension_allowed(&kind, &extension) {
+        return Err(ApiError::BadRequest(format!(
+            "this GoHighLevel media file type (.{extension}) cannot be used as a {kind}"
+        )));
+    }
+
+    let url = reqwest::Url::parse(body.url.trim())
+        .map_err(|error| ApiError::BadRequest(format!("invalid media URL: {error}")))?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let temp_path = state
+        .config
+        .data_dir
+        .join("tmp")
+        .join("uploads")
+        .join(format!("{id}.upload"));
+    let _cleanup = TempFileGuard(temp_path.clone());
+
+    let response = state
+        .http
+        .get(url)
+        .timeout(std::time::Duration::from_secs(1800))
+        .send()
+        .await
+        .map_err(|error| {
+            ApiError::BadRequest(format!(
+                "could not download from GoHighLevel Media Library: {}",
+                error.without_url()
+            ))
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(ApiError::BadRequest(format!(
+            "GoHighLevel Media Library download failed (HTTP {})",
+            status.as_u16()
+        )));
+    }
+    if let Some(length) = response.content_length() {
+        if length > MAX_UPLOAD_BYTES {
+            return Err(ApiError::BadRequest("file too large".into()));
+        }
+    }
+    if let Some(parent) = temp_path.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(internal)?;
+    }
+    let file = tokio::fs::File::create(&temp_path).await.map_err(internal)?;
+    let mut file = BufWriter::with_capacity(256 * 1024, file);
+    let mut stream = response.bytes_stream();
+    let mut written = 0_u64;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| {
+            ApiError::BadRequest(format!(
+                "GoHighLevel Media Library download was interrupted: {}",
+                error.without_url()
+            ))
+        })?;
+        written += chunk.len() as u64;
+        if written > MAX_UPLOAD_BYTES {
+            return Err(ApiError::BadRequest("file too large".into()));
+        }
+        file.write_all(&chunk).await.map_err(internal)?;
+    }
+    file.flush().await.map_err(internal)?;
+    drop(file);
+    if written == 0 {
+        return Err(ApiError::BadRequest(
+            "GoHighLevel Media Library returned an empty file".into(),
+        ));
+    }
+
+    let storage_key = asset_storage_key(&id, &extension);
+    let storage = state.storage.clone();
+    let tmp = temp_path.clone();
+    let key = storage_key.clone();
+    tokio::task::spawn_blocking(move || storage.put_file(&tmp, &key))
+        .await
+        .map_err(|error| ApiError::Internal(format!("upload store task: {error}")))?
+        .map_err(internal)?;
+    let row = sqlx::query_as::<_, Asset>(
+        "INSERT INTO assets (id, tenant_id, project_id, kind, storage_key, original_name, size_bytes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
+    )
+    .bind(&id)
+    .bind(ctx.tenant_id())
+    .bind(&project.project_id)
+    .bind(&kind)
+    .bind(&storage_key)
+    .bind(name)
+    .bind(written as i64)
+    .fetch_one(&state.db)
+    .await;
+    let row = match row {
+        Ok(row) => row,
+        Err(error) => {
+            let _ = state.storage.delete(&storage_key);
+            return Err(error.into());
+        }
+    };
+    Ok((StatusCode::CREATED, Json(row)))
 }
 
 async fn download_output(
@@ -2818,6 +3040,28 @@ mod tests {
             validate_upload_fields("song.mp3", Some("bogus".into())),
             Err(ApiError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn ghl_media_import_accepts_only_ghl_hosts_and_valid_kinds() {
+        assert!(allowed_ghl_media_url(
+            "https://assets.cdn.filesafe.space/loc/media/file.pdf"
+        ));
+        assert!(allowed_ghl_media_url(
+            "https://storage.googleapis.com/msgsndr/loc/media/file.mp4"
+        ));
+        assert!(!allowed_ghl_media_url("http://assets.cdn.filesafe.space/x"));
+        assert!(!allowed_ghl_media_url("https://example.com/file.pdf"));
+        assert!(!allowed_ghl_media_url(
+            "https://assets.cdn.filesafe.space.evil.com/file.pdf"
+        ));
+        assert!(ghl_media_extension_allowed("score", "PDF"));
+        assert!(!ghl_media_extension_allowed("score", "mp4"));
+        assert!(ghl_media_extension_allowed("recording", "mp4"));
+        assert!(ghl_media_extension_allowed("recording", "mp3"));
+        assert!(!ghl_media_extension_allowed("recording", "pdf"));
+        assert!(ghl_media_extension_allowed("background", "png"));
+        assert!(!ghl_media_extension_allowed("background", "pdf"));
     }
 
     #[test]

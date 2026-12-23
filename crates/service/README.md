@@ -78,7 +78,7 @@ sheet-band loops are many times slower in a debug build:
 | `GHL_AUTHORIZE_URL` | `https://marketplace.gohighlevel.com` | chooselocation base (use `marketplace.leadconnectorhq.com` for white-label) |
 | `GHL_TOKEN_URL` | `https://services.leadconnectorhq.com/oauth/token` | |
 | `GHL_API_BASE` | `https://services.leadconnectorhq.com` | `GET /locations/{id}` and `GET /users/{id}` |
-| `GHL_SCOPE` | `locations.readonly oauth.readonly medias.write socialplanner/account.readonly socialplanner/post.write` | must be enabled on the app's live version; add `users.readonly` for real user names/emails; the last three scopes enable GHL Media Library / Social Planner export delivery (reconnect once after adding them) |
+| `GHL_SCOPE` | `locations.readonly oauth.readonly medias.readonly medias.write socialplanner/account.readonly socialplanner/post.write` | must be enabled on the app's live version; add `users.readonly` for real user names/emails; `medias.readonly` enables the GHL Media Library import picker and the last three scopes enable GHL Media Library / Social Planner export delivery (reconnect once after adding them) |
 | `GHL_VERSION_ID` | — | optional `version_id` pin for the authorize URL (from the portal Install Link) |
 | `SCORELINE_PDFIUM_LIB` | — | path to `libpdfium.so` (pipeline) |
 
@@ -429,16 +429,16 @@ stored Company refresh token is refreshed and a new Location token is
 minted via `/oauth/location-token` (this also upgrades legacy tenants
 that still have a Company token stored).
 
-The marketplace app must have `medias.write`,
+The marketplace app must have `medias.readonly`, `medias.write`,
 `socialplanner/account.readonly` and `socialplanner/post.write` enabled on
 its live version. Normal sign-in requests `GHL_SCOPE` (the default includes
-those three scopes). Tokens issued before those scopes were added do not
-gain them automatically: users reconnect GoHighLevel once from the Export
-panel's **Reconnect GoHighLevel** button, which calls
-`GET /api/auth/login?scope=export` so the authorize request adds any missing
-export scopes even if an older deployment's `GHL_SCOPE` is still narrow.
-The API logs a startup warning when `GHL_SCOPE` omits any of the three
-scopes.
+those scopes). Tokens issued before those scopes were added do not gain them
+automatically: users reconnect GoHighLevel once from the Export panel's
+**Reconnect GoHighLevel** button (or the Media Library picker's reconnect
+prompt), which calls `GET /api/auth/login?scope=export` so the authorize
+request adds any missing scopes even if an older deployment's `GHL_SCOPE`
+is still narrow. The API logs a startup warning when `GHL_SCOPE` omits any
+of them.
 
 ### Render workers and scaling
 

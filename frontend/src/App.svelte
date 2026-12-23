@@ -20,7 +20,9 @@
     formatBytes,
     getRender,
     ghlLoginUrl,
+    importGhlMedia,
     isGhlDeliveryActive,
+    listGhlMedia,
     isTerminal,
     listAssets,
     listFeedback,
@@ -40,6 +42,7 @@
     type FeedbackRow,
     type FeedbackScreenshot,
     type FeedbackStatus,
+    type GhlMediaFile,
     type McpToken,
     type McpTokenCreated,
     type Me,
@@ -48,6 +51,7 @@
   } from "./lib/api";
   import Editor from "./lib/Editor.svelte";
   import { clearProjectClipSelections } from "./lib/clipStorage";
+  import { clearProjectEditorSettings } from "./lib/editorStorage";
 
   type View = "login" | "dashboard" | "project";
 
@@ -91,6 +95,18 @@
   let recordingAssetId = $state("");
   let busy = $state(false);
   let uploadProgress = $state<{ name: string; percent: number } | null>(null);
+  // GoHighLevel Media Library picker (import score / recording / background).
+  type GhlMediaKind = "score" | "recording" | "background";
+  let ghlMediaOpen = $state(false);
+  let ghlMediaKind = $state<GhlMediaKind | null>(null);
+  let ghlMediaQuery = $state("");
+  let ghlMediaFiles = $state<GhlMediaFile[]>([]);
+  let ghlMediaLoading = $state(false);
+  let ghlMediaConnected = $state(false);
+  let ghlMediaError = $state("");
+  let ghlMediaReconnect = $state(false);
+  let ghlMediaLoginAvailable = $state(false);
+  let ghlMediaBusy = $state<string | null>(null);
   let liveEventsByRender = $state<Record<string, { at: string; text: string }[]>>({});
   let scoreInput = $state<HTMLInputElement | null>(null);
   let recordingInput = $state<HTMLInputElement | null>(null);
@@ -638,6 +654,7 @@
     try {
       await deleteProject(target.id);
       clearProjectClipSelections(target.id);
+      clearProjectEditorSettings(target.id);
       projects = projects.filter((p) => p.id !== target.id);
       if (project?.id === target.id) {
         closeAllStreams();
@@ -754,6 +771,86 @@
     } finally {
       busy = false;
       uploadProgress = null;
+    }
+  }
+
+  function ghlMediaExtension(name: string): string {
+    const clean = name.split(/[?#]/)[0];
+    const dot = clean.lastIndexOf(".");
+    return dot >= 0 ? clean.slice(dot + 1).toLowerCase() : "";
+  }
+
+  function ghlMediaCompatible(file: GhlMediaFile, kind: GhlMediaKind | null): boolean {
+    const ext = ghlMediaExtension(file.name);
+    if (kind === "score") return ext === "pdf";
+    if (kind === "background") {
+      return /^(png|jpe?g|webp|gif|bmp|mp4|mov|mkv|webm|m4v)$/.test(ext);
+    }
+    return /^(mp4|mov|mkv|webm|m4v|mp3|wav|m4a|aac|flac|ogg|oga|opus)$/.test(ext);
+  }
+
+  async function loadGhlMedia() {
+    ghlMediaLoading = true;
+    ghlMediaError = "";
+    try {
+      const result = await listGhlMedia(ghlMediaQuery);
+      ghlMediaFiles = result.files;
+      ghlMediaConnected = result.connected;
+      ghlMediaReconnect = result.reconnect_required;
+      ghlMediaLoginAvailable = result.login_available;
+      if (result.error) ghlMediaError = result.error;
+    } catch (error) {
+      ghlMediaError = error instanceof Error ? error.message : String(error);
+    } finally {
+      ghlMediaLoading = false;
+    }
+  }
+
+  function openGhlMedia(kind: GhlMediaKind) {
+    ghlMediaKind = kind;
+    ghlMediaOpen = true;
+    ghlMediaQuery = "";
+    ghlMediaFiles = [];
+    ghlMediaConnected = false;
+    ghlMediaError = "";
+    ghlMediaReconnect = false;
+    ghlMediaLoginAvailable = false;
+    void loadGhlMedia();
+  }
+
+  function closeGhlMedia() {
+    if (ghlMediaBusy) return;
+    ghlMediaOpen = false;
+    ghlMediaKind = null;
+    ghlMediaError = "";
+  }
+
+  async function reconnectGhlFromMedia() {
+    try {
+      const url = await ghlLoginUrl("export");
+      window.location.assign(url);
+    } catch (error) {
+      ghlMediaError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  async function importSelectedGhlMedia(file: GhlMediaFile) {
+    if (!project || !ghlMediaKind || ghlMediaBusy) return;
+    ghlMediaBusy = file.id;
+    ghlMediaError = "";
+    try {
+      const asset = await importGhlMedia(project.id, ghlMediaKind, file);
+      assets = [asset, ...assets];
+      if (ghlMediaKind === "score") {
+        scoreAssetId = scoreAssetId || asset.id;
+      } else if (ghlMediaKind === "recording") {
+        recordingAssetId = recordingAssetId || asset.id;
+      }
+      ghlMediaBusy = null;
+      closeGhlMedia();
+    } catch (error) {
+      ghlMediaError = error instanceof Error ? error.message : String(error);
+      ghlMediaBusy = null;
     }
   }
 
@@ -1668,13 +1765,18 @@
             scoreFile = (e.target as HTMLInputElement).files?.[0] ?? null;
           }}
         />
-        <button
-          class="primary small"
-          onclick={() => void doUpload("score")}
-          disabled={!scoreFile || busy}
-        >
-          Upload score
-        </button>
+        <div class="upload-actions">
+          <button
+            class="primary small"
+            onclick={() => void doUpload("score")}
+            disabled={!scoreFile || busy}
+          >
+            Upload score
+          </button>
+          <button class="ghost small" onclick={() => openGhlMedia("score")} disabled={busy}>
+            From GHL Media
+          </button>
+        </div>
       </div>
       <div class="upload-box">
         <div class="upload-head">
@@ -1689,13 +1791,18 @@
             recordingFile = (e.target as HTMLInputElement).files?.[0] ?? null;
           }}
         />
-        <button
-          class="primary small"
-          onclick={() => void doUpload("recording")}
-          disabled={!recordingFile || busy}
-        >
-          Upload recording
-        </button>
+        <div class="upload-actions">
+          <button
+            class="primary small"
+            onclick={() => void doUpload("recording")}
+            disabled={!recordingFile || busy}
+          >
+            Upload recording
+          </button>
+          <button class="ghost small" onclick={() => openGhlMedia("recording")} disabled={busy}>
+            From GHL Media
+          </button>
+        </div>
       </div>
       <div class="upload-box">
         <div class="upload-head">
@@ -1710,13 +1817,18 @@
             backgroundFile = (e.target as HTMLInputElement).files?.[0] ?? null;
           }}
         />
-        <button
-          class="primary small"
-          onclick={() => void doUpload("background")}
-          disabled={!backgroundFile || busy}
-        >
-          Upload background
-        </button>
+        <div class="upload-actions">
+          <button
+            class="primary small"
+            onclick={() => void doUpload("background")}
+            disabled={!backgroundFile || busy}
+          >
+            Upload background
+          </button>
+          <button class="ghost small" onclick={() => openGhlMedia("background")} disabled={busy}>
+            From GHL Media
+          </button>
+        </div>
       </div>
       {#if uploadProgress}
         <p class="hint upload-progress" role="status">
@@ -2017,6 +2129,89 @@
           to disconnect that chat bot immediately.
         </p>
       </details>
+    </div>
+  </div>
+{/if}
+
+{#if ghlMediaOpen && ghlMediaKind}
+  <div class="modal-backdrop">
+    <div
+      class="modal ghl-media-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Choose a file from GoHighLevel Media Library"
+    >
+      <header class="ghl-media-head">
+        <div>
+          <h2>GoHighLevel Media Library</h2>
+          <p class="hint">
+            Pick a {ghlMediaKind === "score" ? "PDF score" : ghlMediaKind === "recording" ? "recording (video or audio)" : "background image or video"} already uploaded to this workspace's GHL Media Library.
+          </p>
+        </div>
+        <button class="ghost tiny" onclick={closeGhlMedia} disabled={!!ghlMediaBusy}>Close</button>
+      </header>
+      <form
+        class="ghl-media-search"
+        onsubmit={(event: SubmitEvent) => {
+          event.preventDefault();
+          void loadGhlMedia();
+        }}
+      >
+        <input
+          type="search"
+          placeholder="Search Media Library…"
+          bind:value={ghlMediaQuery}
+        />
+        <button class="ghost small" type="submit" disabled={ghlMediaLoading}>
+          {ghlMediaLoading ? "Searching…" : "Search"}
+        </button>
+      </form>
+      {#if ghlMediaError}
+        <p class="error">{ghlMediaError}</p>
+        {#if ghlMediaReconnect && ghlMediaLoginAvailable}
+          <button class="ghost small" onclick={() => void reconnectGhlFromMedia()}>
+            Reconnect GoHighLevel
+          </button>
+        {/if}
+      {/if}
+      {#if ghlMediaBusy}
+        <p class="hint" role="status">Importing selected file…</p>
+      {/if}
+      {#if !ghlMediaConnected && !ghlMediaError}
+        <p class="hint">Connect GoHighLevel to choose files from this workspace's Media Library.</p>
+        {#if ghlMediaLoginAvailable}
+          <button class="primary small" onclick={() => void reconnectGhlFromMedia()}>
+            Connect GoHighLevel
+          </button>
+        {/if}
+      {:else if ghlMediaLoading && ghlMediaFiles.length === 0}
+        <p class="hint">Loading Media Library files…</p>
+      {:else if ghlMediaFiles.length === 0 && !ghlMediaError}
+        <p class="hint">No files found in the GoHighLevel Media Library.</p>
+      {:else if ghlMediaFiles.length > 0}
+        <ul class="ghl-media-list">
+          {#each ghlMediaFiles as file (file.id)}
+            {@const compatible = ghlMediaCompatible(file, ghlMediaKind)}
+            <li class="ghl-media-item" class:disabled={!compatible}>
+              <span class="ghl-media-name" title={file.name}>{file.name}</span>
+              <span class="ghl-media-meta">
+                {#if file.size_bytes}{formatBytes(file.size_bytes)} ·{/if}
+                {ghlMediaExtension(file.name) || "file"}
+              </span>
+              <button
+                class="primary tiny"
+                disabled={!compatible || !!ghlMediaBusy}
+                onclick={() => void importSelectedGhlMedia(file)}
+                title={compatible
+                  ? "Import this file into the project"
+                  : "This file type cannot be used for this upload slot"}
+              >
+                {ghlMediaBusy === file.id ? "Importing…" : "Use file"}
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
     </div>
   </div>
 {/if}

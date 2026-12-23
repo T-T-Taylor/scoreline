@@ -455,7 +455,7 @@ impl Default for Theme {
             paper_opacity: 1.0,
             ink_color: Color::BLACK,
             line_color: None,
-            edge_fade: 0.0,
+            edge_fade: 0.3,
             smoke: 0.0,
         }
     }
@@ -571,7 +571,7 @@ impl Default for RenderConfig {
             style: StyleType::Falling,
             theme: Theme::default(),
             position: Rect::default(),
-            opacity: 1.0,
+            opacity: 0.7,
             speed_multiplier: 1.0,
             falling_style: FallingStyle::Classic,
             timeout_sec: None,

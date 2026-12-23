@@ -70,6 +70,7 @@ const SCHEMA: &[&str] = &[
         timeout_text_x DOUBLE PRECISION NOT NULL DEFAULT 0.5,
         timeout_text_y DOUBLE PRECISION NOT NULL DEFAULT 0.5,
         preview BOOLEAN NOT NULL DEFAULT FALSE,
+        allow_unreliable_alignment BOOLEAN NOT NULL DEFAULT FALSE,
         ghl_upload_media BOOLEAN NOT NULL DEFAULT FALSE,
         ghl_social_account_ids_json TEXT,
         ghl_social_caption TEXT,
@@ -98,6 +99,7 @@ const SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS renders_status_idx ON renders (status, created_at)",
     // Phase 3 additions (idempotent on Phase-2 databases):
     "ALTER TABLE renders ADD COLUMN IF NOT EXISTS preview BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE renders ADD COLUMN IF NOT EXISTS allow_unreliable_alignment BOOLEAN NOT NULL DEFAULT FALSE",
     "ALTER TABLE renders ADD COLUMN IF NOT EXISTS output_width INTEGER",
     "ALTER TABLE renders ADD COLUMN IF NOT EXISTS output_height INTEGER",
     "ALTER TABLE renders ADD COLUMN IF NOT EXISTS crop_json TEXT",

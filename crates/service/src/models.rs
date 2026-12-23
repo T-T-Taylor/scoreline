@@ -128,6 +128,9 @@ pub struct Render {
     /// Quick low-res draft (`ultrafast` + downscaled source) for the
     /// settings loop — cheap to iterate on, not for delivery.
     pub preview: bool,
+    /// Explicit user override: keep a best-effort alignment even when
+    /// the note-level reliability guard fails.
+    pub allow_unreliable_alignment: bool,
     /// GoHighLevel Media Library upload requested for this render.
     pub ghl_upload_media: bool,
     /// JSON array of GHL Social Planner account ids when a scheduled post
@@ -227,6 +230,10 @@ pub struct RenderInput {
     /// Quick low-res draft for the settings loop; default full quality.
     #[serde(default)]
     pub preview: bool,
+    /// Explicit user override: keep a best-effort alignment even when
+    /// the note-level reliability guard fails. Defaults to false.
+    #[serde(default)]
+    pub allow_unreliable_alignment: bool,
 }
 
 /// GoHighLevel delivery options on a render request.

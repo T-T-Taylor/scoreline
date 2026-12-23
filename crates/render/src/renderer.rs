@@ -545,7 +545,14 @@ mod tests {
         };
 
         let timeline = tl(vec![note(60, 1.0, 1.5, 0)]);
-        let config = scoreline_core::RenderConfig::default();
+        let config = scoreline_core::RenderConfig {
+            opacity: 1.0,
+            theme: scoreline_core::Theme {
+                edge_fade: 0.0,
+                ..scoreline_core::Theme::default()
+            },
+            ..scoreline_core::RenderConfig::default()
+        };
         let canvas = (320.0_f32, 240.0_f32);
         let context = StyleContext {
             timeline: &timeline,

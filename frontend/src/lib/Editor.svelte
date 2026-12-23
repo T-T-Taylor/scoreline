@@ -30,6 +30,10 @@
   } from "./api";
   import { mipLevelFor } from "./sheetMipmap";
   import { clipStorageKey as clipKeyFor } from "./clipStorage";
+  import {
+    readEditorSettings,
+    writeEditorSettings,
+  } from "./editorStorage";
 
   interface Props {
     projectId: string;
@@ -169,6 +173,12 @@
   const CROP_HANDLES: CropHandle[] = ["nw", "ne", "sw", "se"];
   const KEYFRAME_MATCH_SECONDS = 0.02;
   const MAX_CROP_KEYFRAMES = 500;
+  // Default look: the notes/score band sits in the lower third of the
+  // frame, slightly translucent, with faded edges so the artist's video
+  // stays the star. These are the values new projects start with.
+  const DEFAULT_BAND: Band = { x: 0, y: 2 / 3, width: 1, height: 1 / 3 };
+  const DEFAULT_BAND_OPACITY = 0.7;
+  const DEFAULT_EDGE_FADE = 0.3;
   const OUTPUT_PRESETS: { value: OutputPreset; label: string }[] = [
     { value: "original", label: "Original (source size)" },
     { value: "16:9", label: "16:9 — 1920×1080 (landscape)" },
@@ -189,14 +199,188 @@
       paper_color: "#FFFFFF",
       paper_opacity: 1,
       ink_color: "#000000",
-      edge_fade: 0,
+      edge_fade: DEFAULT_EDGE_FADE,
       smoke: 0,
     };
+  }
+
+  function defaultBand(): Band {
+    return { ...DEFAULT_BAND };
+  }
+
+  function finiteNumber(value: unknown, fallback: number): number {
+    return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+  }
+
+  function isHexColor(value: unknown): value is string {
+    return typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value);
+  }
+
+  function sanitizeStoredRect(value: unknown, fallback: Band): Band {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return fallback;
+    const raw = value as Record<string, unknown>;
+    return sanitizeCropRect({
+      x: finiteNumber(raw.x, fallback.x),
+      y: finiteNumber(raw.y, fallback.y),
+      width: finiteNumber(raw.width, fallback.width),
+      height: finiteNumber(raw.height, fallback.height),
+    });
+  }
+
+  function applyDefaultEditorSettings() {
+    style = "sheet";
+    fallingStyle = "classic";
+    backgroundAssetId = "";
+    timeoutEnabled = false;
+    timeoutSec = "30";
+    timeoutText = "";
+    timeoutTextScale = 1;
+    timeoutTextStyle = "bold";
+    timeoutTextColor = "#FFFFFF";
+    timeoutTextX = 0.5;
+    timeoutTextY = 0.5;
+    timeoutSelected = false;
+    timeoutEditing = false;
+    theme = defaultTheme();
+    lineOverride = false;
+    lineColor = "#55555F";
+    band = defaultBand();
+    opacity = DEFAULT_BAND_OPACITY;
+    outputPreset = "original";
+    customWidth = 1920;
+    customHeight = 1080;
+    crop = { x: 0, y: 0, width: 1, height: 1 };
+    cropKeyframes = [];
+    allowUnreliableAlignment = false;
+  }
+
+  function applyStoredEditorSettings(project: string) {
+    applyDefaultEditorSettings();
+    const saved = readEditorSettings(project);
+    if (!saved) return;
+    if (saved.style === "sheet" || saved.style === "falling") style = saved.style;
+    if (
+      typeof saved.fallingStyle === "string" &&
+      FALLING_STYLES.some((item) => item.value === saved.fallingStyle)
+    ) {
+      fallingStyle = saved.fallingStyle as FallingStyle;
+    }
+    if (typeof saved.backgroundAssetId === "string") {
+      backgroundAssetId = saved.backgroundAssetId;
+    }
+    if (typeof saved.timeoutEnabled === "boolean") timeoutEnabled = saved.timeoutEnabled;
+    if (typeof saved.timeoutSec === "string") {
+      timeoutSec = saved.timeoutSec;
+    } else if (typeof saved.timeoutSec === "number" && Number.isFinite(saved.timeoutSec)) {
+      timeoutSec = String(saved.timeoutSec);
+    }
+    if (typeof saved.timeoutText === "string") timeoutText = saved.timeoutText;
+    if (typeof saved.timeoutTextScale === "number" && Number.isFinite(saved.timeoutTextScale)) {
+      timeoutTextScale = clamp(saved.timeoutTextScale, TIMEOUT_TEXT_SCALE_MIN, TIMEOUT_TEXT_SCALE_MAX);
+    }
+    if (
+      typeof saved.timeoutTextStyle === "string" &&
+      TIMEOUT_TEXT_STYLES.some((item) => item.value === saved.timeoutTextStyle)
+    ) {
+      timeoutTextStyle = saved.timeoutTextStyle as TimeoutTextStyle;
+    }
+    if (isHexColor(saved.timeoutTextColor)) timeoutTextColor = saved.timeoutTextColor.toUpperCase();
+    if (typeof saved.timeoutTextX === "number" && Number.isFinite(saved.timeoutTextX)) {
+      timeoutTextX = clamp(saved.timeoutTextX, 0, 1);
+    }
+    if (typeof saved.timeoutTextY === "number" && Number.isFinite(saved.timeoutTextY)) {
+      timeoutTextY = clamp(saved.timeoutTextY, 0, 1);
+    }
+    const savedTheme = saved.theme;
+    if (savedTheme && typeof savedTheme === "object" && !Array.isArray(savedTheme)) {
+      const raw = savedTheme as Record<string, unknown>;
+      const next = defaultTheme();
+      if (isHexColor(raw.background)) next.background = raw.background;
+      if (Array.isArray(raw.note_colors)) {
+        const colors = raw.note_colors.filter(isHexColor);
+        if (colors.length > 0) next.note_colors = colors;
+      }
+      if (isHexColor(raw.active_color)) next.active_color = raw.active_color;
+      if (
+        typeof raw.highlight_effect === "string" &&
+        ["glow", "fire", "sparkle", "rainbow"].includes(raw.highlight_effect)
+      ) {
+        next.highlight_effect = raw.highlight_effect as HighlightEffect;
+      }
+      if (isHexColor(raw.grid_color)) next.grid_color = raw.grid_color;
+      if (typeof raw.show_line === "boolean") next.show_line = raw.show_line;
+      if (isHexColor(raw.paper_color)) next.paper_color = raw.paper_color;
+      if (typeof raw.paper_opacity === "number" && Number.isFinite(raw.paper_opacity)) {
+        next.paper_opacity = clamp(raw.paper_opacity, 0, 1);
+      }
+      if (isHexColor(raw.ink_color)) next.ink_color = raw.ink_color;
+      if (typeof raw.edge_fade === "number" && Number.isFinite(raw.edge_fade)) {
+        next.edge_fade = clamp(raw.edge_fade, 0, 0.45);
+      }
+      if (typeof raw.smoke === "number" && Number.isFinite(raw.smoke)) {
+        next.smoke = clamp(raw.smoke, 0, 1);
+      }
+      theme = next;
+    }
+    if (typeof saved.lineOverride === "boolean") lineOverride = saved.lineOverride;
+    if (isHexColor(saved.lineColor)) lineColor = saved.lineColor;
+    if (saved.band) band = sanitizeStoredRect(saved.band, defaultBand());
+    if (typeof saved.opacity === "number" && Number.isFinite(saved.opacity)) {
+      opacity = clamp(saved.opacity, 0, 1);
+    }
+    if (
+      typeof saved.outputPreset === "string" &&
+      OUTPUT_PRESETS.some((item) => item.value === saved.outputPreset)
+    ) {
+      outputPreset = saved.outputPreset as OutputPreset;
+    }
+    if (typeof saved.customWidth === "number" && Number.isFinite(saved.customWidth)) {
+      customWidth = evenDim(saved.customWidth);
+    }
+    if (typeof saved.customHeight === "number" && Number.isFinite(saved.customHeight)) {
+      customHeight = evenDim(saved.customHeight);
+    }
+    if (saved.crop) {
+      crop = sanitizeStoredRect(saved.crop, { x: 0, y: 0, width: 1, height: 1 });
+    }
+    if (Array.isArray(saved.cropKeyframes)) {
+      const frames: CropKeyframe[] = [];
+      for (const item of saved.cropKeyframes) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const raw = item as Record<string, unknown>;
+        if (
+          typeof raw.time !== "number" ||
+          typeof raw.x !== "number" ||
+          typeof raw.y !== "number" ||
+          typeof raw.width !== "number" ||
+          typeof raw.height !== "number" ||
+          !Number.isFinite(raw.time)
+        ) {
+          continue;
+        }
+        const rect = sanitizeCropRect({
+          x: raw.x,
+          y: raw.y,
+          width: raw.width,
+          height: raw.height,
+        });
+        frames.push({ time: Math.max(0, raw.time), ...rect });
+        if (frames.length >= MAX_CROP_KEYFRAMES) break;
+      }
+      frames.sort((a, b) => a.time - b.time);
+      cropKeyframes = frames;
+    }
+    if (typeof saved.allowUnreliableAlignment === "boolean") {
+      allowUnreliableAlignment = saved.allowUnreliableAlignment;
+    }
   }
 
   let bundle = $state<PreviewBundle | null>(null);
   let bundleLoading = $state(false);
   let bundleError = $state("");
+  let bundleErrorCopyNote = $state("");
+  let bundleForced = $state(false);
+  let allowUnreliableAlignment = $state(false);
   /** Live server-side progress while the bundle builds; null between
    * builds and before the first OMR page reports in. */
   let bundleProgress = $state<PreviewProgress | null>(null);
@@ -234,8 +418,8 @@
   let theme = $state<ThemeState>(defaultTheme());
   let lineOverride = $state(false);
   let lineColor = $state("#55555F");
-  let band = $state<Band>({ x: 0, y: 0, width: 1, height: 0.45 });
-  let opacity = $state(1);
+  let band = $state<Band>(defaultBand());
+  let opacity = $state(DEFAULT_BAND_OPACITY);
   let outputPreset = $state<OutputPreset>("original");
   let customWidth = $state(1920);
   let customHeight = $state(1080);
@@ -298,19 +482,63 @@
     }
   });
 
-  // Background selection belongs to the open project; switching
-  // projects starts from the default recording picture again.
+  // Saved visual/export settings belong to the open project; switching
+  // projects restores that project's last edits (or the defaults).
   let lastProjectId = "";
+  let loadedEditorProjectId = "";
   $effect(() => {
     if (projectId === lastProjectId) return;
     lastProjectId = projectId;
-    backgroundAssetId = "";
+    applyStoredEditorSettings(projectId);
+    loadedEditorProjectId = projectId;
     ghlUploadMedia = false;
     ghlSchedulePost = false;
     ghlSelectedAccounts = [];
     ghlCaption = "";
     ghlPostType = "post";
     ghlScheduleAt = "";
+  });
+
+  // Persist every visual/export edit as it changes so a refresh restores
+  // the same look. Clip selection keeps its own per-pair key.
+  $effect(() => {
+    if (!projectId || projectId !== loadedEditorProjectId) return;
+    writeEditorSettings(projectId, {
+      style,
+      fallingStyle,
+      backgroundAssetId,
+      timeoutEnabled,
+      timeoutSec,
+      timeoutText,
+      timeoutTextScale,
+      timeoutTextStyle,
+      timeoutTextColor,
+      timeoutTextX,
+      timeoutTextY,
+      theme: {
+        background: theme.background,
+        note_colors: [...theme.note_colors],
+        active_color: theme.active_color,
+        highlight_effect: theme.highlight_effect,
+        grid_color: theme.grid_color,
+        show_line: theme.show_line,
+        paper_color: theme.paper_color,
+        paper_opacity: theme.paper_opacity,
+        ink_color: theme.ink_color,
+        edge_fade: theme.edge_fade,
+        smoke: theme.smoke,
+      },
+      lineOverride,
+      lineColor,
+      band: { x: band.x, y: band.y, width: band.width, height: band.height },
+      opacity,
+      outputPreset,
+      customWidth,
+      customHeight,
+      crop: { x: crop.x, y: crop.y, width: crop.width, height: crop.height },
+      cropKeyframes: cropKeyframes.map((frame) => ({ ...frame })),
+      allowUnreliableAlignment,
+    });
   });
 
   // Load the GoHighLevel export directory the first time the Export
@@ -858,12 +1086,12 @@
   }
 
   function effectiveBand(): Band {
-    const rawWidth = Number.isFinite(band.width) ? band.width : 1;
-    const rawHeight = Number.isFinite(band.height) ? band.height : 0.45;
+    const rawWidth = Number.isFinite(band.width) ? band.width : DEFAULT_BAND.width;
+    const rawHeight = Number.isFinite(band.height) ? band.height : DEFAULT_BAND.height;
     const width = clamp(rawWidth, 0.02, 1);
     const height = clamp(rawHeight, 0.02, 1);
-    const x = clamp(Number.isFinite(band.x) ? band.x : 0, 0, 1 - width);
-    const y = clamp(Number.isFinite(band.y) ? band.y : 0, 0, 1 - height);
+    const x = clamp(Number.isFinite(band.x) ? band.x : DEFAULT_BAND.x, 0, 1 - width);
+    const y = clamp(Number.isFinite(band.y) ? band.y : DEFAULT_BAND.y, 0, 1 - height);
     return { x, y, width, height };
   }
 
@@ -1131,8 +1359,7 @@
   }
 
   function resetBand() {
-    const values = bundle?.sheet.default_band ?? [0, 0, 1, 0.45];
-    band = { x: values[0], y: values[1], width: values[2], height: values[3] };
+    band = defaultBand();
   }
 
   function loadImage(url: string): Promise<HTMLImageElement> {
@@ -1286,10 +1513,17 @@
     bundleProgress = null;
   }
 
-  async function loadBundle(project: string, scoreId: string, recordingId: string) {
+  async function loadBundle(
+    project: string,
+    scoreId: string,
+    recordingId: string,
+    force = false,
+  ) {
     const seq = ++loadSeq;
     bundle = null;
     bundleError = "";
+    bundleErrorCopyNote = "";
+    bundleForced = force;
     bundleLoading = false;
     editorError = "";
     exportNote = "";
@@ -1311,7 +1545,7 @@
       // returns 202 immediately (long-held requests time out behind
       // proxies); a warm cache returns the bundle straight away. Poll
       // GET on the same path for progress and completion.
-      let outcome = await startPreviewBundle(project, scoreId, recordingId);
+      let outcome = await startPreviewBundle(project, scoreId, recordingId, force);
       if (seq !== loadSeq) return;
       while (outcome.state === "building") {
         bundleProgress = outcome.progress;
@@ -1325,7 +1559,7 @@
         });
         if (seq !== loadSeq) return;
         try {
-          outcome = await pollPreviewBundle(project, scoreId, recordingId);
+          outcome = await pollPreviewBundle(project, scoreId, recordingId, force);
           transientPollFailures = 0;
         } catch (error) {
           // Tolerate a brief transport hiccup (or an API restart, which
@@ -1339,7 +1573,7 @@
       // The build identity now exists: mask URLs get it appended, so
       // each rebuild's PNGs form their own cache entry instead of
       // colliding with a year-long immutable one.
-      bundleRevision = (await previewVersion(project, scoreId, recordingId)) ?? "";
+      bundleRevision = (await previewVersion(project, scoreId, recordingId, force)) ?? "";
       if (seq !== loadSeq) return;
       const [ink, line] = await Promise.all([
         loadImage(withCacheBust(result.sheet.ink_mask_url, bundleRevision)),
@@ -1350,12 +1584,6 @@
       inkImage = ink;
       lineImage = line;
       bundle = result;
-      band = {
-        x: result.sheet.default_band[0],
-        y: result.sheet.default_band[1],
-        width: result.sheet.default_band[2],
-        height: result.sheet.default_band[3],
-      };
       bundleLoading = false;
       scheduleDraw();
     } catch (error) {
@@ -1370,6 +1598,24 @@
 
   function retryBundle() {
     void loadBundle(projectId, scoreAssetId, recordingAssetId);
+  }
+
+  function alignAnyway() {
+    allowUnreliableAlignment = true;
+    void loadBundle(projectId, scoreAssetId, recordingAssetId, true);
+  }
+
+  async function copyBundleError() {
+    if (!bundleError) return;
+    try {
+      await navigator.clipboard.writeText(bundleError);
+      bundleErrorCopyNote = "Copied";
+      window.setTimeout(() => {
+        if (bundleErrorCopyNote === "Copied") bundleErrorCopyNote = "";
+      }, 2500);
+    } catch {
+      bundleErrorCopyNote = "Could not copy automatically — select the text and copy it.";
+    }
   }
 
   // The bundle the tab holds vs the bundle the server holds. When they
@@ -1387,7 +1633,7 @@
     if (!bundle || bundleLoading || !projectId) return;
     const current = bundleRevision;
     if (!current) return;
-    const fresh = await previewVersion(projectId, scoreAssetId, recordingAssetId);
+    const fresh = await previewVersion(projectId, scoreAssetId, recordingAssetId, bundleForced);
     if (!fresh || fresh === current) return;
     if (!bundle || bundleLoading || bundleRevision !== current) return;
     const resumeAt = currentTime;
@@ -3011,7 +3257,7 @@
     fallingStyle = "classic";
     lineOverride = false;
     lineColor = "#55555F";
-    opacity = 1;
+    opacity = DEFAULT_BAND_OPACITY;
     resetBand();
   }
 
@@ -3604,6 +3850,7 @@
           }
         : {}),
       ...(mode === "preview" ? { preview: true } : {}),
+      ...(allowUnreliableAlignment ? { allow_unreliable_alignment: true } : {}),
     };
     exporting = mode;
     try {
@@ -4554,6 +4801,10 @@
                 </p>
               {/if}
             </div>
+                  <label class="check-field export-override-field">
+                    <input type="checkbox" bind:checked={allowUnreliableAlignment} />
+                    <span>Export even if alignment confidence is low (override reliability check)</span>
+                  </label>
                   <div class="export-actions">
                     <button
                       class="ghost"
@@ -4761,7 +5012,24 @@
         {:else if bundleError}
           <div class="stage-loading stage-error">
             <p class="error">{bundleError}</p>
-            <button class="ghost small" onclick={retryBundle}>Try again</button>
+            <div class="stage-error-actions">
+              <button class="ghost small" onclick={copyBundleError}>
+                {bundleErrorCopyNote === "Copied" ? "Copied" : "Copy error text"}
+              </button>
+              {#if bundleError.includes("could not reliably align")}
+                <button
+                  class="ghost small"
+                  onclick={alignAnyway}
+                  title="Preview the best-effort alignment even though its confidence is low"
+                >
+                  Align anyway
+                </button>
+              {/if}
+              <button class="ghost small" onclick={retryBundle}>Try again</button>
+            </div>
+            {#if bundleErrorCopyNote && bundleErrorCopyNote !== "Copied"}
+              <p class="hint" role="status">{bundleErrorCopyNote}</p>
+            {/if}
           </div>
         {/if}
       </div>
@@ -4770,7 +5038,7 @@
       {#if bundle}
         <div class="stage-meta-row">
           <span class="editor-meta">
-            {bundle.excerpt ? "score excerpt · " : ""}{bundle.notes.length} notes · {bundle.sheet.highlights.length} noteheads · confidence {bundle.confidence.toFixed(2)}
+            {bundle.excerpt ? "score excerpt · " : ""}{bundle.notes.length} notes · {bundle.sheet.highlights.length} noteheads · confidence {bundle.confidence.toFixed(2)}{bundleForced ? " · low-confidence alignment (override)" : ""}
           </span>
         </div>
               <div class="transport">

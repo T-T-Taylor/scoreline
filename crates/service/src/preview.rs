@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use scoreline_audio_features::extract_chroma_file;
-use scoreline_export::prepare_alignment;
+use scoreline_export::prepare_alignment_with_options;
 use scoreline_pdf_input::{
     default_omr_backend, transcribe_score_variants_with_progress, PageProgress, TranscribeOptions,
 };
@@ -436,6 +436,7 @@ pub fn build_preview_bundle(
     omer_cache_dir: &Path,
     ink_mask_url: String,
     line_mask_url: String,
+    allow_unreliable_alignment: bool,
     progress: &mut dyn FnMut(PreviewProgress),
 ) -> anyhow::Result<BuiltPreview> {
     if let Some(parent) = omer_cache_dir.parent() {
@@ -469,9 +470,14 @@ pub fn build_preview_bundle(
         bail!("the score transcribed to no notes — is this really sheet music?");
     }
     let chroma = extract_chroma_file(recording_path).context("extracting audio features")?;
-    let prepared = prepare_alignment(variants, &chroma, &strip_options)
-        .map_err(anyhow::Error::from)
-        .context("aligning score to recording")?;
+    let prepared = prepare_alignment_with_options(
+        variants,
+        &chroma,
+        &strip_options,
+        allow_unreliable_alignment,
+    )
+    .map_err(anyhow::Error::from)
+    .context("aligning score to recording")?;
     let score = prepared.score;
     let strip = prepared.strip;
     let aligned = prepared.aligned;

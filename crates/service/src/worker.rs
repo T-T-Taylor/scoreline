@@ -332,6 +332,7 @@ pub async fn process_render(
         band,
         opacity: render.opacity.map(|opacity| opacity as f32),
         uniform_measures: true,
+        allow_unreliable_alignment: render.allow_unreliable_alignment,
         // ~480p decode + ultrafast encode — the settings loop's
         // look-check; OMR/alignment are identical to delivery.
         preview: render.preview.then_some((854, 480)),

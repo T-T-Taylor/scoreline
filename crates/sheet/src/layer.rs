@@ -25,10 +25,10 @@ use crate::strip::{build_strip, MeasureBox, NoteSpot, NoteSpotOrigin, SheetError
 /// behind it.
 pub const PLAYHEAD_FRACTION: f32 = 1.0 / 3.0;
 
-/// The default normalized band for sheet-scroll mode: full width, top
-/// 45% of the frame — the printed music sits above, the artist's
-/// video stays visible below it.
-pub const DEFAULT_BAND: Rect = Rect::new(0.0, 0.0, 1.0, 0.45);
+/// The default normalized band for sheet-scroll mode: full width, the
+/// lower third of the frame — the artist's video stays the focus above
+/// and the printed music sits along the bottom like a caption strip.
+pub const DEFAULT_BAND: Rect = Rect::new(0.0, 2.0 / 3.0, 1.0, 1.0 / 3.0);
 
 /// Width of the playhead line, px.
 const PLAYHEAD_LINE_WIDTH: f32 = 2.0;
@@ -2594,8 +2594,10 @@ mod tests {
         let band = Rect::new(0.0, 0.0, 1.0, 0.5);
         let draw_with = |effect: HighlightEffect, now: f64| {
             let config = RenderConfig {
+                opacity: 1.0,
                 theme: scoreline_core::Theme {
                     highlight_effect: effect,
+                    edge_fade: 0.0,
                     ..scoreline_core::Theme::default()
                 },
                 ..RenderConfig::default()
@@ -2654,13 +2656,21 @@ mod tests {
         let band = Rect::new(0.0, 0.0, 1.0, 0.5);
         let mut shown = vec![0_u8; (w * h * 4) as usize];
         let mut hidden = vec![0_u8; (w * h * 4) as usize];
-        layer.draw(&mut shown, (w, h), band, 0.0, &RenderConfig::default());
-        let no_line = RenderConfig {
+        let base = RenderConfig {
+            opacity: 1.0,
             theme: scoreline_core::Theme {
-                show_line: false,
+                edge_fade: 0.0,
                 ..scoreline_core::Theme::default()
             },
             ..RenderConfig::default()
+        };
+        layer.draw(&mut shown, (w, h), band, 0.0, &base);
+        let no_line = RenderConfig {
+            theme: scoreline_core::Theme {
+                show_line: false,
+                ..base.theme.clone()
+            },
+            ..base
         };
         layer.draw(&mut hidden, (w, h), band, 0.0, &no_line);
 
@@ -2687,7 +2697,14 @@ mod tests {
         let layer = SheetLayer::build(&score, &timeline, 1).expect("builds");
         let (w, h) = (60_u32, 30_u32);
         let mut frame = vec![7_u8; (w * h * 4) as usize];
-        let config = RenderConfig::default();
+        let config = RenderConfig {
+            opacity: 1.0,
+            theme: scoreline_core::Theme {
+                edge_fade: 0.0,
+                ..scoreline_core::Theme::default()
+            },
+            ..RenderConfig::default()
+        };
         layer.draw(
             &mut frame,
             (w, h),

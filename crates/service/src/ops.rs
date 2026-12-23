@@ -452,8 +452,8 @@ pub async fn create_render(
              preview, ghl_upload_media, ghl_social_account_ids_json, ghl_social_caption,
              ghl_social_schedule_at, ghl_social_post_type, ghl_user_id,
              ghl_delivery_status, ghl_media_status, ghl_social_status,
-             ghl_delivery_updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35)
+             ghl_delivery_updated_at, allow_unreliable_alignment)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36)
          RETURNING *",
     )
     .bind(uuid::Uuid::new_v4().to_string())
@@ -491,6 +491,7 @@ pub async fn create_render(
     .bind(ghl_media_status)
     .bind(ghl_social_status)
     .bind(ghl_delivery_updated_at)
+    .bind(body.allow_unreliable_alignment)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

@@ -1142,6 +1142,386 @@ pub fn find_score_excerpt(
     })
 }
 
+/// A contiguous audio window (frame indices into the caller's
+/// [`ChromaFeatures`]) that performs the whole score when the recording
+/// also contains unrelated material before or after it (another song in
+/// a medley or sneak-peek video, a spoken walkthrough, a promo reel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordingWindow {
+    /// Inclusive first audio frame of the padded candidate window.
+    pub start_frame: usize,
+    /// Exclusive end audio frame.
+    pub end_frame: usize,
+}
+
+/// Locates a contiguous run of the recording that performs the whole
+/// score. [`find_score_excerpt`] holds the recording fixed and lets the
+/// score's span float; this is the mirror case: the recording may open
+/// with another song, a spoken section or a promo reel, so the score is
+/// held whole while the audio window floats. The coarse pass uses the
+/// same block-level costs as the full alignment and returns a one-block
+/// padded candidate; callers must align it at full resolution and run
+/// the normal reliability guard.
+pub fn find_recording_window(
+    notes: &[NoteEvent],
+    audio: &ChromaFeatures,
+    options: AlignmentOptions,
+) -> Option<RecordingWindow> {
+    let hop = audio.hop_time;
+    if notes.len() < 4
+        || audio.frames.is_empty()
+        || hop <= 0.0
+        || audio.energies.len() != audio.frames.len()
+        || notes
+            .windows(2)
+            .any(|pair| pair[1].start_time < pair[0].start_time)
+    {
+        return None;
+    }
+    let score_duration = notes
+        .iter()
+        .map(|note| note.end_time)
+        .fold(0.0_f64, f64::max);
+    if score_duration <= 0.0 {
+        return None;
+    }
+    let score_frames = ((score_duration / hop).ceil() as usize).max(1);
+    let mut score = synthesized_score_chroma(notes, hop, score_frames);
+    box_smooth(&mut score, options.score_smoothing_half_frames);
+    let mut score_onsets = vec![false; score_frames];
+    for note in notes {
+        let frame = frame_of(note.start_time, hop, score_frames);
+        score_onsets[frame] = true;
+    }
+
+    // Search the whole recording, not just the detected music region: a
+    // medley's neighbouring songs stay music-like, so region trimming
+    // would hand this pass the same long span that defeated the global
+    // alignment. Block costs favour the matching window and let the rest
+    // price itself out.
+    let frames = &audio.frames;
+    let energies = &audio.energies;
+    let onset_strength = if audio.onset_strength.len() == frames.len() {
+        &audio.onset_strength[..]
+    } else {
+        &[][..]
+    };
+    let attack_times = audio_attacks_with_onsets(frames, energies, onset_strength, hop);
+    let attack_frames: Vec<usize> = attack_times
+        .iter()
+        .map(|time| ((time / hop).round().max(0.0) as usize).min(frames.len().saturating_sub(1)))
+        .collect();
+    let attack_flags = attack_flags_for(frames.len(), &attack_frames);
+    let peak_block = peak_block_energy(energies);
+
+    let n = frames.len();
+    let m = score.len();
+    let na = n.div_ceil(COARSE_BLOCK);
+    let ns = m.div_ceil(COARSE_BLOCK);
+    if na == 0 || ns == 0 {
+        return None;
+    }
+    let mut ca = vec![[0.0_f32; 12]; na];
+    let mut ca_energy = vec![0.0_f32; na];
+    let mut ca_attack = vec![false; na];
+    for b in 0..na {
+        let lo = b * COARSE_BLOCK;
+        let hi = (lo + COARSE_BLOCK).min(n);
+        let mut sum = [0.0_f32; 12];
+        let mut weight = 0.0_f32;
+        let mut energy_sum = 0.0_f32;
+        let mut attacked = false;
+        for i in lo..hi {
+            let w = energies[i].max(1e-3);
+            for k in 0..12 {
+                sum[k] += frames[i][k] * w;
+            }
+            weight += w;
+            energy_sum += energies[i];
+            if attack_flags[i] {
+                attacked = true;
+            }
+        }
+        if weight > 0.0 {
+            for value in &mut sum {
+                *value /= weight;
+            }
+        }
+        ca[b] = unit(&sum);
+        ca_energy[b] = energy_sum / (hi - lo) as f32;
+        ca_attack[b] = attacked;
+    }
+    let mut cs = vec![[0.0_f32; 12]; ns];
+    let mut cs_onset = vec![false; ns];
+    let mut cs_nonzero = vec![false; ns];
+    for b in 0..ns {
+        let lo = b * COARSE_BLOCK;
+        let hi = (lo + COARSE_BLOCK).min(m);
+        let mut sum = [0.0_f32; 12];
+        for j in lo..hi {
+            for k in 0..12 {
+                sum[k] += score[j][k];
+            }
+            if score_onsets[j] {
+                cs_onset[b] = true;
+            }
+        }
+        let u = unit(&sum);
+        if u.iter().any(|value| *value != 0.0) {
+            cs_nonzero[b] = true;
+        }
+        cs[b] = u;
+    }
+    let silent_floor = peak_block * COARSE_SILENT_FRACTION;
+    let silent: Vec<bool> = ca_energy.iter().map(|e| *e < silent_floor).collect();
+    let advance_cost = |i: usize, j: usize| -> f32 {
+        if silent[i] {
+            return if cs_nonzero[j] { 1.0 } else { 0.0 };
+        }
+        if !cs_nonzero[j] {
+            return 0.5;
+        }
+        let sum_s: f32 = cs[j].iter().map(|x| x.abs()).sum();
+        if sum_s <= 0.0 {
+            return 0.5;
+        }
+        let mut coverage = 0.0_f32;
+        for k in 0..12 {
+            let w = cs[j][k].abs() / sum_s;
+            coverage += w * (ca[i][k] / COARSE_PRESENCE_SATURATION).min(1.0);
+        }
+        let mut cost = 1.0 - coverage;
+        if cs_onset[j] && !ca_attack[i] {
+            cost += COARSE_ONSET_PENALTY;
+        }
+        cost
+    };
+    let hold_cost = |i: usize, j: usize| -> f32 {
+        if silent[i] {
+            if cs_onset[j] {
+                1.0
+            } else {
+                0.0
+            }
+        } else if !cs_nonzero[j] {
+            1.0
+        } else {
+            let sum_s: f32 = cs[j].iter().map(|x| x.abs()).sum();
+            let mismatch = if sum_s <= 0.0 {
+                0.05_f32
+            } else {
+                let mut coverage = 0.0_f32;
+                for k in 0..12 {
+                    let w = cs[j][k].abs() / sum_s;
+                    coverage += w * (ca[i][k] / COARSE_PRESENCE_SATURATION).min(1.0);
+                }
+                (1.0 - coverage).max(0.0)
+            };
+            // A held audio block continues an already-matched score block;
+            // expecting a fresh attack here would punish slower performances,
+            // and a linear mismatch price adds up over every stretched block
+            // (a slower-but-correct window lost to a tighter compressed one).
+            // Squaring keeps genuinely unmatched audio expensive while making
+            // a matching sustain cheap.
+            mismatch * mismatch + COARSE_HOLD_PENALTY
+        }
+    };
+
+    const DIAG: u8 = 1;
+    const AUDIO2: u8 = 2;
+    const SCORE2: u8 = 3;
+    const HOLD: u8 = 4;
+    const START: u8 = 5;
+    let mut from = vec![255_u8; na * ns];
+    let mut row_m2 = vec![f32::INFINITY; ns];
+    let mut row_m1 = vec![f32::INFINITY; ns];
+    let mut row_cur = vec![f32::INFINITY; ns];
+    let mut best_end: Option<(f32, usize)> = None;
+    for i in 0..na {
+        row_cur.fill(f32::INFINITY);
+        for j in 0..ns {
+            let cost = advance_cost(i, j);
+            let idx = i * ns + j;
+            let mut best = f32::INFINITY;
+            let mut dir = 255_u8;
+            if j == 0 {
+                // Free audio start: the window may open at any block.
+                best = cost;
+                dir = START;
+            }
+            if j >= 1 {
+                let v = row_m1[j - 1];
+                if v.is_finite() {
+                    let cand = v + cost;
+                    if cand < best {
+                        best = cand;
+                        dir = DIAG;
+                    }
+                }
+            }
+            let v = row_m1[j];
+            if v.is_finite() {
+                let cand = v + hold_cost(i, j);
+                if cand < best {
+                    best = cand;
+                    dir = HOLD;
+                }
+            }
+            if j >= 2 {
+                let v = row_m1[j - 2];
+                if v.is_finite() {
+                    let cand = v + advance_cost(i, j - 1) + cost;
+                    if cand < best {
+                        best = cand;
+                        dir = SCORE2;
+                    }
+                }
+            }
+            if i >= 2 && j >= 1 {
+                let v = row_m2[j - 1];
+                if v.is_finite() {
+                    let cand = v + advance_cost(i - 1, j) + cost;
+                    if cand < best {
+                        best = cand;
+                        dir = AUDIO2;
+                    }
+                }
+            }
+            if best.is_finite() {
+                row_cur[j] = best;
+                from[idx] = dir;
+            }
+        }
+        let total = row_cur[ns - 1];
+        if total.is_finite() && best_end.is_none_or(|(best, _)| total < best) {
+            best_end = Some((total, i));
+        }
+        std::mem::swap(&mut row_m2, &mut row_m1);
+        std::mem::swap(&mut row_m1, &mut row_cur);
+    }
+
+    let (_, end_i) = best_end?;
+    let mut i = end_i;
+    let mut j = ns - 1;
+    let mut steps = 0_usize;
+    loop {
+        let dir = from[i * ns + j];
+        match dir {
+            START => break,
+            HOLD => {
+                if i == 0 {
+                    return None;
+                }
+                i -= 1;
+            }
+            DIAG => {
+                if i == 0 || j == 0 {
+                    return None;
+                }
+                i -= 1;
+                j -= 1;
+            }
+            AUDIO2 => {
+                if i < 2 || j == 0 {
+                    return None;
+                }
+                i -= 2;
+                j -= 1;
+            }
+            SCORE2 => {
+                if i == 0 || j < 2 {
+                    return None;
+                }
+                i -= 1;
+                j -= 2;
+            }
+            _ => return None,
+        }
+        steps += 1;
+        if steps > na + ns + ns {
+            return None;
+        }
+    }
+    if j != 0 {
+        return None;
+    }
+    let start_i = i;
+    // Pad both edges past the coarse path, mirroring the excerpt
+    // candidate: a note starting or decaying mid-block can lose its
+    // coarse match to the neighbouring block, so the candidate is
+    // deliberately over-inclusive and the full-resolution pass owns the
+    // exact boundaries.
+    let start_frame = start_i.saturating_sub(2) * COARSE_BLOCK;
+    let end_frame = end_i
+        .saturating_add(3)
+        .saturating_mul(COARSE_BLOCK)
+        .min(frames.len());
+    if end_frame <= start_frame {
+        return None;
+    }
+    Some(RecordingWindow {
+        start_frame,
+        end_frame,
+    })
+}
+
+/// Aligns `notes` against a previously found [`RecordingWindow`] of
+/// `audio` and returns the timeline on the full recording's clock.
+/// Times outside the window (other songs, speech) are excluded from
+/// alignment; the window's own coordinates are shifted back so every
+/// consumer still speaks absolute audio seconds.
+pub fn align_with_movements_in_window(
+    notes: &[NoteEvent],
+    audio: &ChromaFeatures,
+    options: AlignmentOptions,
+    movement_starts: &[f64],
+    window: &RecordingWindow,
+) -> Result<AlignmentResult, AlignmentError> {
+    let frames_len = audio.frames.len();
+    let start = window.start_frame.min(frames_len);
+    let end = window.end_frame.clamp(start, frames_len);
+    if end <= start {
+        return align_with_movements(notes, audio, options, movement_starts);
+    }
+    let slice_f32 = |values: &[f32]| -> Vec<f32> {
+        if values.len() == frames_len {
+            values[start..end].to_vec()
+        } else {
+            Vec::new()
+        }
+    };
+    let sliced = ChromaFeatures {
+        frames: audio.frames[start..end].to_vec(),
+        energies: slice_f32(&audio.energies),
+        onset_strength: slice_f32(&audio.onset_strength),
+        spectral_flatness: slice_f32(&audio.spectral_flatness),
+        levels: slice_f32(&audio.levels),
+        hop_time: audio.hop_time,
+        sample_rate: audio.sample_rate,
+        audio_duration: (end - start) as f64 * audio.hop_time,
+        options: audio.options,
+    };
+    let offset = start as f64 * audio.hop_time;
+    let mut result = align_with_movements(notes, &sliced, options, movement_starts)?;
+    for note in &mut result.timeline.notes {
+        note.audio_start += offset;
+        note.audio_end += offset;
+    }
+    for value in &mut result.timeline.score_to_audio {
+        *value += offset;
+    }
+    for pair in &mut result.timeline.warp_path {
+        pair.1 += start;
+    }
+    for time in &mut result.timeline.audio_attack_times {
+        *time += offset;
+    }
+    result.timeline.music_start += offset;
+    result.timeline.music_end += offset;
+    result.timeline.audio_duration = audio.audio_duration;
+    Ok(result)
+}
+
 /// Minimum leading non-music margin (seconds) before trimming kicks in.
 /// Small score lead-ins / syncopation stay on the absolute audio clock;
 /// only substantial introductions or silence are excised.
@@ -5322,6 +5702,101 @@ mod tests {
             "the nominated excerpt must pass the reliability guard: {}",
             quality.summary()
         );
+    }
+
+    #[test]
+    fn recording_window_finds_the_piece_inside_a_sneak_peek_medley() {
+        // A two-page hymn (~9 s at printed tempo) performed slower
+        // (~1.35x) with unrelated music before and after it, as in a
+        // songbook sneak-peek video. The global alignment stretches the
+        // score across everything and fails; the recording-window search
+        // must isolate the performance span and align cleanly there.
+        let pitches = [
+            60u8, 62, 64, 65, 67, 69, 71, 72, 74, 76, 77, 79, 81, 79, 77, 76, 74, 72, 71, 69,
+        ];
+        let score: Vec<NoteEvent> = pitches
+            .iter()
+            .enumerate()
+            .map(|(k, &pitch)| note(pitch, 0.45 * k as f64, 0.45 * k as f64 + 0.45))
+            .collect();
+        const STRETCH: f64 = 1.35;
+        const LEAD: f64 = 5.0;
+        let performance: Vec<NoteEvent> = score
+            .iter()
+            .map(|n| {
+                note(
+                    n.pitch,
+                    LEAD + STRETCH * n.start_time,
+                    LEAD + STRETCH * n.end_time,
+                )
+            })
+            .collect();
+        let other_pitches = [61u8, 63, 66, 68, 70, 73, 75, 78];
+        let mut recording = Vec::new();
+        for k in 0..12 {
+            let pitch = other_pitches[k % other_pitches.len()];
+            recording.push(note(pitch, 0.4 * k as f64, 0.4 * k as f64 + 0.4));
+        }
+        let after_start = LEAD + STRETCH * 9.0;
+        for k in 0..22 {
+            let pitch = other_pitches[(k + 3) % other_pitches.len()];
+            recording.push(note(
+                pitch,
+                after_start + 0.45 * k as f64,
+                after_start + 0.45 * k as f64 + 0.45,
+            ));
+        }
+        recording.extend(performance.iter().cloned());
+        recording.sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
+        let mut chroma = chroma_of(&render_harmonic(&recording, RATE));
+        chroma.onset_strength.clear();
+
+        let global = align(&score, &chroma, AlignmentOptions::default()).unwrap();
+        assert!(
+            !global.quality(&chroma).failures().is_empty(),
+            "the full-recording alignment must fail its gate: {}",
+            global.quality(&chroma).summary()
+        );
+
+        let window = find_recording_window(&score, &chroma, AlignmentOptions::default())
+            .expect("the performed span must be nominated");
+        let hop = chroma.hop_time;
+        let window_start = window.start_frame as f64 * hop;
+        let window_end = window.end_frame as f64 * hop;
+        assert!(
+            window_start <= LEAD + 0.5 && window_end >= after_start - 0.5,
+            "window {window_start:.2}s..{window_end:.2}s must cover {LEAD:.2}s..{after_start:.2}s"
+        );
+        assert!(
+            window_start >= 3.0 && window_end <= after_start + 2.0,
+            "window {window_start:.2}s..{window_end:.2}s must exclude most of the other music"
+        );
+        let aligned = align_with_movements_in_window(
+            &score,
+            &chroma,
+            AlignmentOptions::default(),
+            &[],
+            &window,
+        )
+        .unwrap();
+        let quality = aligned.quality(&chroma);
+        assert!(
+            quality.failures().is_empty(),
+            "the windowed alignment must pass the reliability guard: {} (window {:.2}..{:.2})",
+            quality.summary(),
+            window_start,
+            window_end
+        );
+        for (original, placed) in score.iter().zip(aligned.timeline.notes.iter()) {
+            let expected = LEAD + STRETCH * original.start_time;
+            assert!(
+                (placed.audio_start - expected).abs() < 0.15,
+                "pitch {}: start {:.3}, expected {:.3}",
+                original.pitch,
+                placed.audio_start,
+                expected
+            );
+        }
     }
 
     #[test]
