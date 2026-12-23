@@ -531,7 +531,10 @@ path assumptions).
   Filled head detection and ghost/orphan adoption also require a
   notehead-dense ink window, so an eighth-note flag's crown (which can
   survive head-scale erosion, especially after measure-warp squeezing)
-  is never recolored as if it were a notehead.
+  is never recolored as if it were a notehead. Printed time-signature
+  glyph clusters are reserved meter ink — stitched systems drop a
+  repeated meter after a courtesy signature, and meter digits never
+  enter the notehead/highlight set.
 * **Sheet geometry reconciles two sources of truth:** detection boxes
   are geometry ground truth, oemer's measures are time ground truth;
   each page's boxes are distributed across its measures proportionally

@@ -553,23 +553,22 @@ fn is_accidental_glyph(glyph: &scoreline_pdf_input::pdf::PageGlyph) -> bool {
     matches!(glyph.symbol, '#' | 'b' | 'n' | '♯' | '♭' | '♮')
 }
 
-/// Finds time-signature clusters on the top staff inside `x_min..x_max`:
-/// one or more narrow glyphs sharing an x column whose combined height
-/// fills most of the staff (two stacked digits, or one tall glyph in
-/// some fonts). Returns `(left, right)` pairs in left-to-right order.
-fn time_signature_clusters(
+/// Finds time-signature clusters on one staff inside `x_min..x_max`:
+/// narrow glyphs sharing an x column whose combined height fills most
+/// of the staff (two stacked digits, or one tall glyph in some fonts).
+/// Each digit is itself tall (a notehead is ~1 space tall, a meter
+/// digit ~2), which keeps stacked chord noteheads from reading as a
+/// meter when scanning a whole system. Returns `(left, top, right,
+/// bottom)` boxes in left-to-right order.
+fn time_signature_clusters_on_staff(
     glyphs: &[scoreline_pdf_input::pdf::PageGlyph],
-    system: &System,
+    staff: &crate::detect::Staff,
     x_min: f32,
     x_max: f32,
-) -> Vec<(f32, f32)> {
-    let Some(staff) = system.staves.first() else {
-        return Vec::new();
-    };
+) -> Vec<(f32, f32, f32, f32)> {
     let space = staff.space;
     let top = staff.lines[0];
-    let top_bottom = staff.lines[4];
-    let bottom = system.staves.last().map_or(top_bottom, |s| s.lines[4]);
+    let bottom = staff.lines[4];
     let mut candidates: Vec<&scoreline_pdf_input::pdf::PageGlyph> = glyphs
         .iter()
         .filter(|glyph| {
@@ -577,9 +576,8 @@ fn time_signature_clusters(
                 && glyph.y <= bottom
                 && glyph.left >= x_min
                 && glyph.left < x_max
-                && glyph.y >= top
-                && glyph.y <= top_bottom
                 && (glyph.right - glyph.left) <= 1.9 * space
+                && (glyph.bottom - glyph.top) >= 1.4 * space
         })
         .collect();
     candidates.sort_by(|a, b| {
@@ -606,13 +604,55 @@ fn time_signature_clusters(
         if right - left <= 1.9 * space
             && bottom_y - top_y >= 2.8 * space
             && top_y >= top - 0.5 * space
-            && bottom_y <= top_bottom + 0.5 * space
+            && bottom_y <= bottom + 0.5 * space
         {
-            clusters.push((left, right));
+            clusters.push((left, top_y, right, bottom_y));
         }
         index = next;
     }
     clusters
+}
+
+/// Finds time-signature glyph boxes on every staff of the system, so
+/// meter ink anywhere on the system can be kept out of the notehead
+/// and highlight sets.
+fn time_signature_boxes(
+    glyphs: &[scoreline_pdf_input::pdf::PageGlyph],
+    system: &System,
+    x_min: f32,
+    x_max: f32,
+) -> Vec<(f32, f32, f32, f32)> {
+    system
+        .staves
+        .iter()
+        .flat_map(|staff| time_signature_clusters_on_staff(glyphs, staff, x_min, x_max))
+        .collect()
+}
+
+/// Finds time-signature clusters on the top staff inside `x_min..x_max`:
+/// one or more narrow glyphs sharing an x column whose combined height
+/// fills most of the staff (two stacked digits, or one tall glyph in
+/// some fonts). Returns `(left, right)` pairs in left-to-right order.
+fn time_signature_clusters(
+    glyphs: &[scoreline_pdf_input::pdf::PageGlyph],
+    system: &System,
+    x_min: f32,
+    x_max: f32,
+) -> Vec<(f32, f32)> {
+    let Some(staff) = system.staves.first() else {
+        return Vec::new();
+    };
+    time_signature_clusters_on_staff(glyphs, staff, x_min, x_max)
+        .into_iter()
+        .map(|(left, _, right, _)| (left, right))
+        .collect()
+}
+
+/// Whether a point lies inside any of the boxes (inclusive).
+fn in_any_box(boxes: &[(f32, f32, f32, f32)], x: f32, y: f32) -> bool {
+    boxes
+        .iter()
+        .any(|&(x0, y0, x1, y1)| x >= x0 && x <= x1 && y >= y0 && y <= y1)
 }
 
 /// Whether a system prints a cautionary time signature at its trailing
@@ -1189,6 +1229,10 @@ pub fn build_strip_with(
     let mut sliced: Vec<SlicedBand> = Vec::new();
     // Per band: the original printed system header, kept for excerpt crops.
     let mut band_headers: Vec<Option<BandHeader>> = Vec::new();
+    // Per band: every printed time-signature glyph box, in strip pixels.
+    // Meter digits are tall stacked glyphs whose lobes can pass the
+    // notehead shape gates; no head or light may live on them.
+    let mut band_time_signature_boxes: Vec<Vec<(f32, f32, f32, f32)>> = Vec::new();
     let mut total_width = MARGIN * 2;
     let mut band_index = 0_usize;
     // Whether the previous band's final measure prints a cautionary
@@ -1216,6 +1260,12 @@ pub fn build_strip_with(
             // Neighboring systems never enter the window: a gap under
             // twice the margin merges the systems at detection.
             let space_page = system_space(system);
+            let meter_boxes_page = time_signature_boxes(
+                &score.pages[page].glyphs,
+                system,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+            );
             let staff_top = system
                 .staves
                 .first()
@@ -1301,7 +1351,17 @@ pub fn build_strip_with(
                     legacy_glyph_cut
                 };
                 let glyph_header_right = if let Some(info) = glyph_header_info {
-                    Some(info.dropped_right)
+                    Some(
+                        if info.time_signature_left.is_some() && previous_trailing_meter {
+                            // The previous system already prints this
+                            // meter as a courtesy at its trailing edge;
+                            // the whole meter glyph is dropped, not just
+                            // the clef/key header.
+                            info.full_right
+                        } else {
+                            info.dropped_right
+                        },
+                    )
                 } else {
                     legacy_glyph_right
                 };
@@ -1631,6 +1691,19 @@ pub fn build_strip_with(
                 sy,
                 space,
             });
+            band_time_signature_boxes.push(
+                meter_boxes_page
+                    .iter()
+                    .map(|&(left, top, right, bottom)| {
+                        (
+                            x_offset as f32 + (left - crop_left) * sx,
+                            (top - y0 as f32) * sy,
+                            x_offset as f32 + (right - crop_left) * sx,
+                            (bottom - y0 as f32) * sy,
+                        )
+                    })
+                    .collect(),
+            );
             // Optional diagnostics: dump every band's pre-overlay canvas
             // and placement arithmetic (SCORELINE_STRIP_DEBUG_DIR=/tmp/...).
             if let Ok(dir) = std::env::var("SCORELINE_STRIP_DEBUG_DIR") {
@@ -2044,9 +2117,24 @@ pub fn build_strip_with(
         .into_iter()
         .zip(&placements)
         .zip(&header_cuts)
-        .map(|((zone, placement), cut)| {
+        .enumerate()
+        .map(|(band, ((zone, placement), cut))| {
             if *cut {
-                placement.x_offset
+                // A band that changed meter keeps its leading time
+                // signature on the strip even though the clef/key
+                // header was cut; protect that kept meter glyph too.
+                let kept_meter_right = band_time_signature_boxes[band]
+                    .iter()
+                    .filter(|&&(x0, _, x1, _)| {
+                        x0 <= placement.x_offset + placement.space * 2.0 && x1 > placement.x_offset
+                    })
+                    .map(|&(_, _, x1, _)| x1)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                if kept_meter_right.is_finite() {
+                    kept_meter_right
+                } else {
+                    placement.x_offset
+                }
             } else {
                 zone.unwrap_or(placement.x_offset + placement.space * 4.0)
             }
@@ -2086,6 +2174,14 @@ pub fn build_strip_with(
             &score.pages[placement.page].glyphs,
             band_height,
         );
+        // Time-signature digits are tall stacked glyphs whose lobes can
+        // pass the notehead shape gates. They are meter ink, never a
+        // notehead: keep them out of matching, chord adoption, and
+        // ghost lighting.
+        let meter_boxes = &band_time_signature_boxes[band];
+        if !meter_boxes.is_empty() {
+            band_heads.retain(|head| !in_any_box(meter_boxes, head.cx, head.cy));
+        }
         // Stacked chord heads that print touching come out as one
         // candidate; splitting them lets both chord members light.
         split_fused_heads(&mut band_heads, placement.space);
@@ -2926,6 +3022,33 @@ pub fn build_strip_with(
             track,
         });
         self_proved += 1;
+    }
+
+    // A snap, chord completion, or self-proof can still land on meter
+    // ink when the prediction sits at a measure opening that carries a
+    // time signature. Meter digits are not noteheads: drop such a spot
+    // back to its bare prediction so it stays dark instead of lighting
+    // the signature.
+    for (band, note_indices) in band_notes.iter().enumerate() {
+        let meter_boxes = &band_time_signature_boxes[band];
+        if meter_boxes.is_empty() {
+            continue;
+        }
+        for &index in note_indices {
+            let Some(spot) = notes.get_mut(index).and_then(Option::as_mut) else {
+                continue;
+            };
+            if spot.pixels.is_empty() || !in_any_box(meter_boxes, spot.x, spot.y) {
+                continue;
+            }
+            let (px, py, space) = predictions[index].unwrap_or((spot.x, spot.y, 10.0));
+            spot.x = px;
+            spot.y = py;
+            spot.half_w = space * FALLBACK_HALF_WIDTH_SPACES;
+            spot.half_h = space * FALLBACK_HALF_HEIGHT_SPACES;
+            spot.pixels.clear();
+            spot.origin = NoteSpotOrigin::Prediction;
+        }
     }
 
     // Repeated playback occurrences share one printed notehead: the
@@ -6169,6 +6292,114 @@ mod tests {
         let key_x = band1_offset + 50.0 * sx;
         let key_y = cut1.y + (108.0 - 130.0) * sx;
         assert!(!dark_at(&cut, key_x, key_y), "the cut drops the accidental");
+    }
+
+    #[test]
+    fn stitching_drops_a_repeated_meter_after_a_courtesy_signature() {
+        // Band 0 ends with a courtesy 3/4 at the system break; band 1
+        // opens with the same 3/4. The strip keeps the courtesy and
+        // drops band 1's repeated meter, even when the snap-to-gap walk
+        // would otherwise back up onto the meter's left edge and print
+        // both signatures side by side.
+        let mut canvas = two_system_canvas();
+        // Band 0's trailing courtesy meter (page x 268..279).
+        for x in 268..=279 {
+            for y in 8..=21 {
+                canvas.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+            }
+            for y in 24..=37 {
+                canvas.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+            }
+        }
+        // Clef at page cols 24..36.
+        fill_ellipse(&mut canvas, 30.0, 270.0, 6.0, 16.0);
+        // Band 1 leading 3/4: two stacked digits, ink through col 54 so
+        // safe_gap_after stops on the glyph's own edge.
+        for x in 44..=54 {
+            for y in 251..=265 {
+                canvas.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+            }
+            for y in 273..=287 {
+                canvas.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+            }
+        }
+        fill_ellipse(&mut canvas, 106.0, 50.0, 6.0, 4.0);
+        fill_ellipse(&mut canvas, 106.0, 290.0, 6.0, 4.0);
+        let mut score = score_with_page(
+            canvas_page(canvas),
+            vec![meta(0, 0.0, 4.0, 0), meta(2, 1.381_82, 4.0, 0)],
+            4,
+        );
+        score.pages[0].glyphs = vec![
+            // Band 0 trailing courtesy meter on the top staff.
+            test_glyph(268.0, 7.0, 279.0, 22.0, '3'),
+            test_glyph(268.0, 23.0, 279.0, 38.0, '4'),
+            // Band 1 header: clef, repeated meter, first notehead.
+            test_glyph(21.0, 242.0, 40.0, 294.0, '&'),
+            test_glyph(44.0, 250.0, 54.0, 266.0, '3'),
+            test_glyph(44.0, 272.0, 54.0, 288.0, '4'),
+            test_glyph(100.0, 286.0, 113.0, 294.0, 'œ'),
+        ];
+        let strip = build_fixed(&score);
+        let cut1 = strip.notes[1].as_ref().expect("band 1 note placed");
+        assert_eq!(cut1.origin, NoteSpotOrigin::HeadInk);
+        let sx = scale_of(&strip, 106.0);
+        let band1_offset = 2.0 * MARGIN as f32 + 299.0 * sx;
+        // Crop starts after the repeated meter (page 54), so the head
+        // at page 106 sits 52 px in, not 62 (kept meter at page 44).
+        assert!(
+            (cut1.x - (band1_offset + 52.0 * sx)).abs() < 2.0,
+            "repeated meter dropped before the head: {}",
+            cut1.x
+        );
+        // The leading meter's ink (page col 49, clear of the staff
+        // lines) is gone from band 1: this strip point now holds white
+        // paper from past the glyph.
+        assert!(
+            !dark_at(&strip, band1_offset + 5.0 * sx, cut1.y - 35.0 * sx),
+            "band 1 does not print the repeated time signature"
+        );
+    }
+
+    #[test]
+    fn time_signature_digits_are_not_noteheads() {
+        // A mid-system meter's stacked digits are tall glyphs whose
+        // lobes pass the notehead shape gates. The vector glyph boxes
+        // mark them as meter ink, so they never enter the head list
+        // (and never become ghost highlights), while real noteheads
+        // beside them still detect.
+        let mut score = score_with_page(
+            staff_page_with_heads(&[(97.0, 35.0), (170.0, 35.0)]),
+            vec![],
+            2,
+        );
+        let control = build_fixed(&score);
+        assert!(
+            control
+                .heads
+                .iter()
+                .any(|head| (head.cx - 145.0).abs() < 3.0 && (head.cy - 35.0).abs() < 3.0),
+            "fixture's digit-lobe blob is detected as a head without the meter gate"
+        );
+        score.pages[0].glyphs = vec![
+            test_glyph(90.0, 10.0, 104.0, 25.0, '3'),
+            test_glyph(90.0, 26.0, 104.0, 41.0, '4'),
+        ];
+        let gated = build_fixed(&score);
+        assert!(
+            gated
+                .heads
+                .iter()
+                .all(|head| !((head.cx - 145.0).abs() < 3.0 && (head.cy - 35.0).abs() < 3.0)),
+            "time-signature digit ink must not be detected as a notehead"
+        );
+        assert!(
+            gated
+                .heads
+                .iter()
+                .any(|head| (head.cx - 218.0).abs() < 3.0 && (head.cy - 35.0).abs() < 3.0),
+            "a real notehead beside the meter still detects"
+        );
     }
 
     #[test]
