@@ -129,6 +129,10 @@ pub enum CoreReject {
     OffStaff,
     /// The head-scale ink window is markedly taller than wide.
     WindowTooTall,
+    /// The ink window is too sparse to be a filled notehead — a flag
+    /// crown or other curved stroke whose erosion core fits inside a
+    /// notehead-scale window but whose ink is mostly empty.
+    SparseWindow,
 }
 
 /// A filled-head erosion core that did not become a head, with the
@@ -721,6 +725,10 @@ pub(crate) fn detect_heads_with_rejects(
             reject(CoreReject::WindowTooTall);
             continue;
         }
+        if !filled_head_window_ok(&pixels) {
+            reject(CoreReject::SparseWindow);
+            continue;
+        }
         heads.push(Head {
             object_index: object_index as usize,
             pixels,
@@ -946,6 +954,37 @@ fn flanked_by_rising_stroke(
         }
     }
     false
+}
+
+/// Minimum ink fill of a filled-head window. A printed filled notehead
+/// covers roughly 0.6–0.8 of its own window; an eighth-note flag is a
+/// tapered curved stroke whose thick crown can survive head-scale
+/// erosion, yet its window is only ~0.25–0.35 ink. Hollow rings are
+/// judged by [`hollow_head_window_ok`] and never reach this gate. Also
+/// used after the uniform-measure warp (which can squeeze a window
+/// horizontally) before a detected head is allowed to light as a ghost
+/// or orphan.
+const FILLED_HEAD_MIN_FILL: f32 = 0.38;
+
+/// Whether a filled-head candidate's ink window is dense enough to be a
+/// notehead. See [`FILLED_HEAD_MIN_FILL`].
+pub(crate) fn filled_head_window_ok(pixels: &[(i32, i32)]) -> bool {
+    let Some((min_x, min_y)) = pixels
+        .iter()
+        .copied()
+        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+    else {
+        return false;
+    };
+    let Some((max_x, max_y)) = pixels
+        .iter()
+        .copied()
+        .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+    else {
+        return false;
+    };
+    let area = ((max_x - min_x + 1) as f32 * (max_y - min_y + 1) as f32).max(1.0);
+    pixels.len() as f32 / area >= FILLED_HEAD_MIN_FILL
 }
 
 /// The object's pixels within a head-scale window around a centre —
@@ -2067,5 +2106,59 @@ mod tests {
                 && hollows.iter().any(|h| (h.cy - 31.0).abs() < 2.0),
             "one head on each stacked pitch row: {hollows:?}"
         );
+    }
+
+    #[test]
+    fn eighth_note_flag_window_is_not_a_filled_head() {
+        // The report's eighth-note flag window: a solid crown tapering
+        // into a curved tail (strip pixels, 22×23, fill 0.267). Its
+        // erosion core can pass the head-scale gates, but the window is
+        // too sparse to be a filled notehead.
+        let rows = [
+            "###########...........",
+            "############..........",
+            "#############.........",
+            ".#############........",
+            ".#...#########........",
+            ".#......#######.......",
+            ".#........######......",
+            ".#.........#####......",
+            ".#..........#####.....",
+            ".#...........####.....",
+            ".#............####....",
+            ".#.............###....",
+            ".#.............####...",
+            ".#..............###...",
+            ".#...............##...",
+            ".#...............###..",
+            ".#.................#..",
+            ".#.................#..",
+            ".#.................##.",
+            ".#.................##.",
+            ".#.................##.",
+            ".#..................##",
+            ".#..................##",
+        ];
+        let mut flag = Vec::new();
+        for (y, row) in rows.iter().enumerate() {
+            for (x, cell) in row.chars().enumerate() {
+                if cell == '#' {
+                    flag.push((x as i32, y as i32));
+                }
+            }
+        }
+        assert!(!filled_head_window_ok(&flag), "a flag is not a filled head");
+
+        let mut head = Vec::new();
+        for y in 0..18 {
+            for x in 0..26 {
+                let dx = (x as f32 - 12.5) / 12.0;
+                let dy = (y as f32 - 8.5) / 8.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    head.push((x, y));
+                }
+            }
+        }
+        assert!(filled_head_window_ok(&head), "a solid head passes");
     }
 }

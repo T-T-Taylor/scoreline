@@ -624,7 +624,7 @@ impl SheetLayer {
         let orphans: Vec<usize> = heads
             .iter()
             .enumerate()
-            .filter(|(_, head)| !head.matched)
+            .filter(|(_, head)| !head.matched && head_can_light(head))
             .map(|(index, _)| index)
             .collect();
         if orphans.is_empty() {
@@ -761,7 +761,7 @@ impl SheetLayer {
         let mut used: Vec<f64> = highlights.iter().map(|h| h.audio_start).collect();
         let mut candidates: Vec<(usize, f32, f32)> = Vec::new();
         for (head_index, head) in strip.heads.iter().enumerate() {
-            if head.matched {
+            if head.matched || !head_can_light(head) {
                 continue;
             }
             let Some(box_index) = strip
@@ -1317,6 +1317,17 @@ impl SheetLayer {
             }
         }
     }
+}
+
+/// Whether a detected head's ink is notehead-shaped enough to light as
+/// a ghost or orphan. Filled heads are gated on window fill: an
+/// eighth-note flag's crown survives erosion, and the uniform-measure
+/// warp can squeeze its window into a notehead-sized box, but its
+/// sparse curved ink is not a head. Hollow heads were already vetted
+/// by `hollow_head_window_ok` and always pass here.
+fn head_can_light(head: &crate::ink::Head) -> bool {
+    head.kind != crate::ink::HeadKind::Filled
+        || crate::ink::filled_head_window_ok(&head.pixels)
 }
 
 /// Merges highlights that light the same printed ink.
@@ -2726,5 +2737,117 @@ mod tests {
                 .all(|px| px[0] == 7 && px[1] == 7 && px[2] == 7),
             "below the band, the video is untouched"
         );
+    }
+
+    #[test]
+    fn a_flag_shaped_head_stays_dark_as_a_ghost() {
+        // The report's 120.04 s defect: an eighth-note flag's crown
+        // passed head detection; the uniform-measure warp squeezed its
+        // window into a notehead-sized box, and ghost adoption lit the
+        // flag on an unclaimed attack. The sparse window gate keeps it
+        // dark while a solid ghost head still lights.
+        let flag_pixels: Vec<(i32, i32)> = {
+            let rows = [
+                "###########...........",
+                "############..........",
+                "#############.........",
+                ".#############........",
+                ".#...#########........",
+                ".#......#######.......",
+                ".#........######......",
+                ".#.........#####......",
+                ".#..........#####.....",
+                ".#...........####.....",
+                ".#............####....",
+                ".#.............###....",
+                ".#.............####...",
+                ".#..............###...",
+                ".#...............##...",
+                ".#...............###..",
+                ".#.................#..",
+                ".#.................#..",
+                ".#.................##.",
+                ".#.................##.",
+                ".#.................##.",
+                ".#..................##",
+                ".#..................##",
+            ];
+            let mut pixels = Vec::new();
+            for (y, row) in rows.iter().enumerate() {
+                for (x, cell) in row.chars().enumerate() {
+                    if cell == '#' {
+                        pixels.push((x as i32, y as i32));
+                    }
+                }
+            }
+            pixels
+        };
+        let solid_pixels: Vec<(i32, i32)> = (0..10)
+            .flat_map(|y| (0..12).map(move |x| (x, y)))
+            .collect();
+        let head = |pixels: Vec<(i32, i32)>, cx: f32, cy: f32, matched: bool| crate::ink::Head {
+            object_index: 0,
+            pixels,
+            cx,
+            cy,
+            kind: crate::ink::HeadKind::Filled,
+            matched,
+        };
+        let timeline =
+            AlignedTimeline::new(vec![aligned(0.0, 0), aligned(4.0, 0)], 10.0, 44_100, vec![])
+                .with_score_map((0..=10).map(|f| f as f64).collect(), 1.0);
+        let strip = SheetStrip {
+            rgba: Vec::new(),
+            width: 400,
+            height: 60,
+            measures: vec![crate::strip::MeasureBox {
+                measure: 0,
+                x0: 0.0,
+                x1: 400.0,
+                score_start: 0.0,
+                score_end: 4.0,
+                band: 0,
+            }],
+            measure_runs: vec![crate::strip::MeasureRun {
+                measure: 0,
+                system: 0,
+                x0: 0.0,
+                x1: 400.0,
+            }],
+            notes: vec![None],
+            skipped_notes: 0,
+            ink_snapped: 0,
+            inkless_notes: 0,
+            heads_matched: 0,
+            chord_completed: 0,
+            self_proved: 0,
+            rescued: 0,
+            unmatched_heads: 1,
+            rejected_cores: Vec::new(),
+            objects: Vec::new(),
+            heads: vec![
+                head(solid_pixels, 150.0, 50.0, false),
+                head(flag_pixels, 250.0, 50.0, false),
+            ],
+            staff_rows: vec![vec![
+                40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0,
+            ]],
+            note_space: vec![Some(10.0)],
+            sliced_bands: Vec::new(),
+            band_headers: Vec::new(),
+        };
+        let scroll = ScrollMap::build_with_anchors(&strip.measures, &timeline, &[]);
+        let mut highlights: Vec<Highlight> = Vec::new();
+        let mut max_window = 0.0;
+        SheetLayer::adopt_untimed_ghost_heads(
+            &mut highlights,
+            &strip,
+            &[],
+            &scroll,
+            &[0.0, 2.0, 4.0],
+            &mut max_window,
+        );
+        assert_eq!(highlights.len(), 1, "only the solid head lights: {highlights:?}");
+        assert_eq!(highlights[0].spot.x, 150.0, "the flag stays dark");
     }
 }

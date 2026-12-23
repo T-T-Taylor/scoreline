@@ -522,6 +522,10 @@ path assumptions).
   effect tint with a soft halo on the paper — coverage-driven so
   anti-aliased noteheads keep their shape. Highlights key on the exact
   identity triple `(score_start, pitch, track)` the alignment preserves.
+  Filled head detection and ghost/orphan adoption also require a
+  notehead-dense ink window, so an eighth-note flag's crown (which can
+  survive head-scale erosion, especially after measure-warp squeezing)
+  is never recolored as if it were a notehead.
 * **Sheet geometry reconciles two sources of truth:** detection boxes
   are geometry ground truth, oemer's measures are time ground truth;
   each page's boxes are distributed across its measures proportionally

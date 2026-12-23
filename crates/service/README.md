@@ -375,7 +375,7 @@ that excerpt, a strip cropped to the excerpt's measures (restoring the
 original printed clef/key/time header in front of an excerpt that opens away
 from the score's first measure), a `score_time_offset`
 in the timeline, and `excerpt: { score_start, score_end, notes }` in the
-bundle (schema version 42+; current bundle version 46). A recording that
+bundle (schema version 42+; current bundle version 47). A recording that
 matches neither the whole score nor any excerpt is rejected exactly as
 before; passing full bundles keep their old shape with `excerpt` absent.
 
