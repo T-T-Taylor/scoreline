@@ -660,6 +660,242 @@ textarea {
   position: absolute;
   inset: 0;
   pointer-events: none;
+  z-index: 2;
+}
+
+/* Platform safe-zone preview. Sits above the video/canvas but below the
+   editable band/crop handles, and is clipped to the actual export crop. */
+.platform-overlay {
+  position: absolute;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 1;
+  container-type: size;
+  box-sizing: border-box;
+  color: #fff;
+  font-family: system-ui, -apple-system, "Segoe UI", Arial, sans-serif;
+  line-height: 1.2;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+}
+
+.platform-overlay * {
+  box-sizing: border-box;
+}
+
+.platform-safe-zone {
+  position: absolute;
+  border: 1.5px dashed rgba(93, 211, 158, 0.92);
+  border-radius: 2px;
+  box-shadow:
+    0 0 0 9999px rgba(7, 8, 10, 0.34),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.35);
+}
+
+.platform-safe-zone.reel {
+  left: 4%;
+  right: 17%;
+  top: 13%;
+  bottom: 27%;
+}
+
+.platform-safe-zone.feed {
+  left: 5%;
+  right: 5%;
+  top: 11%;
+  bottom: 31%;
+}
+
+.platform-safe-label {
+  position: absolute;
+  top: 0.3rem;
+  left: 0.3rem;
+  padding: 0.08rem 0.35rem;
+  border-radius: 999px;
+  background: rgba(11, 20, 16, 0.72);
+  color: var(--accent-mint);
+  font-size: clamp(6px, 1.9cqw, 9px);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  text-shadow: none;
+}
+
+.platform-chrome {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: clamp(7px, 2.5cqw, 12px);
+  font-weight: 600;
+}
+
+.platform-top {
+  top: 0;
+  padding: 3cqh 3.6cqw 2.2cqh;
+  background: linear-gradient(to bottom, rgba(0, 0, 0, 0.62), rgba(0, 0, 0, 0));
+}
+
+.platform-title {
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+
+.platform-top-note {
+  opacity: 0.9;
+  font-size: 0.85em;
+  font-weight: 700;
+}
+
+.platform-spacer {
+  flex: 1;
+}
+
+.platform-avatar {
+  display: inline-block;
+  flex: none;
+  width: clamp(14px, 7cqw, 24px);
+  height: clamp(14px, 7cqw, 24px);
+  border-radius: 50%;
+  background: linear-gradient(135deg, #41d1a7, #3b82f6);
+  border: 1.5px solid rgba(255, 255, 255, 0.88);
+}
+
+.platform-avatar.small {
+  width: clamp(11px, 5.2cqw, 18px);
+  height: clamp(11px, 5.2cqw, 18px);
+}
+
+.platform-page {
+  display: flex;
+  flex-direction: column;
+  gap: 0.05rem;
+  min-width: 0;
+  line-height: 1.12;
+}
+
+.platform-page strong {
+  font-size: 1em;
+  font-weight: 700;
+}
+
+.platform-page span {
+  font-size: 0.8em;
+  font-weight: 500;
+  opacity: 0.82;
+}
+
+.platform-more {
+  font-size: 1.15em;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+}
+
+.platform-rail {
+  position: absolute;
+  right: 2.4%;
+  bottom: 27%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2.7cqh;
+  font-size: clamp(6px, 1.8cqw, 9px);
+  font-weight: 600;
+}
+
+.platform-action {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.12rem;
+}
+
+.platform-action svg,
+.platform-feed-actions svg {
+  display: block;
+  width: clamp(12px, 6.4cqw, 22px);
+  height: auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.7));
+}
+
+.platform-bottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1.1cqh;
+  padding: 6cqh 18% 3.8cqh 4%;
+  font-size: clamp(7px, 2.2cqw, 11px);
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.86), rgba(0, 0, 0, 0.46) 55%, transparent);
+}
+
+.platform-user {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-weight: 700;
+}
+
+.platform-caption {
+  overflow: hidden;
+  opacity: 0.92;
+  font-size: clamp(6.5px, 2cqw, 10px);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.platform-audio {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  opacity: 0.88;
+  font-size: clamp(6px, 1.8cqw, 9px);
+}
+
+.platform-overlay.feed .platform-top {
+  padding-top: 2.4cqh;
+  gap: 0.45rem;
+}
+
+.platform-overlay.feed .platform-bottom {
+  gap: 0.9cqh;
+  padding: 5cqh 5% 3.2cqh;
+}
+
+.platform-feed-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+}
+
+.platform-overlay.feed .platform-feed-actions svg {
+  width: clamp(12px, 4.6cqw, 20px);
+}
+
+.platform-cta-row {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.platform-cta {
+  display: inline-block;
+  padding: 0.3rem 0.7rem;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.94);
+  color: #111;
+  font-size: clamp(6.5px, 2cqw, 10px);
+  font-weight: 700;
+  text-shadow: none;
 }
 
 .band-box {
@@ -2097,6 +2333,73 @@ textarea {
   padding: 0.75rem 1rem 0.8rem;
   background: radial-gradient(1200px 600px at 50% 0%, #171b21 0%, var(--stage) 60%);
   overflow: hidden;
+}
+
+.platform-preview-bar {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.55rem;
+  min-width: 0;
+}
+
+.platform-preview-label {
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.platform-preview-modes {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--panel-edge);
+  border-radius: 999px;
+  background: var(--panel);
+}
+
+.platform-preview-modes button {
+  padding: 0.24rem 0.62rem;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.platform-preview-modes button:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text);
+}
+
+.platform-preview-modes button.active {
+  background: color-mix(in srgb, var(--accent-mint) 16%, transparent);
+  color: var(--accent-mint);
+}
+
+.platform-preview-note {
+  color: var(--muted);
+  font-size: 0.68rem;
+}
+
+.platform-mismatch {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  color: #ecc560;
+  font-size: 0.68rem;
+  font-weight: 600;
+}
+
+.platform-mismatch .ghost.tiny {
+  color: #ecc560;
+  border-color: rgba(236, 197, 96, 0.45);
 }
 
 .stage-viewport {

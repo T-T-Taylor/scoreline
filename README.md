@@ -184,7 +184,13 @@ the whole score nor an excerpt is still rejected. The cropped excerpt keeps the
 original printed clef/key/time header in front of its first visible measure,
 and system-start header cuts never slice lyrics or a first note's accidental.
 In the live preview, **Space** toggles play/pause and **← / →** skip 5 seconds
-(the transport also has −5 s / +5 s buttons).
+(the transport also has −5 s / +5 s buttons). The **Preview as** toggle above
+the stage overlays approximate **Reels / Shorts** (9:16) or **Facebook /
+Instagram feed ad** (4:5) platform UI and safe zones on the current export
+crop, showing what the app covers or dims and what falls outside the crop;
+if the export frame doesn't match the platform shape it offers a one-click
+switch to 9:16 or 4:5. This overlay is a guidance aid only — it does not
+change the exported video.
 
 ## Trying rendering
 

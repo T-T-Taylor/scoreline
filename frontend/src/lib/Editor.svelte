@@ -60,6 +60,14 @@
   type BandHandle = "nw" | "ne" | "sw" | "se" | "n" | "e" | "s" | "w";
   type CropHandle = "nw" | "ne" | "sw" | "se";
   type OutputPreset = "original" | "16:9" | "9:16" | "1:1" | "4:5" | "custom";
+  type PlatformPreview = "none" | "reel" | "feed";
+  interface PlatformTarget {
+    kind: "reel" | "feed";
+    label: string;
+    short: string;
+    preset: OutputPreset;
+    aspect: number;
+  }
   interface Band {
     x: number;
     y: number;
@@ -247,6 +255,7 @@
     band = defaultBand();
     opacity = DEFAULT_BAND_OPACITY;
     outputPreset = "original";
+    platformPreview = "none";
     customWidth = 1920;
     customHeight = 1080;
     crop = { x: 0, y: 0, width: 1, height: 1 };
@@ -333,6 +342,13 @@
       OUTPUT_PRESETS.some((item) => item.value === saved.outputPreset)
     ) {
       outputPreset = saved.outputPreset as OutputPreset;
+    }
+    if (
+      saved.platformPreview === "none" ||
+      saved.platformPreview === "reel" ||
+      saved.platformPreview === "feed"
+    ) {
+      platformPreview = saved.platformPreview;
     }
     if (typeof saved.customWidth === "number" && Number.isFinite(saved.customWidth)) {
       customWidth = evenDim(saved.customWidth);
@@ -421,6 +437,7 @@
   let band = $state<Band>(defaultBand());
   let opacity = $state(DEFAULT_BAND_OPACITY);
   let outputPreset = $state<OutputPreset>("original");
+  let platformPreview = $state<PlatformPreview>("none");
   let customWidth = $state(1920);
   let customHeight = $state(1080);
   let crop = $state<Band>({ x: 0, y: 0, width: 1, height: 1 });
@@ -533,6 +550,7 @@
       band: { x: band.x, y: band.y, width: band.width, height: band.height },
       opacity,
       outputPreset,
+      platformPreview,
       customWidth,
       customHeight,
       crop: { x: crop.x, y: crop.y, width: crop.width, height: crop.height },
@@ -580,6 +598,40 @@
   const cropOverlayView = $derived(
     cropActive ? cropView : { x: 0, y: 0, width: 1, height: 1 },
   );
+  const platformTarget = $derived.by((): PlatformTarget | null => {
+    if (platformPreview === "reel") {
+      return {
+        kind: "reel",
+        label: "Reels / Shorts",
+        short: "9:16",
+        preset: "9:16",
+        aspect: 9 / 16,
+      };
+    }
+    if (platformPreview === "feed") {
+      return {
+        kind: "feed",
+        label: "Facebook / Instagram feed ads",
+        short: "4:5",
+        preset: "4:5",
+        aspect: 4 / 5,
+      };
+    }
+    return null;
+  });
+  function aspectCloseTo(a: number, b: number): boolean {
+    return Math.abs(a - b) <= Math.max(0.015, b * 0.02);
+  }
+  const platformAspectCompatible = $derived.by(() => {
+    const target = platformTarget;
+    if (!target) return true;
+    if (target.kind === "reel") return aspectCloseTo(outputAspect, target.aspect);
+    return aspectCloseTo(outputAspect, 4 / 5) || aspectCloseTo(outputAspect, 1);
+  });
+  const platformOverlayStyle = $derived.by(() => {
+    const view = cropOverlayView;
+    return `left:${view.x * 100}%; top:${view.y * 100}%; width:${view.width * 100}%; height:${view.height * 100}%;`;
+  });
   const bandOverlayStyle = $derived.by(() => {
     const view = cropOverlayView;
     const b = bandView;
@@ -1222,6 +1274,12 @@
 
   function selectOutputPreset(event: Event) {
     outputPreset = (event.currentTarget as HTMLSelectElement).value as OutputPreset;
+  }
+
+  function usePlatformFrame() {
+    const target = platformTarget;
+    if (!target) return;
+    outputPreset = target.preset;
   }
 
   function commitCustomSize(field: "width" | "height", event: Event) {
@@ -4854,11 +4912,57 @@
         </button>
       </div>
     {:else}
+      <div class="platform-preview-bar" aria-label="Preview display mode">
+        <span class="platform-preview-label">Preview as</span>
+        <div class="platform-preview-modes" role="group" aria-label="Platform preview">
+          <button
+            type="button"
+            class:active={platformPreview === "none"}
+            aria-pressed={platformPreview === "none"}
+            onclick={() => (platformPreview = "none")}
+            title="Normal editing view with the export crop frame"
+          >
+            Edit view
+          </button>
+          <button
+            type="button"
+            class:active={platformPreview === "reel"}
+            aria-pressed={platformPreview === "reel"}
+            onclick={() => (platformPreview = "reel")}
+            title="Preview as a vertical Reel / Short / TikTok with platform UI and safe zones"
+          >
+            Reels / Shorts
+          </button>
+          <button
+            type="button"
+            class:active={platformPreview === "feed"}
+            aria-pressed={platformPreview === "feed"}
+            onclick={() => (platformPreview = "feed")}
+            title="Preview as a Facebook / Instagram feed ad with platform UI and safe zones"
+          >
+            FB / IG ad
+          </button>
+        </div>
+        {#if platformPreview !== "none"}
+          <span class="platform-preview-note">
+            Approximate platform UI · shaded = covered by platform UI · dark outside crop = cut off
+          </span>
+          {#if !platformAspectCompatible && platformTarget}
+            <span class="platform-mismatch" role="status">
+              {platformTarget.label} use {platformTarget.short}.
+              <button type="button" class="ghost tiny" onclick={usePlatformFrame}>
+                Use {platformTarget.short} frame
+              </button>
+            </span>
+          {/if}
+        {/if}
+      </div>
       <div class="stage-viewport">
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
         class="stage-frame"
         class:background-active={Boolean(backgroundAsset)}
+        class:platform-preview-active={platformPreview !== "none"}
         bind:this={frameEl}
         style={`--aspect: ${videoAspect}; aspect-ratio: ${videoAspect};`}
         onpointerdown={deselectTimeoutMessage}
@@ -4906,6 +5010,73 @@
           {/key}
         {/if}
         <canvas bind:this={canvasEl} class="stage-canvas"></canvas>
+        {#if bundle && platformPreview !== "none"}
+          <div
+            class={`platform-overlay ${platformPreview}`}
+            style={platformOverlayStyle}
+            aria-hidden="true"
+          >
+            {#if platformPreview === "reel"}
+              <div class="platform-safe-zone reel">
+                <span class="platform-safe-label">Safe area</span>
+              </div>
+              <div class="platform-chrome platform-top">
+                <span class="platform-title">Reels · Shorts</span>
+                <span class="platform-spacer"></span>
+                <span class="platform-top-note">TikTok</span>
+              </div>
+              <div class="platform-rail">
+                <span class="platform-action">
+                  <svg viewBox="0 0 24 24"><path d="M12 21s-7.5-4.7-9.7-9.1C.7 8.5 2.6 5 6.2 5c2 0 3.4 1.1 4.3 2.3C11.4 6.1 12.8 5 14.8 5c3.6 0 5.5 3.5 3.9 6.9C19.5 16.3 12 21 12 21Z" /></svg>
+                  <span>1.2k</span>
+                </span>
+                <span class="platform-action">
+                  <svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4V5Z" /></svg>
+                  <span>84</span>
+                </span>
+                <span class="platform-action">
+                  <svg viewBox="0 0 24 24"><path d="M4 12 20 4l-6 16-2.6-6.4L4 12Z" /></svg>
+                  <span>Share</span>
+                </span>
+                <span class="platform-action">
+                  <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4" /><circle cx="12" cy="12" r="1.4" /><circle cx="19" cy="12" r="1.4" /></svg>
+                </span>
+              </div>
+              <div class="platform-bottom">
+                <div class="platform-user">
+                  <span class="platform-avatar small"></span>
+                  <span>@yourstudio</span>
+                </div>
+                <div class="platform-caption">Your caption &amp; hashtags</div>
+                <div class="platform-audio">♫ Original audio</div>
+              </div>
+            {:else}
+              <div class="platform-safe-zone feed">
+                <span class="platform-safe-label">Safe area</span>
+              </div>
+              <div class="platform-chrome platform-top">
+                <span class="platform-avatar small"></span>
+                <span class="platform-page">
+                  <strong>Your page</strong>
+                  <span>Sponsored · Ad</span>
+                </span>
+                <span class="platform-spacer"></span>
+                <span class="platform-more">···</span>
+              </div>
+              <div class="platform-bottom platform-feed-bottom">
+                <div class="platform-feed-actions">
+                  <svg viewBox="0 0 24 24"><path d="M12 21s-7.5-4.7-9.7-9.1C.7 8.5 2.6 5 6.2 5c2 0 3.4 1.1 4.3 2.3C11.4 6.1 12.8 5 14.8 5c3.6 0 5.5 3.5 3.9 6.9C19.5 16.3 12 21 12 21Z" /></svg>
+                  <svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4V5Z" /></svg>
+                  <svg viewBox="0 0 24 24"><path d="M4 12 20 4l-6 16-2.6-6.4L4 12Z" /></svg>
+                </div>
+                <div class="platform-caption">Your ad caption and link preview</div>
+                <div class="platform-cta-row">
+                  <span class="platform-cta">Learn more</span>
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/if}
         {#if style === "sheet" && bundle}
           <div class="band-overlay">
             <!-- svelte-ignore a11y_no_static_element_interactions -->
