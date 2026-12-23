@@ -25,6 +25,7 @@
 //! in time: page *n*'s notes start after page *n−1*'s last note ends. Each
 //! page keeps its own tempo map.
 
+mod meter;
 pub mod musicxml;
 pub mod omr;
 pub mod pdf;
@@ -519,7 +520,20 @@ fn transcribe_with_scratch(
                         message: format!("can't read oemer output {}: {error}", xml_path.display()),
                     }
                 })?;
-                let written = musicxml::parse_musicxml_written(&xml)?;
+                let mut written = musicxml::parse_musicxml_written(&xml)?;
+                // Born-digital PDFs carry their printed time signatures
+                // in the text layer. When the OCR'd MusicXML misread one
+                // (a printed 9/8 becoming 6/8), correct it before the
+                // timing repairs bound the page by the wrong bar length.
+                if let Some(page_glyphs) = glyphs.get(page).filter(|page| !page.is_empty()) {
+                    let bands = staffs::staff_system_bands(image_path, written.staves.max(1));
+                    let printed = meter::printed_meters(page_glyphs, &bands);
+                    if printed.iter().any(|meters| !meters.is_empty()) {
+                        written = musicxml::parse_musicxml_written_with_printed_meters(
+                            &xml, &printed,
+                        )?;
+                    }
+                }
                 staves_per_system = staves_per_system.max(written.staves);
                 Some(written)
             }

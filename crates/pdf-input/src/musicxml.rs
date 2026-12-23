@@ -339,6 +339,10 @@ struct RawMeasure {
     /// the page declared one for this measure. `None` falls back to the
     /// page's majority walked length.
     time_q: Option<f64>,
+    /// True when the PDF's printed time signature corrected a misread
+    /// MusicXML `<time>` for this measure. The printed columns are then
+    /// the stronger timing witness, even for a collided final column.
+    meter_corrected: bool,
 }
 
 /// The repeat structure one written measure carries, read from its
@@ -473,6 +477,19 @@ fn read_clefs(attributes: Node<'_, '_>, walk: &mut PartWalk) {
 /// performance PDFs. Later parts still get notes and tracks; their
 /// metas keep the part's own measure indexes.
 fn parse_raw_page(xml: &str) -> Result<RawPage, MusicXmlError> {
+    parse_raw_page_with_printed_meters(xml, &[])
+}
+
+/// Parses one page, optionally overriding misread `<time>` declarations
+/// with the printed meters read from the PDF (`printed_meters_by_system`,
+/// top-to-bottom systems, each list left-to-right). A system is only
+/// paired when it has exactly as many MusicXML `<time>` declarations as
+/// printed meter changes, so a courtesy meter at a system break can never
+/// shift the pairing.
+fn parse_raw_page_with_printed_meters(
+    xml: &str,
+    printed_meters_by_system: &[Vec<f64>],
+) -> Result<RawPage, MusicXmlError> {
     // oemer (and MusicXML generally) emits a `<!DOCTYPE …>` declaration;
     // roxmltree rejects DTDs unless explicitly allowed. Allowing it is
     // safe here: roxmltree never fetches external entities, it just
@@ -502,6 +519,58 @@ fn parse_raw_page(xml: &str) -> Result<RawPage, MusicXmlError> {
         .collect();
     if parts.is_empty() {
         return Err(MusicXmlError::NoParts);
+    }
+
+    // Pair each system's printed meters with the measures whose
+    // MusicXML `<time>` the transcriber read there. The counts must
+    // match: a courtesy meter at a system break prints without an XML
+    // `<time>` in that system, and guessing around it is worse than
+    // leaving the transcript alone.
+    let mut meter_overrides: Vec<Option<(f64, bool)>> = vec![
+        None;
+        parts[0]
+            .children()
+            .filter(|node| node.tag_name().name() == "measure")
+            .count()
+    ];
+    if !printed_meters_by_system.is_empty() {
+        let mut system = 0_usize;
+        let mut by_system: Vec<Vec<(usize, f64)>> = vec![Vec::new()];
+        for (measure_index, measure) in parts[0]
+            .children()
+            .filter(|node| node.tag_name().name() == "measure")
+            .enumerate()
+        {
+            let new_system = measure.children().any(|child| {
+                child.tag_name().name() == "print" && child.attribute("new-system") == Some("yes")
+            });
+            if new_system && measure_index > 0 {
+                system += 1;
+                by_system.push(Vec::new());
+            }
+            let declared_time_q = measure
+                .children()
+                .filter(|child| child.tag_name().name() == "attributes")
+                .flat_map(|attributes| attributes.children())
+                .filter(|child| child.tag_name().name() == "time")
+                .find_map(time_signature_quarters);
+            if let Some(bar_q) = declared_time_q {
+                by_system[system].push((measure_index, bar_q));
+            }
+        }
+        for (system, xml_measures) in by_system.iter().enumerate() {
+            let Some(printed) = printed_meters_by_system.get(system) else {
+                continue;
+            };
+            if printed.is_empty() || printed.len() != xml_measures.len() {
+                continue;
+            }
+            for (&(measure_index, declared_q), &printed_q) in xml_measures.iter().zip(printed) {
+                if let Some(slot) = meter_overrides.get_mut(measure_index) {
+                    *slot = Some((printed_q, (printed_q - declared_q).abs() > 1e-6));
+                }
+            }
+        }
     }
 
     let mut tempos: Vec<TempoChange> = Vec::new();
@@ -538,10 +607,19 @@ fn parse_raw_page(xml: &str) -> Result<RawPage, MusicXmlError> {
             time_q: None,
         };
 
-        for measure in part
+        for (measure_index, measure) in part
             .children()
             .filter(|node| node.tag_name().name() == "measure")
+            .enumerate()
         {
+            let meter_override = if part_index == 0 {
+                meter_overrides.get(measure_index).copied().flatten()
+            } else {
+                None
+            };
+            if let Some((bar_q, _)) = meter_override {
+                walk.time_q = Some(bar_q);
+            }
             // A measure's repeat marks: the ending region it inherits
             // (a volta bracket spans measures) plus what its own
             // barlines declare.
@@ -573,12 +651,14 @@ fn parse_raw_page(xml: &str) -> Result<RawPage, MusicXmlError> {
                         if part_index == 0 {
                             read_clefs(element, &mut walk);
                         }
-                        for time in element
-                            .children()
-                            .filter(|child| child.tag_name().name() == "time")
-                        {
-                            if let Some(quarters) = time_signature_quarters(time) {
-                                walk.time_q = Some(quarters);
+                        if meter_override.is_none() {
+                            for time in element
+                                .children()
+                                .filter(|child| child.tag_name().name() == "time")
+                            {
+                                if let Some(quarters) = time_signature_quarters(time) {
+                                    walk.time_q = Some(quarters);
+                                }
                             }
                         }
                     }
@@ -710,6 +790,7 @@ fn parse_raw_page(xml: &str) -> Result<RawPage, MusicXmlError> {
                     end_q: walk.measure_max_q,
                     length_q,
                     time_q: walk.time_q,
+                    meter_corrected: meter_override.is_some_and(|(_, corrected)| corrected),
                 });
             }
             walked_measures.push(WalkedMeasure {
@@ -925,6 +1006,17 @@ fn expand_written_page_with(written: &WrittenPage, played: &[usize]) -> ParsedSc
 /// One page's written parse before repeat expansion (pipeline internal).
 pub(crate) fn parse_musicxml_written(xml: &str) -> Result<WrittenPage, MusicXmlError> {
     Ok(written_page_from_raw(parse_raw_page(xml)?))
+}
+
+/// Like [`parse_musicxml_written`], with PDF-printed meter overrides.
+pub(crate) fn parse_musicxml_written_with_printed_meters(
+    xml: &str,
+    printed_meters_by_system: &[Vec<f64>],
+) -> Result<WrittenPage, MusicXmlError> {
+    Ok(written_page_from_raw(parse_raw_page_with_printed_meters(
+        xml,
+        printed_meters_by_system,
+    )?))
 }
 
 /// Expands one written page's own repeats (the single-page contract).
@@ -1281,6 +1373,7 @@ fn repair_timing(
                 end_q: bar_end.max(bar_start),
                 length_q: ((bar_end - bar_start).max(0.0)) as f32,
                 time_q: entry.time_q,
+                meter_corrected: entry.meter_corrected,
             });
             if std::env::var_os("SCORELINE_REPAIR_DEBUG").is_some() {
                 eprintln!(
@@ -1420,7 +1513,12 @@ fn repair_column_order(
                 let has_later = columns[ci + 1..]
                     .iter()
                     .any(|&(_, later_start)| later_start > start_q + 1e-6);
-                if !has_later {
+                // Normally a collided final column is a legitimate
+                // side-by-side engraving offset. When the PDF's printed
+                // meter corrected a misread `<time>`, though, the bar
+                // length itself is proven and a final column left on
+                // the wrong beat is the same collapsed-onset defect.
+                if !has_later && !raw_measures[index].meter_corrected {
                     continue;
                 }
                 if threshold.is_none_or(|(best_x, _)| min_x < best_x) {
@@ -2711,6 +2809,54 @@ mod tests {
         assert_eq!(a5.start_time, 7.0, "side-by-side voice stays on beat 3");
         let d5 = parsed.notes.iter().find(|n| n.pitch == 74).expect("closing D5");
         assert_eq!(d5.start_time, 7.5);
+    }
+
+    #[test]
+    fn printed_meter_corrects_a_misread_meter_and_its_collapsed_final_column() {
+        // The Morning Has Broken shape: four healthy 3/4 bars, then a
+        // bar the transcriber read as 6/8 whose printed meter is 9/8.
+        // Voice 2's chord shares voice 1's walked onset but prints a
+        // beat later (x 186 vs x 116). The PDF's printed meter proves
+        // the bar is 4.5 quarters, so the collided final column (and the
+        // following bar) must move right by the missing dotted quarter.
+        let healthy = positioned_note("C", 5, 12, 10.0, "");
+        let mut bad = String::from(
+            "<attributes><time><beats>6</beats><beat-type>8</beat-type></time></attributes>\
+             <note default-x=\"45\"><rest/><duration>6</duration></note>",
+        );
+        bad.push_str(&positioned_note("G", 4, 6, 116.0, ""));
+        bad.push_str(&positioned_note("C", 5, 6, 116.0, "<chord/>"));
+        bad.push_str(
+            "<backup><duration>12</duration></backup><forward><duration>6</duration></forward>",
+        );
+        bad.push_str(&positioned_note("C", 5, 6, 186.0, ""));
+        bad.push_str(&positioned_note("G", 5, 6, 186.0, "<chord/>"));
+        let first = format!(
+            "<attributes><divisions>4</divisions><time><beats>3</beats><beat-type>4</beat-type></time></attributes>{healthy}"
+        );
+        let closing = positioned_note("D", 5, 12, 14.0, "");
+        let xml = score(&[
+            ("1", first.as_str()),
+            ("2", healthy.as_str()),
+            ("3", healthy.as_str()),
+            ("4", healthy.as_str()),
+            ("5", bad.as_str()),
+            ("6", closing.as_str()),
+        ]);
+        let written =
+            parse_musicxml_written_with_printed_meters(&xml, &[vec![3.0, 4.5]]).expect("parses");
+        assert_eq!(written.measures.len(), 6);
+        assert_eq!(written.measures[4].start_time, 6.0);
+        assert_eq!(written.measures[4].length_q, 4.5);
+        assert_eq!(written.measures[4].duration, 2.25);
+        assert_eq!(written.measures[5].start_time, 8.25);
+        let g4 = written.notes.iter().find(|n| n.pitch == 67).expect("G4");
+        assert_eq!(g4.start_time, 6.75, "beat 2 stays on its printed column");
+        let g5 = written.notes.iter().find(|n| n.pitch == 79).expect("G5");
+        assert_eq!(g5.start_time, 7.5, "final chord moves to beat 3");
+        assert_eq!(g5.end_time, 8.25);
+        let closing = written.notes.iter().find(|n| n.pitch == 74).expect("D5");
+        assert_eq!(closing.start_time, 8.25, "later bars shift with the clock");
     }
 
     #[test]

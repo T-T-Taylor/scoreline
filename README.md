@@ -566,7 +566,11 @@ path assumptions).
   is present (carried until the next meter change), falling back to the
   page's majority walked length only where no meter is declared — a page
   that opens in 4/4 and later changes to 3/4 keeps its opening bars at
-  four quarters instead of compressing them onto the later meter.
+  four quarters instead of compressing them onto the later meter. On
+  born-digital PDFs the printed time-signature digits are read from the
+  PDF text layer and correct a misread `<time>` before that repair runs
+  (a printed 9/8 read as 6/8 would otherwise compress the bar and put the
+  final printed chord on the wrong beat, lighting it early).
 * **Video seeking is keyframe-granular:** decode resumes from the keyframe
   at-or-before the requested time and frames earlier than the requested
   time are filtered out, so callers see a clean monotonic timeline.

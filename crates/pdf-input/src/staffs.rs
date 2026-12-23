@@ -56,6 +56,103 @@ pub fn page_has_staves(image_path: &Path) -> bool {
     lines >= 5
 }
 
+/// Detects each staff system's vertical span (top staff line to bottom
+/// staff line) in page-image pixels, top to bottom.
+///
+/// This is the lightweight sibling of the sheet crate's full system
+/// detector: only the horizontal staff lines are needed, to group a
+/// page's printed time signatures by system. A page whose staff lines
+/// can't be grouped cleanly into `staves_per_system` staves returns an
+/// empty list (the caller then leaves the OMR transcript untouched).
+pub(crate) fn staff_system_bands(image_path: &Path, staves_per_system: usize) -> Vec<(f32, f32)> {
+    let staves_per_system = staves_per_system.max(1);
+    let Ok(decoded) = image::open(image_path) else {
+        return Vec::new();
+    };
+    let gray = decoded.into_luma8();
+    let (width, height) = (gray.width() as usize, gray.height() as usize);
+    if width == 0 || height < 8 {
+        return Vec::new();
+    }
+    let raw = gray.as_raw();
+    let mut longest = vec![0_usize; height];
+    for (y, slot) in longest.iter_mut().enumerate() {
+        let row = &raw[y * width..(y + 1) * width];
+        let mut run = 0_usize;
+        let mut best = 0_usize;
+        for &pixel in row {
+            if pixel < 150 {
+                run += 1;
+                best = best.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        *slot = best;
+    }
+    let page_max = longest.iter().copied().max().unwrap_or(0);
+    if page_max < 40 {
+        return Vec::new();
+    }
+    let threshold = (page_max as f32 * 0.75) as usize;
+    let mut line_rows: Vec<f32> = Vec::new();
+    let mut cluster: Vec<usize> = Vec::new();
+    let mut cluster_end: i64 = -10;
+    let flush = |cluster: &mut Vec<usize>, line_rows: &mut Vec<f32>| {
+        if !cluster.is_empty() {
+            let centre = cluster.iter().sum::<usize>() as f32 / cluster.len() as f32;
+            line_rows.push(centre);
+            cluster.clear();
+        }
+    };
+    for (y, &best) in longest.iter().enumerate() {
+        if best >= threshold {
+            if (y as i64 - cluster_end) <= 3 && !cluster.is_empty() {
+                cluster.push(y);
+            } else {
+                flush(&mut cluster, &mut line_rows);
+                cluster.push(y);
+            }
+            cluster_end = y as i64;
+        }
+    }
+    flush(&mut cluster, &mut line_rows);
+    if line_rows.len() < 5 {
+        return Vec::new();
+    }
+    let mut gaps: Vec<f32> = line_rows
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .filter(|gap| *gap > 0.0)
+        .collect();
+    if gaps.is_empty() {
+        return Vec::new();
+    }
+    gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let space = gaps[gaps.len() / 2].max(1.0);
+    let gap_limit = space * 1.9;
+    let mut staves: Vec<(f32, f32)> = Vec::new();
+    let mut group: Vec<f32> = vec![line_rows[0]];
+    for pair in line_rows.windows(2) {
+        if pair[1] - pair[0] <= gap_limit {
+            group.push(pair[1]);
+        } else {
+            if group.len() == 5 {
+                staves.push((group[0], group[4]));
+            }
+            group = vec![pair[1]];
+        }
+    }
+    if group.len() == 5 {
+        staves.push((group[0], group[4]));
+    }
+    staves
+        .chunks(staves_per_system)
+        .filter(|chunk| chunk.len() == staves_per_system)
+        .map(|chunk| (chunk[0].0, chunk[chunk.len() - 1].1))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +239,29 @@ mod tests {
         let bars = [(100, 2), (300, 2), (900, 2)];
         let path = save(&with_bars(800, 1100, &bars));
         assert!(!page_has_staves(&path));
+    }
+
+    #[test]
+    fn system_bands_group_two_staves_per_system() {
+        // Two grand-staff systems: five lines per staff, 20 px apart
+        // inside a staff, 100 px between the two staves of a system,
+        // and a wider gap between systems.
+        let mut bars = Vec::new();
+        for system in 0..2u32 {
+            let top = 100 + system * 500;
+            for line in 0..5u32 {
+                bars.push((top + line * 20, 3));
+            }
+            for line in 0..5u32 {
+                bars.push((top + 200 + line * 20, 3));
+            }
+        }
+        let path = save(&with_bars(800, 1200, &bars));
+        let bands = staff_system_bands(&path, 2);
+        assert_eq!(bands.len(), 2);
+        assert!((bands[0].0 - 101.0).abs() < 2.0);
+        assert!((bands[0].1 - 381.0).abs() < 2.0);
+        assert!((bands[1].0 - 601.0).abs() < 2.0);
+        assert!((bands[1].1 - 881.0).abs() < 2.0);
     }
 }
