@@ -301,8 +301,11 @@ struct PartWalk {
     abs_q: f64,
     divisions: f64,
     last_start_q: f64,
-    /// Open tie: the merged note so far, waiting for a `tie stop`.
-    open_tie: Option<RawNote>,
+    /// Open ties: each merged note so far, waiting for its `tie stop`.
+    /// A tied chord opens one per pitch/track — a single slot let a
+    /// chord's later tie-start overwrite its earlier mates, dropping
+    /// them from the transcription.
+    open_ties: Vec<RawNote>,
     /// The page-local measure currently being walked (0-based).
     measure: u32,
     /// `abs_q` when the current measure began — positions inside the
@@ -600,7 +603,7 @@ fn parse_raw_page_with_printed_meters(
             abs_q: 0.0,
             divisions: 4.0, // conventional default if <divisions> is missing
             last_start_q: 0.0,
-            open_tie: None,
+            open_ties: Vec::new(),
             measure: 0,
             measure_start_q: 0.0,
             measure_max_q: 0.0,
@@ -772,15 +775,10 @@ fn parse_raw_page_with_printed_meters(
                     raw_note.measure_len_q = length_q;
                 }
             }
-            if walk
-                .open_tie
-                .as_ref()
-                .is_some_and(|note| note.measure == walked_measure)
-            {
-                walk.open_tie
-                    .as_mut()
-                    .expect("checked just above")
-                    .measure_len_q = length_q;
+            for open in walk.open_ties.iter_mut() {
+                if open.measure == walked_measure {
+                    open.measure_len_q = length_q;
+                }
             }
             if part_index == 0 {
                 repeats.push(measure_repeat);
@@ -818,10 +816,8 @@ fn parse_raw_page_with_printed_meters(
             walk.measure += 1;
         }
 
-        // A tie left open at the part's end still becomes a note.
-        if let Some(note) = walk.open_tie.take() {
-            raw.push(note);
-        }
+        // Ties left open at the part's end still become notes.
+        raw.append(&mut walk.open_ties);
         max_staves = max_staves.max(walk.staves);
     }
 
@@ -1098,14 +1094,17 @@ fn handle_note(
 
         if tied_stop {
             // Extend the open tie if it matches (same pitch & track);
-            // otherwise treat this as an ordinary note.
+            // otherwise treat this as an ordinary note. A chord can
+            // keep several ties open at once (one per pitch), so the
+            // lookup scans every open tie instead of a single slot.
             let pitch = pitch_of(note);
-            let extends = walk
-                .open_tie
-                .as_ref()
-                .is_some_and(|open| Some(open.pitch) == pitch && open.track == track);
-            if extends {
-                walk.open_tie.as_mut().expect("checked just above").dur_q += dur_q;
+            let open_index = walk
+                .open_ties
+                .iter()
+                .rposition(|open| Some(open.pitch) == pitch && open.track == track);
+            if let Some(open_index) = open_index {
+                let open = &mut walk.open_ties[open_index];
+                open.dur_q += dur_q;
                 // A tied-stop note advances the cursor only when it is
                 // the head of its chord; a following `<chord/>` mate
                 // shares this note's START, not its end. Advancing
@@ -1120,7 +1119,8 @@ fn handle_note(
                 if tied_start {
                     return; // the merge continues
                 }
-                out.push(walk.open_tie.take().expect("checked just above"));
+                let finished = walk.open_ties.remove(open_index);
+                out.push(finished);
                 return;
             }
         }
@@ -1159,7 +1159,7 @@ fn handle_note(
             orphan_tie_stop: tied_stop && !tied_start,
         };
         if tied_start {
-            walk.open_tie = Some(raw);
+            walk.open_ties.push(raw);
         } else {
             out.push(raw);
         }
@@ -2124,6 +2124,39 @@ mod tests {
         // The note after the tie must sit at the tie's true end, not the
         // first segment's.
         assert_eq!(parsed[1].start_time, 3.0);
+    }
+
+    #[test]
+    fn a_tied_chord_merges_every_member_without_dropping_mates() {
+        // A tied chord opens one tie per pitch; the second start must
+        // not overwrite the first (which dropped C4 from the score and
+        // left it to be recovered at a wrong column/time).
+        let open_c = note_xml("C", 4, 4, "<tie type=\"start\"/>");
+        let open_e = note_xml("E", 4, 4, "<tie type=\"start\"/>")
+            .replace("<note>", "<note><chord/>");
+        let stop_c = note_xml("C", 4, 4, "<tie type=\"stop\"/>");
+        let stop_e = note_xml("E", 4, 4, "<tie type=\"stop\"/>")
+            .replace("<note>", "<note><chord/>");
+        let d4 = note_xml("D", 4, 4, "");
+        let xml = score(&[
+            (
+                "1",
+                "<attributes><divisions>4</divisions></attributes><sound tempo=\"120\"/>",
+            ),
+            ("2", &format!("{open_c}{open_e}")),
+            ("3", &format!("{stop_c}{stop_e}{d4}")),
+        ]);
+        let parsed = notes(&xml);
+        assert_eq!(
+            parsed.iter().map(|note| note.pitch).collect::<Vec<_>>(),
+            vec![60, 64, 62],
+            "both tied chord members survive"
+        );
+        assert_eq!(parsed[0].start_time, 0.0);
+        assert_eq!(parsed[0].end_time, 1.0, "C4 spans both measures");
+        assert_eq!(parsed[1].start_time, 0.0);
+        assert_eq!(parsed[1].end_time, 1.0, "E4 spans both measures");
+        assert_eq!(parsed[2].start_time, 1.0, "D4 follows the tie");
     }
 
     #[test]

@@ -549,11 +549,13 @@ path assumptions).
   in a played measure) are recovered into the score at their printed
   columns and staff pitches, so DTW places the dropped figure itself
   instead of jumping the following chord — and the playhead/highlights —
-  several notes ahead of the recording. After the warp is settled, a
-  recovered printed chord that is the missing start of a tie whose stop
-  the OMR did keep folds into that held note at the onset head instead of
-  becoming a second attack, so the highlight cannot fire before the
-  recording strikes the chord.
+  several notes ahead of the recording; a head whose column falls inside
+  an earlier same-pitch note's sounding span is a tie continuation and
+  is left for that held light instead of being recovered as a new attack.
+  After the warp is settled, a recovered printed chord that is the
+  missing start of a tie whose stop the OMR did keep folds into that held
+  note at the onset head instead of becoming a second attack, so the
+  highlight cannot fire before the recording strikes the chord.
 * **Sheet geometry reconciles two sources of truth:** detection boxes
   are geometry ground truth, oemer's measures are time ground truth;
   each page's boxes are distributed across its measures proportionally
@@ -579,7 +581,9 @@ path assumptions).
   comes from `<sound tempo>` or `<metronome>` (beat unit applied),
   defaulting to 120 BPM; chords share the previous note's start;
   `<backup>`/`<forward>` implement voices; ties merge into one long
-  note; grace notes are skipped. Track = part × 16 + (staff − 1), so
+  note, with an open tie tracked per pitch/track so a tied chord keeps
+  every member instead of a later chord-tone overwriting its mates;
+  grace notes are skipped. Track = part × 16 + (staff − 1), so
   two-staff piano scores keep hands colored separately. OMR timing
   repair bounds each measure by its declared `<time>` signature when one
   is present (carried until the next meter change), falling back to the

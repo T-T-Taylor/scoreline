@@ -263,6 +263,26 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
         let width = (box_.x1 - box_.x0).max(1e-6);
         let frac = ((head.cx - box_.x0) / width).clamp(0.0, 1.0);
         let start_time = box_.score_start + f64::from(frac) * (box_.score_end - box_.score_start);
+        // A printed head to the right of a note that is still sounding
+        // on the same pitch and track is that note's tie continuation,
+        // not a dropped onset. Recovering it would invent a fresh note
+        // at the tie stop — the 213.67 s chord whose continuation
+        // columns lit as separate attacks instead of staying tied to
+        // the chord's start head.
+        let track = ref_note.track;
+        let is_tie_continuation = score.notes.iter().enumerate().any(|(index, note)| {
+            let Some(Some(spot)) = strip.notes.get(index) else {
+                return false;
+            };
+            note.pitch == pitch as u8
+                && note.track == track
+                && spot.x < head.cx - 1.0
+                && note.start_time < start_time - 1e-4
+                && start_time < note.end_time - 1e-4
+        });
+        if is_tie_continuation {
+            continue;
+        }
         let measure_frac = if span.duration > 0.0 {
             ((start_time - span.start_time) / span.duration).clamp(0.0, 1.0)
         } else {
@@ -306,7 +326,7 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
             start_time,
             end_time: span.start_time + span.duration,
             velocity: 100,
-            track: ref_note.track,
+            track,
             instrument: ref_note.instrument.clone(),
         };
         let meta = SheetNoteMeta {
@@ -328,7 +348,7 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
             half_h,
             pixels,
             origin: NoteSpotOrigin::HeadInk,
-            track: ref_note.track,
+            track,
         };
         recovered.push((head_index, box_.measure, note, meta, spot, space));
     }
@@ -1145,6 +1165,27 @@ mod tests {
         assert_eq!(score.notes[2].pitch, 67, "second head sits on G4");
         assert!((score.notes[2].start_time - 2.14).abs() < 0.02);
         assert!((score.notes[2].end_time - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_tie_continuation_head_is_not_recovered_as_a_new_attack() {
+        // Two printed tie-stop heads on the same pitch row while the
+        // held note (pitch 65, 0..2.5s) still sounds are continuations
+        // of that note, not a dropped beamed run: recovery must leave
+        // them for the tie-continuation claim instead of inventing
+        // fresh attacks at the later columns.
+        let heads: Vec<_> = [106.0_f32, 128.0]
+            .into_iter()
+            .map(|x| recovery_head(x, 45.0))
+            .collect();
+        let mut strip = recovery_strip(heads);
+        let mut score = measure_score();
+        score.notes[0].end_time = 2.5;
+        recover_omitted_heads(&mut score, &mut strip);
+        assert_eq!(score.notes.len(), 1, "tie continuation stays merged");
+        assert_eq!(strip.notes.len(), 1, "no spots invented for continuations");
+        assert_eq!(strip.unmatched_heads, 2);
+        assert!(strip.heads.iter().all(|head| !head.matched));
     }
 
     #[test]
