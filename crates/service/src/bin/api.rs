@@ -1922,7 +1922,14 @@ const MAX_SCREENSHOT_BASE64: usize = 32 * 1024 * 1024;
 /// the rest of the report); every other JSON route keeps axum's 2 MB cap.
 const MAX_FEEDBACK_BODY_BYTES: usize = 48 * 1024 * 1024;
 const MAX_FEEDBACK_TEXT: usize = 40_000;
-const FEEDBACK_STATUSES: [&str; 5] = ["open", "reviewed", "planned", "declined", "fixed"];
+const FEEDBACK_STATUSES: [&str; 6] = [
+    "open",
+    "reviewed",
+    "planned",
+    "declined",
+    "fixed",
+    "failed",
+];
 
 /// Files a structured issue report or feature request. The same report
 /// shape is written locally by the desktop preview; the hosted app posts

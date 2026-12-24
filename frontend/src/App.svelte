@@ -492,6 +492,8 @@
         return "Fixed";
       case "declined":
         return "Declined";
+      case "failed":
+        return "Failed";
     }
   }
 
@@ -507,6 +509,8 @@
         return "The fix or feature has been implemented.";
       case "declined":
         return "Reviewed and declined (duplicate, out of scope, retracted, or not reproducible).";
+      case "failed":
+        return "The automated fix could not complete — needs manual review or a retry.";
     }
   }
 

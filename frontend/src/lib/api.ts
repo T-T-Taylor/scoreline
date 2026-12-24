@@ -233,7 +233,7 @@ export function importGhlMedia(
 // ---------------------------------------------------------------------------
 
 export type FeedbackKind = "issue" | "feature";
-export type FeedbackStatus = "open" | "reviewed" | "planned" | "declined" | "fixed";
+export type FeedbackStatus = "open" | "reviewed" | "planned" | "declined" | "fixed" | "failed";
 
 export interface FeedbackFileInfo {
   name: string;

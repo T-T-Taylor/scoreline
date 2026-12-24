@@ -2046,6 +2046,11 @@ textarea {
   color: var(--danger);
 }
 
+.feedback-status.failed {
+  background: rgba(239, 111, 108, 0.24);
+  color: #ff8a86;
+}
+
 /* Icon rail + flyout panels */
 
 .workspace-body {

@@ -148,7 +148,7 @@ GET   /api/ghl/social-accounts              → { connected, login_available, ac
 POST  /api/feedback                         { FeedbackReport } → feedback row
 GET   /api/feedback?project_id=&kind=       → [feedback row]
 GET   /api/feedback/{id}                    → { row, report }
-POST  /api/feedback/{id}/status             { status: open|reviewed|planned|declined|fixed }
+POST  /api/feedback/{id}/status             { status: open|reviewed|planned|declined|fixed|failed }
 GET   /api/feedback/{id}/report             → report.json
 GET   /api/feedback/{id}/markdown           → report.md
 GET   /api/feedback/{id}/screenshot         → screenshot.png (when attached)

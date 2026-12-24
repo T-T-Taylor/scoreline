@@ -72,7 +72,7 @@ RUNNABLE_STATES = {
 WAITING_STATES = RUNNABLE_STATES | {SCREENING, WORKING}
 FINAL_STATES = {NEEDS_INFO, DECLINED, DONE, FAILED, LEGACY}
 
-FEEDBACK_STATUSES = {"open", "reviewed", "planned", "declined", "fixed"}
+FEEDBACK_STATUSES = {"open", "reviewed", "planned", "declined", "fixed", "failed"}
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 # Provider error classification. Only error payloads/stderr are searched,
@@ -85,6 +85,7 @@ CREDIT_PATTERNS = [
     r"out of credits",
     r"no credits",
     r"quota exceeded",
+    r"spend limit",
     r"usage limit reached",
     r"free usage limit",
     r"payment required",
@@ -1214,6 +1215,7 @@ def run_screen(cfg: Config, store: StateStore, item_id: str) -> bool:
             failures = current["attempts_screen"]
             if failures >= cfg.max_attempts:
                 current["state"] = FAILED
+                current["desired_status"] = "failed"
                 note(current, "error", f"screening failed after {failures} attempt(s): {reason}")
                 return FAILED, failures
             current["state"] = QUEUED_SCREEN
@@ -1361,6 +1363,7 @@ def run_work(cfg: Config, store: StateStore, item_id: str) -> bool:
             failures = current["attempts_work"]
             if failures >= cfg.max_attempts:
                 current["state"] = FAILED
+                current["desired_status"] = "failed"
                 note(current, "error", f"work failed after {failures} attempt(s): {reason}")
                 return FAILED, failures
             current["state"] = QUEUED_WORK
@@ -1407,6 +1410,7 @@ def run_work(cfg: Config, store: StateStore, item_id: str) -> bool:
             failures = current["attempts_work"]
             if failures >= cfg.max_attempts:
                 current["state"] = FAILED
+                current["desired_status"] = "failed"
                 note(current, "error", f"agent reported failure: {result.get('summary') or ''}"[:500])
             else:
                 current["state"] = QUEUED_WORK

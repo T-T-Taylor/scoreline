@@ -392,7 +392,7 @@ completed renders inline; **Flag issue** pauses the player at the
 current frame, captures that frame as PNG and posts `/api/feedback`,
 and **Request a feature** files the same report shape without a
 playback snapshot. Reports are listed per project with their Markdown
-and screenshot, and can be triaged `open`/`reviewed`/`planned`/`declined`.
+and screenshot, and can be triaged `open`/`reviewed`/`planned`/`declined`/`fixed`/`failed`.
 
 Full exports can also be delivered to the signed-in project's
 **GoHighLevel** workspace from the Export panel: upload the finished video
