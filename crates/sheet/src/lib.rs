@@ -29,7 +29,10 @@ pub mod qa;
 pub mod scroll;
 pub mod strip;
 
-pub use duration::{notes_with_printed_durations, notes_with_printed_durations_with};
+pub use duration::{
+    notes_with_printed_durations, notes_with_printed_durations_and_recovery,
+    notes_with_printed_durations_with,
+};
 pub use ink::{Head, HeadKind, InkObject};
 pub use layer::{DEFAULT_BAND, Highlight, SheetLayer, PLAYHEAD_FRACTION};
 pub use scroll::{ScrollKnot, ScrollMap};

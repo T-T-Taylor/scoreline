@@ -1357,7 +1357,7 @@ impl SheetLayer {
 /// warp can squeeze its window into a notehead-sized box, but its
 /// sparse curved ink is not a head. Hollow heads were already vetted
 /// by `hollow_head_window_ok` and always pass here.
-fn head_can_light(head: &crate::ink::Head) -> bool {
+pub(crate) fn head_can_light(head: &crate::ink::Head) -> bool {
     head.kind != crate::ink::HeadKind::Filled
         || crate::ink::filled_head_window_ok(&head.pixels)
 }

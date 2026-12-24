@@ -27,7 +27,7 @@ use scoreline_pdf_input::{
     TranscribeOptions, TranscribedScore,
 };
 use scoreline_sheet::{
-    notes_with_printed_durations_with, SheetError, SheetLayer, SheetStrip, StripOptions,
+    notes_with_printed_durations_and_recovery, SheetError, SheetLayer, SheetStrip, StripOptions,
     DEFAULT_BAND,
 };
 
@@ -304,12 +304,19 @@ pub fn prepare_alignment_with_options(
     allow_unreliable_alignment: bool,
 ) -> Result<PreparedAlignment, ExportError> {
     let best_straight = choose_straight_variant(&variants, chroma)?;
-    let score = variants.into_selected(best_straight);
+    let mut score = variants.into_selected(best_straight);
     // Printed-duration truth: hollow heads (+ dots) override OMR's
     // duration splits before alignment, so windows, the DTW reference,
-    // and the highlights all follow what's actually printed.
-    let (notes, strip) =
-        notes_with_printed_durations_with(&score, score.staves_per_system, strip_options)?;
+    // and the highlights all follow what's actually printed. Detected
+    // noteheads the OMR dropped are recovered into the score here too,
+    // so DTW places the printed run instead of jumping the next chord
+    // early (highlights/playhead running ahead of the recording).
+    let staves_per_system = score.staves_per_system;
+    let (notes, strip) = notes_with_printed_durations_and_recovery(
+        &mut score,
+        staves_per_system,
+        strip_options,
+    )?;
     if notes.is_empty() {
         return Err(ExportError::NoNotes);
     }

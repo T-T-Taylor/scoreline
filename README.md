@@ -541,7 +541,12 @@ path assumptions).
   note, and consecutive untranscribed ghost heads with fewer attacks
   than heads are read in print order between their lit neighbours, so
   a dropped beamed run lights as the paper crosses it instead of
-  appearing behind the playhead.
+  appearing behind the playhead. Before alignment, detected head runs
+  the OMR dropped (two or more same-staff unmatched heads close together
+  in a played measure) are recovered into the score at their printed
+  columns and staff pitches, so DTW places the dropped figure itself
+  instead of jumping the following chord — and the playhead/highlights —
+  several notes ahead of the recording.
 * **Sheet geometry reconciles two sources of truth:** detection boxes
   are geometry ground truth, oemer's measures are time ground truth;
   each page's boxes are distributed across its measures proportionally

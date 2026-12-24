@@ -22,7 +22,9 @@
 //! dot is what separates a printed dotted half from that impostor.
 //! A solid reading never lengthens.
 
-use scoreline_core::NoteEvent;
+use std::collections::HashMap;
+
+use scoreline_core::{NoteEvent, SheetNoteMeta};
 use scoreline_pdf_input::TranscribedScore;
 
 use crate::strip::{NoteSpot, NoteSpotOrigin, SheetStrip};
@@ -60,7 +62,41 @@ pub fn notes_with_printed_durations_with(
 ) -> Result<(Vec<NoteEvent>, SheetStrip), crate::SheetError> {
     let strip = crate::strip::build_strip_with(score, staves_per_system, options)?;
     let mut notes = score.notes.clone();
-    for (index, note) in notes.iter_mut().enumerate() {
+    apply_printed_durations(score, &strip, &mut notes);
+    Ok((notes, strip))
+}
+
+/// Printed-duration correction plus recovery of printed noteheads the
+/// OMR dropped from the transcription.
+///
+/// A dropped beamed run is the classic "highlights run ahead of the
+/// song" cause: the transcription has a rest where the print shows
+/// three notes, so DTW maps the *next* printed chord onto the first
+/// matching recording attack — several notes early — and the ghost
+/// heads downstream can only squeeze into the tiny interval before
+/// that early chord. Recovering those detected heads as score notes
+/// before alignment lets DTW place the run itself and keep the chord
+/// and playhead on the beat that actually sounds.
+///
+/// The recovered notes are appended to `score` (notes + sheet sidecar)
+/// and to the strip's 1:1 spot list, and their heads are marked
+/// matched so the downstream ghost pass doesn't light them twice.
+pub fn notes_with_printed_durations_and_recovery(
+    score: &mut TranscribedScore,
+    staves_per_system: usize,
+    options: &crate::strip::StripOptions,
+) -> Result<(Vec<NoteEvent>, SheetStrip), crate::SheetError> {
+    let mut strip = crate::strip::build_strip_with(score, staves_per_system, options)?;
+    let mut notes = score.notes.clone();
+    apply_printed_durations(score, &strip, &mut notes);
+    score.notes = notes;
+    recover_omitted_heads(score, &mut strip);
+    Ok((score.notes.clone(), strip))
+}
+
+fn apply_printed_durations(score: &TranscribedScore, strip: &SheetStrip, notes: &mut [NoteEvent]) {
+    let mut ends = vec![None; notes.len()];
+    for (index, note) in notes.iter().enumerate() {
         // strip.notes is 1:1 with score.sheet, which is 1:1 with
         // score.notes.
         let Some(Some(spot)) = strip.notes.get(index) else {
@@ -72,15 +108,325 @@ pub fn notes_with_printed_durations_with(
         ) {
             continue;
         }
-        let printed_end = match printed_end(score, &strip, note, spot, index) {
-            Some(end) => end,
-            None => continue,
-        };
-        if printed_end > note.end_time + 1e-6 {
-            note.end_time = printed_end;
+        ends[index] = printed_end(score, strip, note, spot, index);
+    }
+    for (note, end) in notes.iter_mut().zip(ends) {
+        if let Some(end) = end {
+            if end > note.end_time + 1e-6 {
+                note.end_time = end;
+            }
         }
     }
-    Ok((notes, strip))
+}
+
+const WHITE_SEMITONES: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
+
+fn white_midi(step: u8, octave: i8) -> i32 {
+    (i32::from(octave) + 1) * 12 + WHITE_SEMITONES[usize::from(step.min(6))]
+}
+
+/// Turns unmatched detected noteheads in played measures into real
+/// score notes before alignment. Only heads that pass the same
+/// notehead-shape gate the highlighter uses are recovered; heads near
+/// an existing spot (orphan chord members) and boxes with no claimed
+/// note at all (a measure the performance skipped) stay with the
+/// existing orphan/ghost passes.
+fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
+    if strip.heads.is_empty() || score.notes.is_empty() {
+        return;
+    }
+    let box_at_x = |x: f32| -> Option<usize> {
+        strip.measures.iter().position(|b| x >= b.x0 && x < b.x1)
+    };
+    // Key signature / transposition per written diatonic step: the
+    // typical actual pitch minus the white-key pitch of that written
+    // note. A key with Bb reads -1 on B, C major 0 on every step.
+    let mut step_offsets: Vec<HashMap<i32, usize>> = vec![HashMap::new(); 7];
+    for (note, meta) in score.notes.iter().zip(&score.sheet) {
+        if let Some(slot) = step_offsets.get_mut(usize::from(meta.step)) {
+            let offset = i32::from(note.pitch) - white_midi(meta.step, meta.octave);
+            *slot.entry(offset).or_insert(0) += 1;
+        }
+    }
+    let key_alter: [i32; 7] = std::array::from_fn(|step| {
+        step_offsets[step]
+            .iter()
+            .max_by(|(a_offset, a_count), (b_offset, b_count)| {
+                a_count
+                    .cmp(b_count)
+                    .then_with(|| b_offset.abs().cmp(&a_offset.abs()))
+            })
+            .map_or(0, |(&offset, _)| offset)
+    });
+    // Boxes that already carry a proven note spot: a measured printed
+    // measure actually played. An empty box is a skipped measure and
+    // stays dark rather than gaining invented notes.
+    let played_box = |box_: &crate::strip::MeasureBox| {
+        strip.notes.iter().flatten().any(|spot| {
+            !spot.pixels.is_empty() && spot.x >= box_.x0 && spot.x < box_.x1
+        })
+    };
+    let mut recovered: Vec<(usize, u32, NoteEvent, SheetNoteMeta, NoteSpot, f32)> = Vec::new();
+    for (head_index, head) in strip.heads.iter().enumerate() {
+        if head.matched || !crate::layer::head_can_light(head) {
+            continue;
+        }
+        let Some(box_index) = box_at_x(head.cx) else {
+            continue;
+        };
+        let box_ = strip.measures[box_index];
+        if !played_box(&box_) {
+            continue;
+        }
+        // Near an existing spot: this is an untranscribed chord member
+        // or fused head, already covered by orphan adoption.
+        let near_existing = strip.notes.iter().flatten().any(|spot| {
+            (spot.x - head.cx).abs() <= spot.half_w * 2.0
+                && (spot.y - head.cy).abs() <= spot.half_h * 2.5
+        });
+        if near_existing {
+            continue;
+        }
+        let band = box_.band;
+        let Some(rows) = strip.staff_rows.get(band) else {
+            continue;
+        };
+        if rows.len() < 5 {
+            continue;
+        }
+        // Which staff of the band holds this head, and its geometry.
+        let mut staff_info: Option<(usize, f32, f32, f32)> = None;
+        for staff_index in 0..rows.len() / 5 {
+            let top = rows[staff_index * 5];
+            let bottom = rows[staff_index * 5 + 4];
+            let space = ((bottom - top) / 4.0).max(1.0);
+            let reach = space * 3.0;
+            if head.cy >= top - reach && head.cy <= bottom + reach {
+                staff_info = Some((staff_index, bottom, space, top));
+                break;
+            }
+        }
+        let Some((staff_index, bottom_row, space, _top_row)) = staff_info else {
+            continue;
+        };
+        // Reference note on the same staff in this band: supplies the
+        // clef's bottom-line diatonic, the track color, and any local
+        // octave transposition (8vb).
+        let mut reference: Option<(usize, f32)> = None;
+        for (index, spot) in strip.notes.iter().enumerate() {
+            let Some(spot) = spot else { continue };
+            let Some(meta) = score.sheet.get(index) else { continue };
+            if usize::from(meta.staff) != staff_index + 1 {
+                continue;
+            }
+            let Some(spot_box) = box_at_x(spot.x) else { continue };
+            if strip.measures[spot_box].band != band {
+                continue;
+            }
+            let distance = (spot.x - head.cx).abs();
+            if reference.is_none_or(|(_, best)| distance < best) {
+                reference = Some((index, distance));
+            }
+        }
+        let Some((ref_index, _)) = reference else {
+            continue;
+        };
+        let Some(ref_note) = score.notes.get(ref_index) else {
+            continue;
+        };
+        let Some(ref_meta) = score.sheet.get(ref_index) else {
+            continue;
+        };
+        let steps = ((bottom_row - head.cy) / (space * 0.5)).round() as i32;
+        let diatonic = i32::from(ref_meta.bottom_line_diatonic) + steps;
+        let step = diatonic.rem_euclid(7) as u8;
+        let octave = diatonic.div_euclid(7) as i8;
+        let expected_ref = white_midi(ref_meta.step, ref_meta.octave)
+            + key_alter[usize::from(ref_meta.step.min(6))];
+        let diff = i32::from(ref_note.pitch) - expected_ref;
+        let local_octave = if diff.abs() >= 6 {
+            ((f64::from(diff) / 12.0).round() as i32) * 12
+        } else {
+            0
+        };
+        let pitch = white_midi(step, octave)
+            + key_alter[usize::from(step)]
+            + local_octave;
+        if !(0..=127).contains(&pitch) {
+            continue;
+        }
+        let Some(span_index) = score.measures.iter().position(|span| span.measure == box_.measure)
+        else {
+            continue;
+        };
+        let span = score.measures[span_index];
+        let width = (box_.x1 - box_.x0).max(1e-6);
+        let frac = ((head.cx - box_.x0) / width).clamp(0.0, 1.0);
+        let start_time = box_.score_start + f64::from(frac) * (box_.score_end - box_.score_start);
+        let measure_frac = if span.duration > 0.0 {
+            ((start_time - span.start_time) / span.duration).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let position_q = (measure_frac as f32) * span.length_q;
+        // Map the global played measure id back to its page-local id
+        // for the sheet sidecar.
+        let mut page = 0_usize;
+        let mut local_index = 0_usize;
+        let mut base = 0_usize;
+        for (page_index, transcription) in score.pages.iter().enumerate() {
+            if span_index < base + transcription.measures.len() {
+                page = page_index;
+                local_index = span_index - base;
+                break;
+            }
+            base += transcription.measures.len();
+        }
+        let measure_id = score
+            .pages
+            .get(page)
+            .and_then(|transcription| transcription.measures.get(local_index))
+            .map_or(box_.measure, |local| local.measure);
+        let mut pixels = head.pixels.clone();
+        pixels.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let (min_x, min_y) = pixels
+            .iter()
+            .copied()
+            .reduce(|acc, p| (acc.0.min(p.0), acc.1.min(p.1)))
+            .unwrap_or((0, 0));
+        let (max_x, max_y) = pixels
+            .iter()
+            .copied()
+            .reduce(|acc, p| (acc.0.max(p.0), acc.1.max(p.1)))
+            .unwrap_or((0, 0));
+        let half_w = (((max_x - min_x + 1) as f32) * 0.5).max(1.0);
+        let half_h = (((max_y - min_y + 1) as f32) * 0.5).max(1.0);
+        let note = NoteEvent {
+            pitch: pitch as u8,
+            start_time,
+            end_time: span.start_time + span.duration,
+            velocity: 100,
+            track: ref_note.track,
+            instrument: ref_note.instrument.clone(),
+        };
+        let meta = SheetNoteMeta {
+            page: page as u16,
+            measure: measure_id,
+            staff: (staff_index + 1) as u8,
+            step,
+            alter: key_alter[usize::from(step)].clamp(-2, 2) as i8,
+            octave,
+            bottom_line_diatonic: ref_meta.bottom_line_diatonic,
+            position_q,
+            measure_len_q: span.length_q,
+        };
+        let spot = NoteSpot {
+            x: head.cx,
+            y: head.cy,
+            half_w,
+            half_h,
+            pixels,
+            origin: NoteSpotOrigin::HeadInk,
+            track: ref_note.track,
+        };
+        recovered.push((head_index, box_.measure, note, meta, spot, space));
+    }
+    if recovered.is_empty() {
+        return;
+    }
+    // Recover only dropped printed runs (a beamed figure), not lone
+    // stray detections: a head needs a same-staff neighbour in the same
+    // measure within a few notehead widths. A single fancy glyph that
+    // squeaks past the head gate must not invent a note in the score.
+    let keep_run: Vec<bool> = (0..recovered.len())
+        .map(|index| {
+            let (_, measure, _, meta, spot, space) = &recovered[index];
+            recovered.iter().enumerate().any(|(other_index, (_, other_measure, _, other_meta, other_spot, _))| {
+                other_index != index
+                    && other_measure == measure
+                    && other_meta.staff == meta.staff
+                    && (other_spot.x - spot.x).abs() <= space * 4.5
+            })
+        })
+        .collect();
+    let mut kept = Vec::with_capacity(recovered.len());
+    for (index, entry) in recovered.into_iter().enumerate() {
+        if keep_run[index] {
+            kept.push(entry);
+        }
+    }
+    let recovered = kept;
+    if recovered.is_empty() {
+        return;
+    }
+    // End each recovered note at the next printed event in its measure.
+    let mut starts_by_measure: HashMap<u32, Vec<f64>> = HashMap::new();
+    for note in &score.notes {
+        if let Some(span) = score
+            .measures
+            .iter()
+            .find(|span| span.start_time <= note.start_time && note.start_time < span.start_time + span.duration)
+        {
+            starts_by_measure
+                .entry(span.measure)
+                .or_default()
+                .push(note.start_time);
+        }
+    }
+    for (_, measure_id, note, _, _, _) in &recovered {
+        starts_by_measure
+            .entry(*measure_id)
+            .or_default()
+            .push(note.start_time);
+    }
+    for (head_index, measure_id, mut note, meta, spot, space) in recovered {
+        let span = score.measures.iter().find(|s| s.measure == measure_id).copied();
+        let mut end_time = span.map_or(note.end_time, |s| s.start_time + s.duration);
+        if let Some(starts) = starts_by_measure.get(&measure_id) {
+            if let Some(next) = starts
+                .iter()
+                .copied()
+                .filter(|&start| start > note.start_time + 0.03)
+                .fold(None, |best: Option<f64>, start| {
+                    Some(best.map_or(start, |best| best.min(start)))
+                })
+            {
+                end_time = end_time.min(next);
+            }
+        }
+        if end_time > note.start_time + 1e-4 {
+            note.end_time = end_time;
+        }
+        if let Some(head) = strip.heads.get_mut(head_index) {
+            head.matched = true;
+        }
+        strip.unmatched_heads = strip.unmatched_heads.saturating_sub(1);
+        strip.heads_matched += 1;
+        let insert_at = score
+            .notes
+            .iter()
+            .zip(&score.sheet)
+            .position(|(existing, _)| {
+                (existing.start_time, existing.pitch, existing.track)
+                    > (note.start_time, note.pitch, note.track)
+            })
+            .unwrap_or(score.notes.len());
+        score.notes.insert(insert_at, note);
+        score.sheet.insert(insert_at, meta);
+        if strip.notes.len() < score.notes.len() - 1 {
+            strip.notes.resize(score.notes.len() - 1, None);
+        }
+        strip.notes.insert(insert_at, Some(spot));
+        if strip.note_space.len() < insert_at {
+            strip.note_space.resize(insert_at, None);
+        }
+        strip.note_space.insert(insert_at, Some(space));
+    }
+    if strip.note_space.len() < strip.notes.len() {
+        strip.note_space.resize(strip.notes.len(), None);
+    } else if strip.note_space.len() > strip.notes.len() {
+        strip.note_space.truncate(strip.notes.len());
+    }
 }
 
 /// The printed duration's score-time end for one note, when the print
@@ -734,5 +1080,81 @@ mod tests {
         assert!(!chord_ink_is_hollow(&strip, &spot), "dense interior");
         let score = measure_score();
         assert_eq!(printed_end(&score, &strip, &score.notes[0], &spot, 0), None);
+    }
+
+    fn recovery_strip(heads: Vec<crate::ink::Head>) -> SheetStrip {
+        let mut strip = chord_strip(|_| {});
+        strip.notes = vec![Some(NoteSpot {
+            x: 40.0,
+            y: 45.0,
+            half_w: 6.0,
+            half_h: 4.0,
+            pixels: vec![(39, 44), (40, 44), (41, 44), (40, 45)],
+            origin: NoteSpotOrigin::HeadInk,
+            track: 0,
+        })];
+        strip.note_space = vec![Some(10.0)];
+        strip.unmatched_heads = heads.iter().filter(|head| !head.matched).count();
+        strip.heads_matched = heads.iter().filter(|head| head.matched).count();
+        strip.heads = heads;
+        strip
+    }
+
+    fn recovery_head(cx: f32, cy: f32) -> crate::ink::Head {
+        let mut pixels = Vec::new();
+        for dy in -1..=1 {
+            for dx in -2..=1 {
+                pixels.push((cx as i32 + dx, cy as i32 + dy));
+            }
+        }
+        crate::ink::Head {
+            object_index: 0,
+            pixels,
+            cx,
+            cy,
+            kind: crate::ink::HeadKind::Filled,
+            matched: false,
+        }
+    }
+
+    #[test]
+    fn dropped_beamed_run_is_recovered_before_alignment() {
+        // Two printed heads the OMR dropped sit beside each other in a
+        // played measure (a dropped beamed run). Recovery adds them as
+        // real notes at the printed columns, with pitches read from the
+        // staff rows, and marks the heads matched so the ghost pass
+        // doesn't light them twice.
+        let mut strip = recovery_strip(vec![
+            recovery_head(90.0, 45.0),
+            recovery_head(120.0, 40.0),
+        ]);
+        let mut score = measure_score();
+        recover_omitted_heads(&mut score, &mut strip);
+        assert_eq!(score.notes.len(), 3, "both dropped heads become notes");
+        assert_eq!(score.sheet.len(), 3);
+        assert_eq!(strip.notes.len(), 3, "spots stay 1:1 with the score");
+        assert_eq!(strip.note_space.len(), 3);
+        assert_eq!(strip.unmatched_heads, 0);
+        assert!(strip.heads.iter().all(|head| head.matched));
+        assert_eq!(score.notes[1].pitch, 65, "first head sits on F4");
+        assert!((score.notes[1].start_time - 1.5).abs() < 0.02);
+        assert!(score.notes[1].end_time > score.notes[1].start_time + 0.03);
+        assert_eq!(score.notes[2].pitch, 67, "second head sits on G4");
+        assert!((score.notes[2].start_time - 2.14).abs() < 0.02);
+        assert!((score.notes[2].end_time - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_isolated_stray_head_is_not_recovered_into_the_score() {
+        // One lone ink detection with no same-run neighbour is not
+        // evidence of a dropped beamed figure; leave it to the ghost
+        // pass rather than inventing a score note.
+        let mut strip = recovery_strip(vec![recovery_head(120.0, 40.0)]);
+        let mut score = measure_score();
+        recover_omitted_heads(&mut score, &mut strip);
+        assert_eq!(score.notes.len(), 1, "no note invented from a stray head");
+        assert_eq!(strip.notes.len(), 1);
+        assert_eq!(strip.unmatched_heads, 1);
+        assert!(!strip.heads[0].matched);
     }
 }

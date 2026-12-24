@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use scoreline_audio_features::extract_chroma_file;
 use scoreline_pdf_input::{TranscribeOptions, transcribe_score};
-use scoreline_sheet::{NoteSpotOrigin, SheetLayer, notes_with_printed_durations};
+use scoreline_sheet::{NoteSpotOrigin, SheetLayer, notes_with_printed_durations_and_recovery};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let usage = "usage: anchor_audit <score.pdf> <recording> [--cache DIR] \
@@ -59,11 +59,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cache_dir: cache,
         ..TranscribeOptions::default()
     };
-    let score = transcribe_score(&pdf, &options)?;
+    let mut score = transcribe_score(&pdf, &options)?;
     println!("extracting chroma…");
     let chroma = extract_chroma_file(&recording)?;
     println!("aligning…");
-    let (notes, strip) = notes_with_printed_durations(&score, score.staves_per_system)?;
+    let staves_per_system = score.staves_per_system;
+    let (notes, strip) = notes_with_printed_durations_and_recovery(
+        &mut score,
+        staves_per_system,
+        &Default::default(),
+    )?;
     let aligned = scoreline_alignment::align(&notes, &chroma, Default::default())?;
     let layer = SheetLayer::build_with_strip(&score, &aligned.timeline, strip)?;
 
