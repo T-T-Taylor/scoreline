@@ -5127,6 +5127,7 @@ mod tests {
             bottom_line_diatonic: 30, // treble: bottom line = E4
             position_q: 0.0,
             measure_len_q: 4.0,
+            orphan_tie_stop: false,
         };
         let note = |start| NoteEvent {
             pitch: 60,
@@ -5291,6 +5292,7 @@ mod tests {
             bottom_line_diatonic: 30,
             position_q,
             measure_len_q,
+            orphan_tie_stop: false,
         }
     }
 

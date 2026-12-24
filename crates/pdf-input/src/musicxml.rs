@@ -89,6 +89,8 @@ struct RawNote {
     /// fixtures and engines that omit layout data. Used only to detect
     /// printed columns whose walked onsets collapsed together.
     printed_x: Option<f32>,
+    /// A `tie stop` whose matching start was never in the transcript.
+    orphan_tie_stop: bool,
 }
 
 /// One page's full parse: note events for the alignment side plus the
@@ -909,6 +911,7 @@ fn written_page_from_raw(raw_page: RawPage) -> WrittenPage {
                     bottom_line_diatonic: note.bottom_line,
                     position_q: note.position_q,
                     measure_len_q: note.measure_len_q,
+                    orphan_tie_stop: note.orphan_tie_stop,
                 },
             )
         })
@@ -1153,6 +1156,7 @@ fn handle_note(
             printed_x: note
                 .attribute("default-x")
                 .and_then(|text| text.trim().parse::<f32>().ok()),
+            orphan_tie_stop: tied_stop && !tied_start,
         };
         if tied_start {
             walk.open_tie = Some(raw);
@@ -2120,6 +2124,20 @@ mod tests {
         // The note after the tie must sit at the tie's true end, not the
         // first segment's.
         assert_eq!(parsed[1].start_time, 3.0);
+    }
+
+    #[test]
+    fn an_orphan_tie_stop_is_flagged_while_ordinary_notes_are_not() {
+        let tie_stop = note_xml("C", 5, 4, "<tie type=\"stop\"/>");
+        let plain = note_xml("D", 5, 4, "");
+        let xml = score(&[
+            ("1", "<attributes><divisions>2</divisions></attributes>"),
+            ("2", &format!("{tie_stop}{plain}")),
+        ]);
+        let parsed = parse_musicxml(&xml).expect("parses");
+        assert_eq!(parsed.notes.len(), 2);
+        assert!(parsed.sheet[0].orphan_tie_stop);
+        assert!(!parsed.sheet[1].orphan_tie_stop);
     }
 
     #[test]

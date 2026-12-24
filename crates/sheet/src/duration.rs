@@ -319,6 +319,7 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
             bottom_line_diatonic: ref_meta.bottom_line_diatonic,
             position_q,
             measure_len_q: span.length_q,
+            orphan_tie_stop: false,
         };
         let spot = NoteSpot {
             x: head.cx,
@@ -774,6 +775,7 @@ mod tests {
             bottom_line_diatonic: 30, // bottom line = E4
             position_q: 0.0,
             measure_len_q: 3.0,
+            orphan_tie_stop: false,
         };
         let span = |measure, start| MeasureSpan {
             measure,
@@ -988,6 +990,7 @@ mod tests {
             bottom_line_diatonic: 30,
             position_q: 0.0,
             measure_len_q: 3.0,
+            orphan_tie_stop: false,
         };
         let span = MeasureSpan {
             measure: 0,

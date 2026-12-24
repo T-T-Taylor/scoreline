@@ -549,7 +549,11 @@ path assumptions).
   in a played measure) are recovered into the score at their printed
   columns and staff pitches, so DTW places the dropped figure itself
   instead of jumping the following chord — and the playhead/highlights —
-  several notes ahead of the recording.
+  several notes ahead of the recording. After the warp is settled, a
+  recovered printed chord that is the missing start of a tie whose stop
+  the OMR did keep folds into that held note at the onset head instead of
+  becoming a second attack, so the highlight cannot fire before the
+  recording strikes the chord.
 * **Sheet geometry reconciles two sources of truth:** detection boxes
   are geometry ground truth, oemer's measures are time ground truth;
   each page's boxes are distributed across its measures proportionally

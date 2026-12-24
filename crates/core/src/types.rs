@@ -75,6 +75,12 @@ pub struct SheetNoteMeta {
     /// The measure's written length, in quarter notes. > 0 so the
     /// position fraction always divides.
     pub measure_len_q: f32,
+    /// MusicXML marks this note as a tie stop but the transcription
+    /// never saw a matching tie start (the OMR dropped that printed
+    /// segment). Recovery can fold an unmatched printed onset chord
+    /// back into this note instead of inventing a second attack.
+    #[serde(default)]
+    pub orphan_tie_stop: bool,
 }
 
 impl SheetNoteMeta {

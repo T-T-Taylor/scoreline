@@ -331,13 +331,7 @@ pub fn prepare_alignment_with_options(
     };
     let opening_unreliable = full_failure.is_none() && opening_is_unreliable(&score, &aligned);
     if full_failure.is_none() && !opening_unreliable {
-        return Ok(PreparedAlignment {
-            score,
-            notes,
-            strip,
-            aligned,
-            excerpt: None,
-        });
+        return Ok(finish_prepared(score, notes, strip, aligned, None));
     }
     let full_score = reliability_sum(&quality);
     let full_available = full_failure.is_none();
@@ -361,13 +355,7 @@ pub fn prepare_alignment_with_options(
             )?;
             let window_quality = window_aligned.quality(chroma);
             if window_quality.failures().is_empty() {
-                return Ok(PreparedAlignment {
-                    score,
-                    notes,
-                    strip,
-                    aligned: window_aligned,
-                    excerpt: None,
-                });
+                return Ok(finish_prepared(score, notes, strip, window_aligned, None));
             }
             window_score = reliability_sum(&window_quality);
             window_candidate = Some(window_aligned);
@@ -391,54 +379,175 @@ pub fn prepare_alignment_with_options(
                 if !excerpt_quality.failures().is_empty()
                     || excerpt_score <= full_score + OPENING_FALLBACK_MIN_GAIN
                 {
-                    return Ok(PreparedAlignment {
+                    return Ok(finish_prepared(
                         score,
                         notes,
-                        strip: strip_for_full.expect("full alignment keeps its strip"),
+                        strip_for_full.expect("full alignment keeps its strip"),
                         aligned,
-                        excerpt: None,
-                    });
+                        None,
+                    ));
                 }
             }
-            Ok(PreparedAlignment {
+            Ok(finish_prepared(
                 score,
-                notes: excerpt_notes,
-                strip: excerpt_strip,
-                aligned: excerpt_aligned,
-                excerpt: Some(excerpt),
-            })
+                excerpt_notes,
+                excerpt_strip,
+                excerpt_aligned,
+                Some(excerpt),
+            ))
         }
-        None if full_available => Ok(PreparedAlignment {
+        None if full_available => Ok(finish_prepared(
             score,
             notes,
-            strip: strip_for_full.expect("full alignment keeps its strip"),
+            strip_for_full.expect("full alignment keeps its strip"),
             aligned,
-            excerpt: None,
-        }),
+            None,
+        )),
         None if allow_unreliable_alignment => {
             let fallback_strip = strip_for_full.expect("override keeps its strip");
             if let Some(window_aligned) = window_candidate {
                 if window_score > full_score {
-                    return Ok(PreparedAlignment {
+                    return Ok(finish_prepared(
                         score,
                         notes,
-                        strip: fallback_strip,
-                        aligned: window_aligned,
-                        excerpt: None,
-                    });
+                        fallback_strip,
+                        window_aligned,
+                        None,
+                    ));
                 }
             }
-            Ok(PreparedAlignment {
-                score,
-                notes,
-                strip: fallback_strip,
-                aligned,
-                excerpt: None,
-            })
+            Ok(finish_prepared(score, notes, fallback_strip, aligned, None))
         }
         None => Err(ExportError::UnreliableAlignment {
             details: full_details,
         }),
+    }
+}
+
+/// Wraps a chosen alignment in [`PreparedAlignment`], folding recovered
+/// orphan tie starts into their held stop notes afterwards (only for a
+/// whole-score/window alignment, where `score` and `strip` are 1:1).
+fn finish_prepared(
+    mut score: TranscribedScore,
+    mut notes: Vec<scoreline_core::NoteEvent>,
+    mut strip: SheetStrip,
+    mut aligned: scoreline_alignment::AlignmentResult,
+    excerpt: Option<ScoreExcerptInfo>,
+) -> PreparedAlignment {
+    if excerpt.is_none() {
+        fold_orphan_tie_recoveries(&mut score, &mut strip, &mut aligned);
+        notes = score.notes.clone();
+    }
+    PreparedAlignment {
+        score,
+        notes,
+        strip,
+        aligned,
+        excerpt,
+    }
+}
+
+/// Folds a recovered printed tie-start chord into the held note its
+/// orphan tie stop already created.
+///
+/// The OMR sometimes keeps only a tie's stop segment (the MusicXML
+/// `<tie type="stop"/>` whose start it dropped); recovery then adds
+/// the unmatched printed onset chord as a fresh score note before
+/// alignment. DTW needs those separate printed onsets to build its
+/// warp, but left as two consecutive notes the recovery onset lands
+/// ahead of the recording's single strike (the 208.33 s C5+G5 report:
+/// onset light at 208.12 s, audio attack at 208.63 s). Once the warp
+/// is settled, move the onset note's window to the stop's aligned
+/// attack and keep the stop's held end, then drop the stop note and
+/// its continuation head so the tie lights once, at the attack, on
+/// its printed onset head.
+fn fold_orphan_tie_recoveries(
+    score: &mut TranscribedScore,
+    strip: &mut SheetStrip,
+    aligned: &mut scoreline_alignment::AlignmentResult,
+) {
+    if score.notes.len() != strip.notes.len() || score.notes.len() != aligned.timeline.notes.len() {
+        return;
+    }
+    const TIE_JOIN_EPS_S: f64 = 0.05;
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for stop in 0..score.notes.len() {
+        let Some(meta) = score.sheet.get(stop) else {
+            continue;
+        };
+        if !meta.orphan_tie_stop {
+            continue;
+        }
+        let stop_note = &score.notes[stop];
+        let onset = (0..stop).rev().find(|&index| {
+            let note = &score.notes[index];
+            let Some(onset_meta) = score.sheet.get(index) else {
+                return false;
+            };
+            !onset_meta.orphan_tie_stop
+                && note.pitch == stop_note.pitch
+                && note.track == stop_note.track
+                && note.start_time < stop_note.start_time - 1e-4
+                && (note.end_time - stop_note.start_time).abs() <= TIE_JOIN_EPS_S
+        });
+        if let Some(onset) = onset {
+            pairs.push((onset, stop));
+        }
+    }
+    if pairs.is_empty() {
+        return;
+    }
+    let find_aligned = |notes: &[scoreline_core::AlignedNoteEvent],
+                        note: &scoreline_core::NoteEvent|
+     -> Option<usize> {
+        notes.iter().position(|aligned_note| {
+            aligned_note.score_start.to_bits() == note.start_time.to_bits()
+                && aligned_note.pitch == note.pitch
+                && aligned_note.track == note.track
+        })
+    };
+    let mut remove_aligned: Vec<usize> = Vec::new();
+    for &(onset, stop) in &pairs {
+        let onset_note = score.notes[onset].clone();
+        let stop_note = score.notes[stop].clone();
+        score.notes[onset].end_time = score.notes[onset].end_time.max(stop_note.end_time);
+        if let (Some(onset_ai), Some(stop_ai)) = (
+            find_aligned(&aligned.timeline.notes, &onset_note),
+            find_aligned(&aligned.timeline.notes, &stop_note),
+        ) {
+            let stop_aligned = aligned.timeline.notes[stop_ai].clone();
+            let target = &mut aligned.timeline.notes[onset_ai];
+            target.score_end = stop_aligned.score_end;
+            target.audio_start = stop_aligned.audio_start;
+            target.audio_end = stop_aligned.audio_end;
+            target.confidence = target.confidence.max(stop_aligned.confidence);
+            remove_aligned.push(stop_ai);
+        }
+    }
+    remove_aligned.sort_unstable();
+    remove_aligned.dedup();
+    for index in remove_aligned.into_iter().rev() {
+        aligned.timeline.notes.remove(index);
+    }
+    aligned.timeline.notes.sort_by(|a, b| {
+        a.audio_start
+            .partial_cmp(&b.audio_start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut stops: Vec<usize> = pairs.iter().map(|&(_, stop)| stop).collect();
+    stops.sort_unstable();
+    stops.dedup();
+    for index in stops.into_iter().rev() {
+        score.notes.remove(index);
+        if index < score.sheet.len() {
+            score.sheet.remove(index);
+        }
+        if index < strip.notes.len() {
+            strip.notes.remove(index);
+        }
+        if index < strip.note_space.len() {
+            strip.note_space.remove(index);
+        }
     }
 }
 
@@ -1381,6 +1490,120 @@ mod tests {
             audio_span_seconds: 45.5,
         };
         assert!(check_alignment_quality(&wrong_piece).is_err());
+    }
+
+    #[test]
+    fn recovered_tie_start_folds_onto_the_stops_attack_after_alignment() {
+        // The OMR dropped the printed tie-start chord (recovered as a
+        // fresh note at 60.376) but kept its stop note at 61.0. DTW
+        // placed the recovered onset at 208.12 s, ahead of the single
+        // 208.63 s attack. Folding after alignment must move the
+        // onset light to 208.63 s, keep the stop's held end, and drop
+        // the continuation note/head without disturbing later notes.
+        use scoreline_core::{AlignedNoteEvent, AlignedTimeline, SheetNoteMeta};
+        use scoreline_sheet::{NoteSpot, NoteSpotOrigin, SheetStrip};
+
+        let note = |pitch, start, end| NoteEvent {
+            pitch,
+            start_time: start,
+            end_time: end,
+            velocity: 100,
+            track: 0,
+            instrument: None,
+        };
+        let meta = |orphan_tie_stop| SheetNoteMeta {
+            page: 0,
+            measure: 0,
+            staff: 1,
+            step: 0,
+            alter: 0,
+            octave: 5,
+            bottom_line_diatonic: 30,
+            position_q: 0.0,
+            measure_len_q: 4.0,
+            orphan_tie_stop,
+        };
+        let spot = |x| NoteSpot {
+            x,
+            y: 40.0,
+            half_w: 6.0,
+            half_h: 4.0,
+            pixels: vec![(0, 0)],
+            origin: NoteSpotOrigin::HeadInk,
+            track: 0,
+        };
+        let aligned =
+            |pitch, score_start, score_end, audio_start, audio_end, confidence| AlignedNoteEvent {
+                pitch,
+                audio_start,
+                audio_end,
+                score_start,
+                score_end,
+                velocity: 100,
+                track: 0,
+                confidence,
+            };
+        let mut score = TranscribedScore {
+            notes: vec![
+                note(72, 60.376, 61.0),
+                note(72, 61.0, 63.25),
+                note(60, 63.25, 63.8),
+            ],
+            sheet: vec![meta(false), meta(true), meta(false)],
+            pages: Vec::new(),
+            measures: Vec::new(),
+            staves_per_system: 1,
+        };
+        let mut strip = SheetStrip {
+            rgba: Vec::new(),
+            width: 320,
+            height: 60,
+            measures: Vec::new(),
+            measure_runs: Vec::new(),
+            notes: vec![Some(spot(100.0)), Some(spot(200.0)), Some(spot(300.0))],
+            skipped_notes: 0,
+            ink_snapped: 0,
+            inkless_notes: 0,
+            heads_matched: 2,
+            chord_completed: 0,
+            self_proved: 0,
+            rescued: 0,
+            unmatched_heads: 0,
+            rejected_cores: Vec::new(),
+            objects: Vec::new(),
+            heads: Vec::new(),
+            staff_rows: Vec::new(),
+            note_space: vec![Some(10.0), Some(10.0), Some(10.0)],
+            sliced_bands: Vec::new(),
+            band_headers: Vec::new(),
+        };
+        let mut aligned = scoreline_alignment::AlignmentResult {
+            timeline: AlignedTimeline::new(
+                vec![
+                    aligned(72, 60.376, 61.0, 208.124, 208.631, 0.22),
+                    aligned(72, 61.0, 63.25, 208.631, 210.999, 0.96),
+                    aligned(60, 63.25, 63.8, 210.999, 214.0, 0.9),
+                ],
+                523.0,
+                44_100,
+                Vec::new(),
+            ),
+            mean_path_cost: 0.2,
+        };
+        fold_orphan_tie_recoveries(&mut score, &mut strip, &mut aligned);
+
+        assert_eq!(score.notes.len(), 2, "continuation note folded away");
+        assert_eq!(score.sheet.len(), 2);
+        assert_eq!(strip.notes.len(), 2, "spots stay 1:1 with score notes");
+        assert_eq!(strip.note_space.len(), 2);
+        assert_eq!(score.notes[0].end_time, 63.25, "held tie end kept");
+        assert_eq!(strip.notes[0].as_ref().expect("onset spot").x, 100.0);
+        assert_eq!(aligned.timeline.notes.len(), 2);
+        let onset = &aligned.timeline.notes[0];
+        assert_eq!(onset.audio_start, 208.631, "moved onto the recorded attack");
+        assert_eq!(onset.audio_end, 210.999, "keeps the stop's held window");
+        assert_eq!(onset.score_end, 63.25);
+        assert_eq!(aligned.timeline.notes[1].audio_start, 210.999);
     }
 
     #[test]
