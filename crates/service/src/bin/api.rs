@@ -1780,6 +1780,16 @@ async fn attach_bundle_revision(state: &AppState, bundle_key: &str, response: &m
     }
 }
 
+/// Build identity for a cached preview bundle. The bundle format
+/// version is part of the token: when a deploy bumps `BUNDLE_VERSION`,
+/// an already-open tab's staleness probe must see a different revision
+/// even though the stale file on disk still has its old mtime. Without
+/// the version suffix the probe matches, the tab never reloads, and it
+/// keeps playing the pre-fix bundle until a full page refresh.
+fn preview_revision_token(modified_nanos: u128, bundle_version: u32) -> String {
+    format!("v{modified_nanos}-b{bundle_version}")
+}
+
 async fn bundle_revision(state: &AppState, bundle_key: &str) -> Option<String> {
     let path = state.storage.read_path(bundle_key).ok()?;
     let metadata = tokio::fs::metadata(&path).await.ok()?;
@@ -1788,7 +1798,7 @@ async fn bundle_revision(state: &AppState, bundle_key: &str) -> Option<String> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos();
-    Some(format!("v{unix}"))
+    Some(preview_revision_token(unix, preview::BUNDLE_VERSION))
 }
 
 /// The cheap staleness probe: the bundle's build identity without the
@@ -3093,6 +3103,15 @@ mod tests {
             "text/markdown; charset=utf-8"
         );
         assert_eq!(media_content_type("mystery"), "application/octet-stream");
+    }
+
+    #[test]
+    fn preview_revision_changes_when_bundle_version_bumps() {
+        assert_eq!(preview_revision_token(123, 55), "v123-b55");
+        assert_ne!(
+            preview_revision_token(123, 55),
+            preview_revision_token(123, 56)
+        );
     }
 
     #[test]

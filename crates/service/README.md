@@ -345,7 +345,9 @@ holds an HTTP request open for the minutes-long OMR pass. Poll
 202 carries `{ "state": "building", "progress": {…} }`, 200 streams the
 finished bundle, and 500 `{ "error": "…" }` reports a failed build. The
 older `GET /preview-progress`, `GET /preview-version` and mask endpoints
-remain available.
+remain available. The preview-version revision includes the bundle format
+version, so a `BUNDLE_VERSION` bump still reads as stale to an already-open
+tab and triggers a rebuild instead of leaving it on the old bundle.
 
 Before a bundle is built (in preview and in render/export jobs), the
 alignment must pass the note-level reliability guard in
