@@ -104,11 +104,12 @@ pub struct Head {
     pub cy: f32,
     pub kind: HeadKind,
     /// Set when the strip matcher paired this exact head to a score
-    /// note. Contrast with spot-ellipse overlap: a head may sit inside
-    /// a neighbour's half-size box (a fused-second head 8 px away rides
-    /// its mate's tall window) while remaining unclaimed — the being
-    /// claimed test downstream is "was this head matched", not "is it
-    /// near a spot".
+    /// note, or when a tied continuation head was claimed by its
+    /// merged note's start-head highlight. Contrast with spot-ellipse
+    /// overlap: a head may sit inside a neighbour's half-size box (a
+    /// fused-second head 8 px away rides its mate's tall window) while
+    /// remaining unclaimed — the being claimed test downstream is "was
+    /// this head matched", not "is it near a spot".
     pub matched: bool,
 }
 

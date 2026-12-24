@@ -541,7 +541,10 @@ path assumptions).
   note, and consecutive untranscribed ghost heads with fewer attacks
   than heads are read in print order between their lit neighbours, so
   a dropped beamed run lights as the paper crosses it instead of
-  appearing behind the playhead. Before alignment, detected head runs
+  appearing behind the playhead. A tie's merged note lights only its
+  onset head: the printed continuation head at the later column is
+  claimed by that held light and stays dark instead of re-lighting at
+  the end of the tie. Before alignment, detected head runs
   the OMR dropped (two or more same-staff unmatched heads close together
   in a played measure) are recovered into the score at their printed
   columns and staff pitches, so DTW places the dropped figure itself

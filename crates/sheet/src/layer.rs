@@ -412,6 +412,7 @@ impl SheetLayer {
             }
             cursor = end + 1;
         }
+        Self::claim_tie_continuation_heads(&mut strip.heads, &highlights, &scroll);
         Self::adopt_orphan_heads(&mut highlights, &mut strip.heads, &mut max_window);
         Self::adopt_untimed_ghost_heads(
             &mut highlights,
@@ -595,6 +596,44 @@ impl SheetLayer {
             anchors,
             qa,
         })
+    }
+
+    /// Claims the printed continuation heads of a tie for the merged
+    /// note's start-head highlight.
+    ///
+    /// The parser merges tied segments into one sounding note placed
+    /// at its start head, so the tie's later printed head stays
+    /// unmatched. Left unclaimed, orphan/ghost adoption recognizes it
+    /// as a head in a played measure and lights it as a fresh chord
+    /// member when the playhead reaches the later column — the 151.7 s
+    /// report, where a held G lit again at the end of its tie instead
+    /// of staying a light that began at its onset. A head on the same
+    /// pitch row to the right of a highlight, read while that
+    /// highlight's window still sounds, is such a continuation: it is
+    /// the same note, not a new attack, so mark it claimed.
+    fn claim_tie_continuation_heads(
+        heads: &mut [crate::ink::Head],
+        highlights: &[Highlight],
+        scroll: &ScrollMap,
+    ) {
+        const TIE_EDGE_MARGIN_S: f64 = MIN_VISIBLE_SECONDS * 0.5;
+        for head in heads.iter_mut() {
+            if head.matched || !head_can_light(head) {
+                continue;
+            }
+            let read_time = scroll.t_at(head.cx);
+            let is_continuation = highlights.iter().any(|highlight| {
+                let spot = &highlight.spot;
+                let row_tolerance = (spot.half_h * 0.35).max(2.0);
+                head.cx > spot.x + 1.0
+                    && (head.cy - spot.y).abs() <= row_tolerance
+                    && read_time > highlight.audio_start + TIE_EDGE_MARGIN_S
+                    && read_time < highlight.audio_end - TIE_EDGE_MARGIN_S
+            });
+            if is_continuation {
+                head.matched = true;
+            }
+        }
     }
 
     /// Chord adoption: a printed notehead the transcription missed
@@ -2543,6 +2582,114 @@ mod tests {
             (ghost.audio_end - 3.0).abs() < 1e-6,
             "ghost shares the chord release: {}",
             ghost.audio_end
+        );
+    }
+
+    #[test]
+    fn a_tied_notes_continuation_head_is_not_relit_at_the_later_column() {
+        // Report at 151.69 s: G5 is tied from one bar into the next,
+        // where C5 re-strikes at the barline. The tie's stop head
+        // prints right beside C5 but is the same held G5 — it must
+        // stay dark instead of lighting as a fresh chord ghost when
+        // the playhead reaches the end of the tie.
+        let pixels: Vec<(i32, i32)> = (0..4)
+            .flat_map(|y| (0..6).map(move |x| (x, y)))
+            .collect();
+        let head = |cx: f32, cy: f32, matched: bool| crate::ink::Head {
+            object_index: 0,
+            pixels: pixels.clone(),
+            cx,
+            cy,
+            kind: crate::ink::HeadKind::Filled,
+            matched,
+        };
+        let spot = |x: f32, y: f32| NoteSpot {
+            x,
+            y,
+            half_w: 14.0,
+            half_h: 10.5,
+            pixels: pixels.clone(),
+            origin: NoteSpotOrigin::HeadInk,
+            track: 0,
+        };
+        let timeline =
+            AlignedTimeline::new(vec![aligned(0.0, 0), aligned(4.0, 0)], 10.0, 44_100, vec![])
+                .with_score_map((0..=10).map(|f| f as f64).collect(), 1.0);
+        let measures = vec![crate::strip::MeasureBox {
+            measure: 0,
+            x0: 0.0,
+            x1: 400.0,
+            score_start: 0.0,
+            score_end: 4.0,
+            band: 0,
+        }];
+        let scroll = ScrollMap::build_with_anchors(&measures, &timeline, &[]);
+        let mut heads = vec![
+            head(100.0, 50.0, true),  // G5 onset, claimed by the score
+            head(250.0, 148.0, true), // C5 re-strike at the next bar
+            head(250.0, 50.0, false), // the tied G5 continuation head
+        ];
+        let mut highlights = vec![
+            Highlight {
+                audio_start: 0.0,
+                audio_end: 4.0,
+                spot: spot(100.0, 50.0),
+            },
+            Highlight {
+                audio_start: 2.5,
+                audio_end: 3.5,
+                spot: spot(250.0, 148.0),
+            },
+        ];
+        SheetLayer::claim_tie_continuation_heads(&mut heads, &highlights, &scroll);
+        assert!(heads[2].matched, "tie continuation claimed by the held note");
+        assert!(heads[1].matched, "chord head keeps its claim");
+
+        let mut strip = SheetStrip {
+            rgba: Vec::new(),
+            width: 400,
+            height: 200,
+            measures,
+            measure_runs: Vec::new(),
+            notes: Vec::new(),
+            skipped_notes: 0,
+            ink_snapped: 0,
+            inkless_notes: 0,
+            heads_matched: 2,
+            chord_completed: 0,
+            self_proved: 0,
+            rescued: 0,
+            unmatched_heads: 1,
+            rejected_cores: Vec::new(),
+            objects: Vec::new(),
+            heads,
+            staff_rows: vec![vec![
+                40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 140.0, 150.0, 160.0, 170.0,
+            ]],
+            note_space: vec![Some(10.0)],
+            sliced_bands: Vec::new(),
+            band_headers: Vec::new(),
+        };
+        let mut max_window = 4.0;
+        SheetLayer::adopt_orphan_heads(&mut highlights, &mut strip.heads, &mut max_window);
+        SheetLayer::adopt_untimed_ghost_heads(
+            &mut highlights,
+            &strip,
+            &[],
+            &scroll,
+            &[0.0, 2.5, 4.0],
+            &mut max_window,
+        );
+        assert_eq!(
+            highlights.len(),
+            2,
+            "no late tie-continuation light: {highlights:?}"
+        );
+        assert!(
+            !highlights
+                .iter()
+                .any(|h| h.spot.x == 250.0 && h.spot.y == 50.0),
+            "the tie's stop head stays dark: {highlights:?}"
         );
     }
 
