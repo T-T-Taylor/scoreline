@@ -88,6 +88,9 @@
   interface ThemeState {
     background: string;
     note_colors: string[];
+    falling_hand_colors: boolean;
+    right_hand_color: string;
+    left_hand_color: string;
     active_color: string;
     highlight_effect: HighlightEffect;
     grid_color: string;
@@ -205,6 +208,9 @@
     return {
       background: "#0E0E13",
       note_colors: ["#41D1A7"],
+      falling_hand_colors: false,
+      right_hand_color: "#41D1A7",
+      left_hand_color: "#6EC1E4",
       active_color: "#FFFFFF",
       highlight_effect: "glow",
       grid_color: "#26262F",
@@ -314,6 +320,11 @@
         const colors = raw.note_colors.filter(isHexColor);
         if (colors.length > 0) next.note_colors = colors;
       }
+      if (typeof raw.falling_hand_colors === "boolean") {
+        next.falling_hand_colors = raw.falling_hand_colors;
+      }
+      if (isHexColor(raw.right_hand_color)) next.right_hand_color = raw.right_hand_color;
+      if (isHexColor(raw.left_hand_color)) next.left_hand_color = raw.left_hand_color;
       if (isHexColor(raw.active_color)) next.active_color = raw.active_color;
       if (
         typeof raw.highlight_effect === "string" &&
@@ -545,6 +556,9 @@
       theme: {
         background: theme.background,
         note_colors: [...theme.note_colors],
+        falling_hand_colors: theme.falling_hand_colors,
+        right_hand_color: theme.right_hand_color,
+        left_hand_color: theme.left_hand_color,
         active_color: theme.active_color,
         highlight_effect: theme.highlight_effect,
         grid_color: theme.grid_color,
@@ -1136,6 +1150,14 @@
     if (colors.length === 0) return theme.active_color;
     const index = ((track % colors.length) + colors.length) % colors.length;
     return colors[index] || theme.active_color;
+  }
+
+  // Falling notes can color by hand instead of by source track: staff 1
+  // (track % 16 === 0, the upper staff) is the right hand; lower staves
+  // are the left hand. Sheet-scroll highlighting keeps trackColorHex.
+  function fallingColorHex(track: number): string {
+    if (!theme.falling_hand_colors) return trackColorHex(track);
+    return track % 16 === 0 ? theme.right_hand_color : theme.left_hand_color;
   }
 
   function setTrackColor(track: number, value: string) {
@@ -2332,6 +2354,9 @@
       customWidth,
       customHeight,
       theme.active_color,
+      theme.falling_hand_colors,
+      theme.right_hand_color,
+      theme.left_hand_color,
       theme.highlight_effect,
       theme.grid_color,
       theme.show_line,
@@ -3040,7 +3065,7 @@
         lit[pitch - MIN_PITCH] = note.track;
       }
     }
-    const trackRgba = (track: number) => parseHexColor(trackColorHex(track));
+    const trackRgba = (track: number) => parseHexColor(fallingColorHex(track));
     const keyTint = (track: number, pitch: number): Rgba =>
       effect === "glow"
         ? trackRgba(track)
@@ -3178,7 +3203,7 @@
       const top = Math.max(yTop, 0);
       const bottom = Math.min(yBottom, keyTop);
       if (!(bottom > top)) continue;
-      const base = parseHexColor(trackColorHex(note.track));
+      const base = parseHexColor(fallingColorHex(note.track));
       const alpha = base.a * overlayOpacity;
       const sounding = note.audio_start <= now;
       const seed = effectSeed(note.audio_start, note.pitch + note.track * 13.0 + 1.0);
@@ -3864,6 +3889,9 @@
     return {
       background: theme.background,
       note_colors: [...theme.note_colors],
+      falling_hand_colors: theme.falling_hand_colors,
+      right_hand_color: theme.right_hand_color,
+      left_hand_color: theme.left_hand_color,
       active_color: theme.active_color,
       highlight_effect: theme.highlight_effect,
       grid_color: theme.grid_color,
@@ -4141,6 +4169,51 @@
                         {variant.label}
                       </button>
                     {/each}
+                  </div>
+                  <div class="panel-section hand-color-section">
+                    <label class="check-field">
+                      <input
+                        type="checkbox"
+                        checked={theme.falling_hand_colors}
+                        onchange={(event: Event) =>
+                          (theme.falling_hand_colors = (
+                            event.currentTarget as HTMLInputElement
+                          ).checked)}
+                      />
+                      <span>Different colors for right and left hands</span>
+                    </label>
+                    {#if theme.falling_hand_colors}
+                      <div class="hand-colors">
+                        <label class="color-field">
+                          <input
+                            type="color"
+                            value={theme.right_hand_color}
+                            oninput={(event: Event) =>
+                              (theme.right_hand_color = (
+                                event.currentTarget as HTMLInputElement
+                              ).value)}
+                          />
+                          <span>Right hand</span>
+                          <code class="color-code">{theme.right_hand_color}</code>
+                        </label>
+                        <label class="color-field">
+                          <input
+                            type="color"
+                            value={theme.left_hand_color}
+                            oninput={(event: Event) =>
+                              (theme.left_hand_color = (
+                                event.currentTarget as HTMLInputElement
+                              ).value)}
+                          />
+                          <span>Left hand</span>
+                          <code class="color-code">{theme.left_hand_color}</code>
+                        </label>
+                      </div>
+                      <p class="hint">
+                        Upper staff (track 1) is treated as the right hand; lower staff (track 2)
+                        as the left hand. Sheet scroll keeps its track colors.
+                      </p>
+                    {/if}
                   </div>
                 {/if}
               </div>
@@ -4455,6 +4528,12 @@
                     <code class="color-code">{trackColorHex(track)}</code>
                   </label>
                 {/each}
+                {#if style === "falling" && theme.falling_hand_colors}
+                  <p class="hint">
+                    Right/left hand colors are on in Style → Falling notes. These track colors
+                    still apply to Sheet scroll.
+                  </p>
+                {/if}
                 <label class="color-field">
                   <input
                     type="color"

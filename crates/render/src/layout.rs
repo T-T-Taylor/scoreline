@@ -165,7 +165,7 @@ fn note_effect_color(theme: &Theme, base: Color, note: &AlignedNoteEvent, now: f
 /// Halo color behind a sounding note under each effect.
 fn note_effect_glow(theme: &Theme, note: &AlignedNoteEvent, now: f64) -> Color {
     let seed = note_effect_seed(note);
-    let base = theme.track_color(note.track);
+    let base = theme.falling_color(note.track);
     match theme.highlight_effect {
         HighlightEffect::Glow => base,
         HighlightEffect::Fire => FIRE_FLAME.lerp(FIRE_GOLD, 0.35 * flicker(now, seed + 1.3)),
@@ -178,7 +178,7 @@ fn note_effect_glow(theme: &Theme, note: &AlignedNoteEvent, now: f64) -> Color {
 
 /// Color of a pressed key under the theme's light-up effect.
 fn key_effect_color(theme: &Theme, track: u16, pitch: u8, now: f64) -> Color {
-    let base = theme.track_color(track);
+    let base = theme.falling_color(track);
     if theme.highlight_effect == HighlightEffect::Glow {
         return base;
     }
@@ -739,7 +739,7 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
             continue;
         }
 
-        let base = theme.track_color(note.track);
+        let base = theme.falling_color(note.track);
         let alpha = base.a * opacity;
         let sounding = note.audio_start <= ctx.now;
         let painted = if sounding {
@@ -1080,6 +1080,66 @@ mod tests {
         };
         let frozen = falling_quads(&ctx(&timeline, &frozen_config, 0.0));
         assert_eq!(notes(&frozen).len(), 0, "notes at the line collapse to nothing");
+    }
+
+    #[test]
+    fn falling_hand_colors_recolor_notes_and_lit_keys_when_enabled() {
+        let timeline = timeline(vec![
+            aligned_note(60, 1.0, 1.5, 0), // right hand, track 0
+            aligned_note(48, 1.1, 1.5, 1), // left hand, track 1
+        ]);
+        let right = Color::from_hex("#FF0000").unwrap();
+        let left = Color::from_hex("#0000FF").unwrap();
+        let theme = scoreline_core::Theme {
+            falling_hand_colors: true,
+            right_hand_color: right,
+            left_hand_color: left,
+            ..scoreline_core::Theme::default()
+        };
+        let config = RenderConfig {
+            theme,
+            falling_style: FallingStyle::Neon,
+            ..RenderConfig::default()
+        };
+        let quads = falling_quads(&ctx(&timeline, &config, 0.0));
+        let bodies = notes(&quads);
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        assert!(
+            bodies.iter().any(|q| q.color.r == right.r && q.color.a == 0.7),
+            "right-hand note is red: {bodies:?}"
+        );
+        assert!(
+            bodies.iter().any(|q| q.color.b == left.b && q.color.a == 0.7),
+            "left-hand note is blue: {bodies:?}"
+        );
+
+        // Sounding notes recolor their pressed keys with the same hand colors.
+        let sounding = falling_quads(&ctx(&timeline, &config, 1.2));
+        let lit = keys(&sounding, QuadKind::KeyLit);
+        assert!(
+            lit.iter().any(|q| q.color.r > 0.9 && q.color.b < 0.1),
+            "right-hand key lit red: {lit:?}"
+        );
+        assert!(
+            lit.iter().any(|q| q.color.b > 0.9 && q.color.r < 0.1),
+            "left-hand key lit blue: {lit:?}"
+        );
+
+        // With the toggle off both hands return to the track palette.
+        let off = RenderConfig {
+            theme: scoreline_core::Theme {
+                falling_hand_colors: false,
+                ..config.theme.clone()
+            },
+            ..config
+        };
+        let plain = falling_quads(&ctx(&timeline, &off, 0.0));
+        let plain_bodies = notes(&plain);
+        assert_eq!(plain_bodies.len(), 2);
+        let track = scoreline_core::Theme::default().track_color(0);
+        assert!(plain_bodies
+            .iter()
+            .all(|q| q.color.r == track.r && q.color.g == track.g && q.color.b == track.b));
     }
 
     #[test]

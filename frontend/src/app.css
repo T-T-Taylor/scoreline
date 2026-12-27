@@ -1309,6 +1309,16 @@ textarea {
   white-space: nowrap;
 }
 
+.tool-panel .hand-color-section {
+  padding: 0.15rem 0 0;
+  border-bottom: none;
+}
+
+.hand-colors {
+  display: grid;
+  gap: 0.45rem;
+}
+
 .color-field {
   display: flex;
   align-items: center;

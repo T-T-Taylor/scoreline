@@ -488,6 +488,12 @@ path assumptions).
   Three variants (`RenderConfig.falling_style`: `classic`, `neon`,
   `minimal`) restyle the keybed, notes and guides, and `Theme.show_line`
   toggles the strike line (and the sheet playhead) independently.
+  Falling notes can optionally color by hand instead of by source track:
+  with `Theme.falling_hand_colors` on, notes and lit keys use
+  `right_hand_color` for staff 1 / track 0 (the upper staff) and
+  `left_hand_color` for lower staves (track 1), while sheet mode keeps
+  `note_colors`. The toggle and both colors live in Style → Falling
+  notes and persist with the editor/export theme.
 * **Light-up effects (`Theme.highlight_effect`, CLI `--highlight-effect`):**
   `glow` (default) keeps the selected colors. `fire` ignites sounding notes
   and pressed keys with ember/orange/gold flicker, flame tongues, and rising

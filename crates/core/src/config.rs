@@ -389,6 +389,17 @@ pub struct Theme {
     pub background: Color,
     /// One color per source track; index cycles if tracks exceed the list.
     pub note_colors: Vec<Color>,
+    /// When true, falling notes and their lit keys color by hand instead
+    /// of by `note_colors`: the upper staff (track index 0, i.e. track %
+    /// 16 == 0) uses `right_hand_color`, lower staves use
+    /// `left_hand_color`. Sheet mode keeps `note_colors`.
+    pub falling_hand_colors: bool,
+    /// Right-hand color for falling notes when `falling_hand_colors` is
+    /// on (upper staff / track 0).
+    pub right_hand_color: Color,
+    /// Left-hand color for falling notes when `falling_hand_colors` is
+    /// on (lower staff / track 1).
+    pub left_hand_color: Color,
     /// Color for the currently-sounding part of a note.
     pub active_color: Color,
     /// Animated light-up effect for sounding notes, pressed keys, and
@@ -434,6 +445,22 @@ impl Theme {
             n => self.note_colors[(track as usize) % n],
         }
     }
+
+    /// Color for a falling note (and its lit key). With
+    /// `falling_hand_colors` on, staff 1 / track 0 is the right hand and
+    /// lower staves are the left hand (MusicXML tracks are
+    /// `part * 16 + (staff - 1)`); otherwise this is [`Self::track_color`].
+    pub fn falling_color(&self, track: u16) -> Color {
+        if self.falling_hand_colors {
+            if track % 16 == 0 {
+                self.right_hand_color
+            } else {
+                self.left_hand_color
+            }
+        } else {
+            self.track_color(track)
+        }
+    }
 }
 
 impl Default for Theme {
@@ -447,6 +474,9 @@ impl Default for Theme {
         Self {
             background: hex("#0E0E13"),
             note_colors: vec![hex("#41D1A7")], // mint green, all tracks
+            falling_hand_colors: false,
+            right_hand_color: hex("#41D1A7"), // mint green
+            left_hand_color: hex("#6EC1E4"),  // sky blue
             active_color: Color::WHITE,
             highlight_effect: HighlightEffect::Glow,
             grid_color: hex("#26262F"),
@@ -668,6 +698,11 @@ mod tests {
         assert!(theme.show_line);
         // Themes saved before light-up effects existed glow as before.
         assert_eq!(theme.highlight_effect, HighlightEffect::Glow);
+        // Themes saved before falling hand colors existed keep one track
+        // color until the user turns the feature on.
+        assert!(!theme.falling_hand_colors);
+        assert_eq!(theme.right_hand_color, Theme::default().right_hand_color);
+        assert_eq!(theme.left_hand_color, Theme::default().left_hand_color);
     }
 
     #[test]
@@ -722,6 +757,42 @@ mod tests {
                 "track {track} must share the accent"
             );
         }
+    }
+
+    #[test]
+    fn falling_hand_colors_apply_only_when_enabled() {
+        let right = parse_hex_color("#FF0000").unwrap();
+        let left = parse_hex_color("#0000FF").unwrap();
+        let theme = Theme {
+            falling_hand_colors: true,
+            right_hand_color: right,
+            left_hand_color: left,
+            note_colors: vec![parse_hex_color("#00FF00").unwrap()],
+            ..Theme::default()
+        };
+        assert_eq!(
+            theme.falling_color(0),
+            right,
+            "staff 1 / track 0 = right hand"
+        );
+        assert_eq!(
+            theme.falling_color(16),
+            right,
+            "part 1 staff 1 = right hand"
+        );
+        assert_eq!(theme.falling_color(1), left, "staff 2 / track 1 = left hand");
+        assert_eq!(
+            theme.falling_color(17),
+            left,
+            "part 1 staff 2 = left hand"
+        );
+
+        let off = Theme {
+            falling_hand_colors: false,
+            ..theme
+        };
+        assert_eq!(off.falling_color(0), parse_hex_color("#00FF00").unwrap());
+        assert_eq!(off.falling_color(1), parse_hex_color("#00FF00").unwrap());
     }
 
     #[test]
