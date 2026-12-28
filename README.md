@@ -560,7 +560,12 @@ path assumptions).
   and is left for that held light instead of being recovered as a new
   attack (a head at that note's release boundary is just engraving error
   away from the printed end, so the first note of a dropped beamed run
-  that starts there is still recovered).
+  that starts there is still recovered; a run whose first head repeats the
+  held note's pitch — the E5 starting the 3:25 beamed E5–D5–G4 figure
+  after a held E5 chord — is still a dropped melodic run when another
+  unclaimed head sits in a different column and staff row beside it, and
+  its recovered attack snaps to the held note's release so the chord
+  ends exactly when the run's first head sounds).
   After the warp is settled, a recovered printed chord that is the
   missing start of a tie whose stop the OMR did keep folds into that held
   note at the onset head instead of becoming a second attack, so the

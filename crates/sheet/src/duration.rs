@@ -273,22 +273,75 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
         // dropped beamed figure that starts where the previous note
         // releases, the 192.89 s measure) is off by only engraving
         // error from the printed end and is a new attack, not a tie.
+        //
+        // A head that starts a dropped melodic run — another unclaimed
+        // notehead on the same staff at a different printed column and
+        // staff row in this measure — is a new attack even when it
+        // repeats the held note's pitch and the box fraction puts its
+        // column inside the held span: the 205.26 s E5 begins the
+        // beamed E5-D5-G4 run right after the held E5 chord releases.
+        // Tie-stop heads repeat the held pitch row or stack in one
+        // column, with no dropped melodic neighbour beside them.
+        let head_staff = |cy: f32| -> Option<usize> {
+            (0..rows.len() / 5).find(|&index| {
+                let top = rows[index * 5];
+                let bottom = rows[index * 5 + 4];
+                let reach = ((bottom - top) / 4.0).max(1.0) * 3.0;
+                cy >= top - reach && cy <= bottom + reach
+            })
+        };
+        let starts_dropped_run = strip.heads.iter().enumerate().any(|(other_index, other)| {
+            if other_index == head_index || other.matched || !crate::layer::head_can_light(other) {
+                return false;
+            }
+            let dx = (other.cx - head.cx).abs();
+            if dx <= space * 0.5
+                || dx > space * 4.5
+                || (other.cy - head.cy).abs() <= space * 0.4
+            {
+                return false;
+            }
+            if box_at_x(other.cx) != Some(box_index) || head_staff(other.cy) != Some(staff_index) {
+                return false;
+            }
+            !strip.notes.iter().flatten().any(|spot| {
+                (spot.x - other.cx).abs() <= spot.half_w * 2.0
+                    && (spot.y - other.cy).abs() <= spot.half_h * 2.5
+            })
+        });
         let seconds_per_px = (box_.score_end - box_.score_start) / f64::from(width);
         let boundary_margin = f64::from(space * 0.5) * seconds_per_px;
         let track = ref_note.track;
-        let is_tie_continuation = score.notes.iter().enumerate().any(|(index, note)| {
-            let Some(Some(spot)) = strip.notes.get(index) else {
-                return false;
-            };
-            note.pitch == pitch as u8
-                && note.track == track
-                && spot.x < head.cx - 1.0
-                && note.start_time < start_time - 1e-4
-                && start_time < note.end_time - boundary_margin
-        });
-        if is_tie_continuation {
-            continue;
-        }
+        let held_through = score
+            .notes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, note)| {
+                let Some(Some(spot)) = strip.notes.get(index) else {
+                    return None;
+                };
+                (note.pitch == pitch as u8
+                    && note.track == track
+                    && spot.x < head.cx - 1.0
+                    && note.start_time < start_time - 1e-4
+                    && start_time < note.end_time - boundary_margin)
+                    .then_some(note.end_time)
+            })
+            .fold(None, |best: Option<f64>, end| {
+                Some(best.map_or(end, |best| best.max(end)))
+            });
+        let start_time = match held_through {
+            Some(end_time) if starts_dropped_run => {
+                // The printed column is the release boundary, not a tie
+                // stop: pull the recovered attack up to the held note's
+                // end so the two do not overlap in the score clock (the
+                // held chord releases exactly when the run's first head
+                // sounds).
+                start_time.max(end_time)
+            }
+            Some(_) => continue,
+            None => start_time,
+        };
         let measure_frac = if span.duration > 0.0 {
             ((start_time - span.start_time) / span.duration).clamp(0.0, 1.0)
         } else {
@@ -1222,6 +1275,34 @@ mod tests {
             score.notes[1].start_time
         );
         assert_eq!(score.notes[2].pitch, 67, "second head sits on G4");
+        assert!(strip.heads.iter().all(|head| head.matched));
+    }
+
+    #[test]
+    fn a_repeated_pitch_run_starting_inside_the_held_span_is_recovered_at_release() {
+        // The 205.26 s beamed E5-D5-G4 run: the OMR dropped all three
+        // heads, and the first E5 repeats the held E5 chord's pitch.
+        // The box fraction maps its column to ~1.84 s — inside the
+        // held note's 0..2.0 s span by more than half a space because
+        // the engraving's lead-in margin skews the measure — so the
+        // tie guard must recognize the dropped melodic run beside it,
+        // recover it at the release boundary (not overlapping the
+        // held note), and leave true tie stops alone.
+        let mut strip = recovery_strip(vec![
+            recovery_head(106.0, 45.0),
+            recovery_head(130.0, 40.0),
+        ]);
+        let mut score = measure_score();
+        score.notes[0].end_time = 2.0;
+        recover_omitted_heads(&mut score, &mut strip);
+        assert_eq!(score.notes.len(), 3, "dropped run heads become notes");
+        assert_eq!(score.notes[1].pitch, 65, "first head repeats the held pitch");
+        assert!(
+            (score.notes[1].start_time - 2.0).abs() < 1e-9,
+            "snapped to the held note's release: {}",
+            score.notes[1].start_time
+        );
+        assert_eq!(score.notes[2].pitch, 67, "second head steps down the staff");
         assert!(strip.heads.iter().all(|head| head.matched));
     }
 
