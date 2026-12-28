@@ -35,6 +35,7 @@
     readPlaybackPosition,
     writePlaybackPosition,
   } from "./playbackStorage";
+  import { isPlayInterruption } from "./playbackErrors";
   import {
     readEditorSettings,
     writeEditorSettings,
@@ -2179,6 +2180,7 @@
     editorError = "";
     if (video.paused) {
       video.play().catch((error) => {
+        if (isPlayInterruption(error)) return;
         editorError = error instanceof Error ? error.message : "Playback could not start.";
       });
     } else {
