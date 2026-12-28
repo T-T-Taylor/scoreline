@@ -561,7 +561,12 @@ path assumptions).
   After the warp is settled, a recovered printed chord that is the
   missing start of a tie whose stop the OMR did keep folds into that held
   note at the onset head instead of becoming a second attack, so the
-  highlight cannot fire before the recording strikes the chord.
+  highlight cannot fire before the recording strikes the chord. A
+  repeated chord that shares its pitch classes with the chord before it
+  keeps the attack that voices all its members instead of letting a
+  single-note or subset group printed after it steal that strike, so the
+  chord lights on its own attack rather than interpolating early from
+  the preceding sustain.
 * **Sheet geometry reconciles two sources of truth:** detection boxes
   are geometry ground truth, oemer's measures are time ground truth;
   each page's boxes are distributed across its measures proportionally

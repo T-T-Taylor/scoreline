@@ -4838,12 +4838,60 @@ fn assign_onsets_to_attacks(
     // Reconstruct: the last state is the cheapest over every ceiling
     // (states are prefix-minimum closed), walk back.
     let mut decisions: Vec<Option<usize>> = vec![None; groups.len()];
-    let mut knots: Vec<(f64, f64, f64)> = Vec::new();
     let mut k = a_count;
     for g in (0..groups.len()).rev() {
         let cell = back[g][k];
         decisions[g] = cell.decision;
-        if let Some(j) = cell.decision {
+        k = cell.prev_k;
+    }
+    // A skipped multi-pitch chord can be parked inside the previous
+    // chord's sustain when both share pitch classes, putting its real
+    // attack beyond the normal reach (and beyond the earlier attack
+    // that already voices those classes). If the immediately following
+    // printed group is only a subset of that chord and has claimed the
+    // attack that voices the whole chord, the chord owns the strike:
+    // give it the attack and let the subset group ride interpolation
+    // (or the unclaimed-attack pass below). Without this, the repeated
+    // C+G dyad at 2:31 lit while the preceding sustain still sounded,
+    // and the single C after it stole the dyad's actual attack.
+    const SUBSET_RESCUE_MIN_GAP_S: f64 = 0.10;
+    let subset_rescue_max = LONG_RESCUE_REACH as f64 * SHIFT_STEP as f64 * hop;
+    for g in 0..groups.len() {
+        if decisions[g].is_some() {
+            continue;
+        }
+        let pcs = &group_pcs[g];
+        if pcs.len() < 2 {
+            continue;
+        }
+        let h = g + 1;
+        if h >= groups.len() {
+            continue;
+        }
+        let Some(j) = decisions[h] else {
+            continue;
+        };
+        let h_pcs = &group_pcs[h];
+        if h_pcs.is_empty() || h_pcs.len() >= pcs.len() || !h_pcs.iter().all(|pc| pcs.contains(pc))
+        {
+            continue;
+        }
+        let start = aligned[groups[g].1[0]].audio_start;
+        let attack_t = attacks[j];
+        let gap = attack_t - start;
+        if gap <= SUBSET_RESCUE_MIN_GAP_S || gap > subset_rescue_max {
+            continue;
+        }
+        let af = frame_of(attack_t);
+        if !pcs.iter().all(|&pc| pc_presence(pc, af) >= 0.5) {
+            continue;
+        }
+        decisions[g] = Some(j);
+        decisions[h] = None;
+    }
+    let mut knots: Vec<(f64, f64, f64)> = Vec::new();
+    for g in 0..groups.len() {
+        if let Some(j) = decisions[g] {
             let attack_t = attacks[j];
             let start = aligned[groups[g].1[0]].audio_start;
             // Every matched group pins a knot, however small the δ:
@@ -4864,7 +4912,6 @@ fn assign_onsets_to_attacks(
             // the sustain at 42.720.
             knots.push((groups[g].0, attack_t - start, start));
         }
-        k = cell.prev_k;
     }
     // Second chance for groups the voiced gate skipped: if an attack
     // is still UNCLAIMED and lies rhythmically between the group's
@@ -6924,6 +6971,79 @@ mod tests {
         assert!(
             (target - 1.00).abs() < 0.02,
             "unclaimed 1.00 attack should pin the skipped middle note: {target:.3}"
+        );
+    }
+
+    #[test]
+    fn a_skipped_repeated_chord_reclaims_its_attack_from_the_following_subset_note() {
+        // The medley's 2:31 repeated C+G dyads: the first dyad (G4+C5)
+        // sounds at 0.50; the next printed dyad (C5+G5) shares its pitch
+        // classes, so stage 1 parks it inside that sustain at 1.00 — an
+        // attack in ordinary reach (0.50) is already used by the first
+        // dyad, while the real strike at 2.00 lies beyond reach and
+        // sustain rescue. The single C after it sits on 2.00 and would
+        // steal the strike, leaving the dyad to interpolate early from
+        // 0.50 and light before the recording attacks it. The full chord
+        // owns the attack; the single C stays unmatched.
+        const HOP: f64 = 0.01;
+        let total = 400_usize;
+        let mut frames = vec![[0.0_f32; 12]; total];
+        for f in 20..=290 {
+            let wobble = 1.0 + 0.01 * (f % 3) as f32;
+            frames[f][0] = wobble;
+            frames[f][7] = wobble;
+        }
+        for f in 291..total {
+            frames[f][2] = 1.0;
+        }
+        let note = |pitch: u8, score: f64, audio: f64| AlignedNoteEvent {
+            pitch,
+            audio_start: audio,
+            audio_end: audio + 0.3,
+            score_start: score,
+            score_end: score + 0.25,
+            velocity: 90,
+            track: 0,
+            confidence: 1.0,
+        };
+        let aligned = vec![
+            note(67, 0.50, 0.50),
+            note(72, 0.50, 0.50),
+            note(72, 1.25, 1.00),
+            note(79, 1.25, 1.00),
+            note(72, 2.00, 2.00),
+            note(62, 2.75, 3.00),
+        ];
+        let knots = assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &[0.50, 2.00, 3.00]);
+        let target = |score: f64| -> Option<f64> {
+            knots
+                .iter()
+                .find(|(s, _)| (s - score).abs() < 1e-9)
+                .map(|(_, delta)| {
+                    aligned
+                        .iter()
+                        .find(|n| (n.score_start - score).abs() < 1e-9)
+                        .unwrap()
+                        .audio_start
+                        + delta
+                })
+        };
+        let dyad = target(1.25).expect("dyad must claim the 2.00 attack");
+        assert!(
+            (dyad - 2.00).abs() < 0.03,
+            "repeated dyad should pin at its own attack 2.00, got {dyad:.3}: {knots:?}"
+        );
+        assert!(
+            target(2.00).is_none(),
+            "the single C must not also claim the dyad's attack: {knots:?}"
+        );
+        assert!(
+            (target(0.50).unwrap() - 0.50).abs() < 0.03,
+            "first dyad stays on 0.50: {knots:?}"
+        );
+        assert!(
+            (target(2.75).unwrap() - 3.00).abs() < 0.03,
+            "following note stays on 3.00: {knots:?}"
         );
     }
 
