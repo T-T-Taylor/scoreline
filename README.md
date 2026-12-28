@@ -555,9 +555,12 @@ path assumptions).
   in a played measure) are recovered into the score at their printed
   columns and staff pitches, so DTW places the dropped figure itself
   instead of jumping the following chord — and the playhead/highlights —
-  several notes ahead of the recording; a head whose column falls inside
-  an earlier same-pitch note's sounding span is a tie continuation and
-  is left for that held light instead of being recovered as a new attack.
+  several notes ahead of the recording; a head whose column lies well
+  inside an earlier same-pitch note's sounding span is a tie continuation
+  and is left for that held light instead of being recovered as a new
+  attack (a head at that note's release boundary is just engraving error
+  away from the printed end, so the first note of a dropped beamed run
+  that starts there is still recovered).
   After the warp is settled, a recovered printed chord that is the
   missing start of a tie whose stop the OMR did keep folds into that held
   note at the onset head instead of becoming a second attack, so the

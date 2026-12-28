@@ -268,7 +268,13 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
         // not a dropped onset. Recovering it would invent a fresh note
         // at the tie stop — the 213.67 s chord whose continuation
         // columns lit as separate attacks instead of staying tied to
-        // the chord's start head.
+        // the chord's start head. The hit must lie well inside the
+        // held span: a head at the span's end boundary (the first of a
+        // dropped beamed figure that starts where the previous note
+        // releases, the 192.89 s measure) is off by only engraving
+        // error from the printed end and is a new attack, not a tie.
+        let seconds_per_px = (box_.score_end - box_.score_start) / f64::from(width);
+        let boundary_margin = f64::from(space * 0.5) * seconds_per_px;
         let track = ref_note.track;
         let is_tie_continuation = score.notes.iter().enumerate().any(|(index, note)| {
             let Some(Some(spot)) = strip.notes.get(index) else {
@@ -278,7 +284,7 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
                 && note.track == track
                 && spot.x < head.cx - 1.0
                 && note.start_time < start_time - 1e-4
-                && start_time < note.end_time - 1e-4
+                && start_time < note.end_time - boundary_margin
         });
         if is_tie_continuation {
             continue;
@@ -1186,6 +1192,37 @@ mod tests {
         assert_eq!(strip.notes.len(), 1, "no spots invented for continuations");
         assert_eq!(strip.unmatched_heads, 2);
         assert!(strip.heads.iter().all(|head| !head.matched));
+    }
+
+    #[test]
+    fn a_dropped_run_starting_at_a_release_boundary_is_recovered_not_a_tie() {
+        // The medley's 192.89 s measure: a beamed G5-E5-G5 run the OMR
+        // dropped entirely begins right where the previous dotted G5
+        // chord releases. The first head's column maps a hair before
+        // that release boundary (engraving error), so the old
+        // "inside the held span" test mistook it for a tie stop and
+        // left the first note of the run dark. A dropped run's head
+        // at the boundary is a new attack and must be recovered with
+        // its beamed neighbours.
+        let mut strip = recovery_strip(vec![
+            recovery_head(106.0, 45.0),
+            recovery_head(128.0, 40.0),
+        ]);
+        let mut score = measure_score();
+        // The existing F4 holds until ~x108.7 (1.9 s); the new head's
+        // column maps to ~1.843 s — inside the span by less than half
+        // a staff space, i.e. at the release boundary.
+        score.notes[0].end_time = 1.9;
+        recover_omitted_heads(&mut score, &mut strip);
+        assert_eq!(score.notes.len(), 3, "both dropped heads become notes");
+        assert_eq!(score.notes[1].pitch, 65, "first head sits on F4");
+        assert!(
+            (score.notes[1].start_time - 1.843).abs() < 0.02,
+            "recovered at its printed boundary column: {}",
+            score.notes[1].start_time
+        );
+        assert_eq!(score.notes[2].pitch, 67, "second head sits on G4");
+        assert!(strip.heads.iter().all(|head| head.matched));
     }
 
     #[test]
