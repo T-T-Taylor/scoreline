@@ -890,7 +890,14 @@ def work_prompt(cfg: Config, item: dict, result_path: Path) -> str:
             "(the built dist/ is served directly). Docs/scripts-only changes need no restart. "
             "Use temporary projects for live verification and delete them afterwards; never "
             "modify or delete real tenant rows/assets. Never restart or stop "
-            "`scoreline-feedback-agent` (the worker that launched you) — just report if you changed it."
+            "`scoreline-feedback-agent` (the worker that launched you) — just report if you changed it. "
+            "Build correctness: if you build an older commit or temporary checkout for comparison, "
+            "never point `CARGO_TARGET_DIR` at this repo's `target/` (use a separate target dir under "
+            "/tmp); a shared target dir can silently keep the old rlib and drop your fix from the "
+            "deployed binary. Before deploying after any comparison build, force the touched crates "
+            "to rebuild (`cargo clean --release -p <crate>` or `touch` their sources) and verify the "
+            "running service itself serves the fix (for previews, fetch or rebuild the live bundle "
+            "with the new BUNDLE_VERSION and inspect the reported timestamp), not only a local probe binary."
         )
     else:
         deploy_directive = (
