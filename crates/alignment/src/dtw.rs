@@ -4046,8 +4046,15 @@ fn onset_strength_attacks(onset_strength: &[f32], hop: f64) -> Vec<f64> {
     let global_median = sorted[n / 2];
     let p99 = sorted[((n as u64 * 99) / 100).min(n as u64 - 1) as usize];
     // Floor scales with the track's own flux distribution: quiet
-    // recordings and soft pieces keep their relative dynamics.
-    let threshold = (global_median * 1.0).max(p99 * 0.20).max(1e-6);
+    // recordings and soft pieces keep their relative dynamics. The
+    // floor is a rise above the local baseline, not an absolute level:
+    // in a resonant piano recording the decay wash already sits near
+    // the track median, and a real soft strike (G4 at 179.85 s in the
+    // 180 s report) lifts the broadband flux by ~0.023 over a ~0.02
+    // floor. 0.20 * p99 was 0.027 there and dropped both it and the
+    // following B4 strike, letting stage 2 shift the whole beat onto
+    // the next loud attack.
+    let threshold = (global_median * 0.65).max(p99 * 0.15).max(1e-6);
     let half = ((0.25 / hop).round() as usize).max(2);
     let radius = ((0.020 / hop).round() as usize).max(1);
     let merge_gap = ((0.095 / hop).round() as usize).max(1);
@@ -6784,6 +6791,42 @@ mod tests {
             attacks.iter().filter(|t| **t > 3.3 && **t < 3.7).count(),
             1,
             "near-simultaneous flux peaks merge into one strike: {attacks:?}"
+        );
+    }
+
+    #[test]
+    fn onset_flux_keeps_a_soft_strike_below_the_track_median_floor() {
+        // Resonant piano passage: the decay wash sits near the track
+        // median (~0.10) and two soft re-attacks rise only ~0.08 above
+        // it. The old floor (one full track median) dropped them; the
+        // local-rise floor keeps them while the +0.04 decay ripples
+        // still stay out.
+        let hop = HOP_SECS;
+        let frames = 500_usize;
+        let mut onset = vec![0.10_f32; frames];
+        for f in [60_usize, 90, 130, 170] {
+            onset[f] = 0.14;
+            onset[f + 1] = 0.12;
+        }
+        let first = 200_usize;
+        let second = 260_usize;
+        onset[first] = 0.18;
+        onset[second] = 0.18;
+        let attacks =
+            audio_attacks_with_onsets(&vec![[0.0; 12]; frames], &vec![0.0; frames], &onset, hop);
+        for attack in [first, second] {
+            assert!(
+                attacks
+                    .iter()
+                    .any(|t| (t - attack as f64 * hop).abs() < hop * 0.6),
+                "soft strike at frame {attack} must be detected: {attacks:?}"
+            );
+        }
+        assert!(
+            !attacks
+                .iter()
+                .any(|t| (60..=171).any(|f| (t - f as f64 * hop).abs() < hop)),
+            "decay ripples must not become attacks: {attacks:?}"
         );
     }
 

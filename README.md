@@ -566,7 +566,10 @@ path assumptions).
   keeps the attack that voices all its members instead of letting a
   single-note or subset group printed after it steal that strike, so the
   chord lights on its own attack rather than interpolating early from
-  the preceding sustain.
+  the preceding sustain. Broadband spectral-flux attack detection uses a
+  gentler track-wide floor, measured as a rise over the local decay wash,
+  so soft strikes inside a resonant passage still pin their printed notes
+  instead of letting the highlight shift late onto the next loud attack.
 * **Sheet geometry reconciles two sources of truth:** detection boxes
   are geometry ground truth, oemer's measures are time ground truth;
   each page's boxes are distributed across its measures proportionally
