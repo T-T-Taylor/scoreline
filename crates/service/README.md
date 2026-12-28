@@ -479,7 +479,12 @@ busy); `libx264` forces software, `h264_nvenc` requires the GPU encoder.
 Presets and CRF map to NVENC's `p1`–`p7` and VBR/CQ settings. With
 `SCORELINE_WORKER_CONCURRENCY > 1`, `SCORELINE_ENCODE_THREADS` (default
 `cores / concurrency`, clamped 2–8) caps libx264 threads per job so
-concurrent encodes do not oversubscribe the CPU. NVENC works in WSL when
+concurrent encodes do not oversubscribe the CPU. NVENC encodes are fed a
+one-tick-per-frame time base (the reciprocal of the output frame rate)
+rather than the software path's 1/1000 s base: FFmpeg's NVENC wrapper
+computes its B-frame DTS delay in time-base ticks, so a millisecond base
+made reordered packets fail the MP4 muxer with `pts < dts` (`Invalid
+argument`). NVENC works in WSL when
 `/usr/lib/wsl/lib/libnvidia-encode.so.1` is present; the falling-notes wgpu
 renderer still falls back to lavapipe because WSL has no NVIDIA Vulkan ICD.
 

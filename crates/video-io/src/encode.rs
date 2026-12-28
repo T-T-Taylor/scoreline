@@ -6,8 +6,11 @@
 //! original audio track flow through untouched (packet copy — no
 //! re-encode, no quality loss).
 //!
-//! Frames are timestamped through a millisecond-precision time base
-//! internally, rescaled to whatever the muxer chose after `write_header`.
+//! Software encoders are fed a 1/1000 ms time base, rescaled to whatever
+//! the muxer chose after `write_header`. NVENC gets one tick per output
+//! frame instead: FFmpeg's NVENC wrapper computes its B-frame DTS delay in
+//! time-base ticks, so a millisecond base leaves DTS ahead of PTS for the
+//! reordered packets and the MP4 muxer rejects them with EINVAL.
 //! The default codec is FFmpeg's registered encoder for `Id::H264`
 //! (libx264 on typical distro builds).
 
@@ -68,8 +71,9 @@ pub struct VideoEncoder {
     rgba_frame: ffmpeg::frame::Video,
     /// YUV scratch buffer the scaler writes into.
     yuv_frame: ffmpeg::frame::Video,
-    /// Frame PTS units are `time_base.num / time_base.den` seconds
-    /// (milliseconds).
+    /// Frame PTS units: 1/1000 s for software encoders, or the
+    /// reciprocal of the output frame rate (one tick per frame) for
+    /// NVENC, whose B-frame DTS delay is expressed in these ticks.
     video_time_base: Rational,
     video_stream_index: usize,
     /// The font the muxer settles on post-header may differ from ours.
@@ -79,6 +83,9 @@ pub struct VideoEncoder {
     header_written: bool,
     finished: bool,
     frames_written: u64,
+    /// Last PTS written, kept strictly increasing if timestamp rounding
+    /// puts two irregular source frames on the same frame tick.
+    last_pts: Option<i64>,
 }
 
 /// Builds the private codec-option dictionary for the selected encoder.
@@ -167,33 +174,43 @@ impl VideoEncoder {
         let global_header =
             octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
         let fps = options.fps.unwrap_or(30.0).clamp(1.0, 240.0);
-        let time_base = Rational(1, 1000); // frame PTS in milliseconds
+        let frame_rate = fps_to_rational(fps);
 
-        let build_and_open = |codec_handle: ffmpeg::Codec| -> Result<codec::encoder::Video, ffmpeg::Error> {
+        let build_and_open = |codec_handle: ffmpeg::Codec| -> Result<(codec::encoder::Video, Rational), ffmpeg::Error> {
             let hardware = codec_handle.name().contains("nvenc");
+            // NVENC's B-frame DTS delay is ticks_per_frame * (frameIntervalP
+            // - 1) ticks, so it needs one tick per frame (1/fps) to match
+            // the actual frame delay. The software path keeps its original
+            // 1/1000 s base for arbitrary frame timestamps.
+            let time_base = if hardware {
+                Rational(frame_rate.denominator(), frame_rate.numerator())
+            } else {
+                Rational(1, 1000)
+            };
             let mut settings = codec::context::Context::new_with_codec(codec_handle)
                 .encoder()
                 .video()?;
             settings.set_width(width);
             settings.set_height(height);
             settings.set_format(Pixel::YUV420P);
-            settings.set_frame_rate(Some(fps_to_rational(fps)));
+            settings.set_frame_rate(Some(frame_rate));
             settings.set_time_base(time_base);
             if global_header {
                 settings.set_flags(codec::Flags::GLOBAL_HEADER);
             }
-            settings.open_with(codec_options_for(&options, hardware))
+            let opened = settings.open_with(codec_options_for(&options, hardware))?;
+            Ok((opened, time_base))
         };
-        let (codec_id, opened) = match build_and_open(primary) {
-            Ok(opened) => (primary.id(), opened),
+        let (codec_id, opened, time_base) = match build_and_open(primary) {
+            Ok((opened, time_base)) => (primary.id(), opened, time_base),
             Err(_) if auto => {
                 // No usable NVENC (no GPU, driver/library issue, or all
                 // encoder sessions busy): transparently use libx264.
                 let fallback = codec::encoder::find(codec::Id::H264).ok_or_else(|| {
                     VideoError::Ffmpeg("no FFmpeg H.264 encoder available".into())
                 })?;
-                let opened = build_and_open(fallback).map_err(ff)?;
-                (fallback.id(), opened)
+                let (opened, time_base) = build_and_open(fallback).map_err(ff)?;
+                (fallback.id(), opened, time_base)
             }
             Err(error) => return Err(ff(error)),
         };
@@ -231,6 +248,7 @@ impl VideoEncoder {
             header_written: false,
             finished: false,
             frames_written: 0,
+            last_pts: None,
         })
     }
 
@@ -362,9 +380,15 @@ impl VideoEncoder {
             audio.copy_up_to(&mut self.octx, time)?;
         }
 
-        let pts = (time * f64::from(self.video_time_base.denominator())
+        let mut pts = (time * f64::from(self.video_time_base.denominator())
             / f64::from(self.video_time_base.numerator()))
         .round() as i64;
+        if let Some(last) = self.last_pts {
+            if pts <= last {
+                pts = last + 1;
+            }
+        }
+        self.last_pts = Some(pts);
         self.yuv_frame.set_pts(Some(pts));
         self.yuv_frame.set_kind(ffmpeg::picture::Type::None);
         self.scaler
@@ -926,6 +950,46 @@ mod tests {
         let info = probe(&output).expect("probe software output");
         assert!(info.video().is_some());
         assert!(info.duration > 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_quality_auto_codec_encodes_b_frame_reordering() {
+        // Regression: the default full-export path (codec auto, preset
+        // None → NVENC p4) enables B-frames. With the old fixed 1/1000
+        // encoder time base, NVENC emitted DTS ahead of PTS for the
+        // reordered packets and the MP4 muxer failed the export with
+        // "ffmpeg: Invalid argument" (`pts < dts`) about half a second
+        // into the clip. One tick per frame keeps PTS >= DTS.
+        let dir = std::env::temp_dir().join(format!(
+            "scoreline-auto-bframe-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("auto_full.mp4");
+        let mut encoder = VideoEncoder::create(
+            &output,
+            (64, 64),
+            VideoEncoderOptions {
+                codec: Some("auto".into()),
+                preset: None,
+                crf: None,
+                threads: Some(2),
+                fps: Some(30.0),
+            },
+        )
+        .expect("auto encoder opens");
+        for frame in 0..45 {
+            let rgba = vec![(frame * 5) as u8; 64 * 64 * 4];
+            encoder
+                .write_frame(&rgba, frame as f64 / 30.0)
+                .expect("B-frame reorder writes");
+        }
+        encoder.finish().expect("finish");
+        let info = probe(&output).expect("probe auto full output");
+        let video = info.video().expect("video stream");
+        assert_eq!((video.width, video.height), (64, 64));
+        assert!(info.duration > 1.0, "duration {}", info.duration);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
