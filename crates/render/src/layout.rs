@@ -42,8 +42,6 @@ const BLACK_KEY_HEIGHT_FRACTION: f32 = 0.62;
 pub enum QuadKind {
     /// Static guide element (e.g. the strike line).
     Guide,
-    /// Near-opaque stage behind the falling notes (Rousseau variant).
-    Backdrop,
     /// Opaque backing behind the keyboard.
     KeyboardBack,
     /// One white piano key (unlit).
@@ -990,9 +988,11 @@ fn rousseau_rounded(
     );
 }
 
-/// Rousseau-style falling notes: a velvet-black concert stage, a dim
+/// Rousseau-style falling notes: a transparent concert overlay with a dim
 /// console of glossy ivory keys, frosted pill-shaped bars, and a white-hot
-/// bloom with curling sparks where notes meet the keybed.
+/// bloom with curling sparks where notes meet the keybed. The recording
+/// (or chosen background layer) stays visible behind the notes and in the
+/// footer below the keybed.
 ///
 /// Notes keep the standard strike-line timing and geometry, but rest a
 /// small gap above the keybed's thin strike line; the bloom bridges that
@@ -1012,10 +1012,11 @@ fn rousseau_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
     let effect = theme.highlight_effect;
     let now = ctx.now;
 
-    // Rousseau's piano is a tall console set into the stage with a black
-    // footer below the keys. Derive its height from key width (keys stay
-    // about seven times taller than wide, like a real piano) while keeping
-    // it bounded in short or portrait frames.
+    // Rousseau's piano is a tall console with a clear footer below the
+    // keys (the recording/background stays visible there). Derive its
+    // height from key width (keys stay about seven times taller than wide,
+    // like a real piano) while keeping it bounded in short or portrait
+    // frames.
     let footer_h = region.height * 0.14;
     let kb_h = (white_w * 7.0)
         .min(region.height * 0.26)
@@ -1051,20 +1052,9 @@ fn rousseau_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
     let mut quads: Vec<NoteQuad> =
         Vec::with_capacity(820 + ctx.timeline.notes.len() * 2);
 
-    // --- Stage & guides ----------------------------------------------
-    rousseau_rounded(
-        &mut quads,
-        region,
-        region.x,
-        region.y,
-        region.width,
-        region.height,
-        Color::new(0.018, 0.018, 0.024, 0.985),
-        QuadKind::Backdrop,
-        0.0,
-        0.0,
-        0.42,
-    );
+    // --- Guides -------------------------------------------------------
+    // No full-frame backdrop: the recording/background shows through the
+    // stage and footer, and only the guides, keyboard, notes and glow paint.
     let frame_top = key_top - frame_h;
     let lane_w = (white_w * 0.045).clamp(1.0, 2.5);
     if frame_top > region.y {
@@ -1931,8 +1921,14 @@ mod tests {
                 assert!(!keys(&quads, QuadKind::LaneGuide).is_empty());
             }
             if style == FallingStyle::Rousseau {
-                assert!(quads.iter().any(|q| q.kind == QuadKind::Backdrop));
                 assert!(!keys(&quads, QuadKind::Spark).is_empty());
+                assert!(
+                    !quads.iter().any(|q| q.x <= 0.0
+                        && q.y <= 0.0
+                        && q.x + q.width >= CANVAS.0
+                        && q.y + q.height >= CANVAS.1),
+                    "Rousseau leaves the stage transparent"
+                );
             }
             signatures.push((quads.len(), bodies[0].width, quads[0].color));
         }
@@ -2064,7 +2060,7 @@ mod tests {
     }
 
     #[test]
-    fn rousseau_style_paints_concert_stage_and_white_hot_bloom() {
+    fn rousseau_style_paints_transparent_concert_overlay_and_white_hot_bloom() {
         let timeline = timeline(vec![
             aligned_note(60, 1.0, 1.5, 0),
             aligned_note(48, 1.05, 1.5, 1),
@@ -2075,15 +2071,23 @@ mod tests {
         };
         let quads = falling_quads(&ctx(&timeline, &config, 1.2));
 
-        // Velvet-black stage covers the whole frame.
-        let backdrop = quads
-            .iter()
-            .find(|q| q.kind == QuadKind::Backdrop)
-            .expect("backdrop");
-        assert_eq!((backdrop.x, backdrop.y, backdrop.width, backdrop.height), (0.0, 0.0, 640.0, 640.0));
-        assert_eq!(backdrop.look.shape, QuadShape::Rounded);
-        assert!(backdrop.look.gradient > 0.3, "stage shades darker at the top");
-        assert!((backdrop.color.a - 0.985).abs() < 1e-3);
+        // No opaque stage: the recording/background shows through behind
+        // the notes and in the footer below the keys.
+        assert!(
+            !quads.iter().any(|q| q.x <= 0.0
+                && q.y <= 0.0
+                && q.x + q.width >= CANVAS.0
+                && q.y + q.height >= CANVAS.1),
+            "Rousseau must not paint a full-frame backdrop"
+        );
+        assert!(
+            !quads.iter().any(|q| q.x <= 1.0 && q.y <= 1.0),
+            "top-left stage corner stays transparent: {:?}",
+            quads
+                .iter()
+                .filter(|q| q.x <= 1.0 && q.y <= 1.0)
+                .collect::<Vec<_>>()
+        );
 
         // Tall, dim lavender console keys — not the classic ivory keybed.
         let white = keys(&quads, QuadKind::KeyboardWhite);
@@ -2101,7 +2105,7 @@ mod tests {
             "Rousseau keys stay about seven times taller than wide: {kb_h}"
         );
         let key_bottom = key_top + kb_h;
-        assert!(key_bottom < CANVAS.1 - 10.0, "black footer below the keys");
+        assert!(key_bottom < CANVAS.1 - 10.0, "clear footer below the keys");
 
         // Notes rest just above the keybed and use frosted rounded bars.
         let bodies = notes(&quads);
@@ -2240,7 +2244,7 @@ mod tests {
             assert!(quad.y + quad.height <= region.y + region.height + 0.5, "{quad:?}");
         }
 
-        // Empty timeline: the stage and keyboard still render safely.
+        // Empty timeline: the guides and keyboard still render safely.
         let empty = timeline(vec![]);
         let empty_quads = falling_quads(&ctx(&empty, &config, 0.0));
         assert_eq!(keys(&empty_quads, QuadKind::KeyboardWhite).len(), 52);

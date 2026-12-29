@@ -369,7 +369,7 @@ fn light_up_effects_render_through_the_compositor() {
 }
 
 #[test]
-fn rousseau_style_renders_black_stage_and_glow_through_the_compositor() {
+fn rousseau_style_keeps_video_visible_and_adds_glow_through_the_compositor() {
     let clip = temp_path("rousseau-clip");
     let composed = temp_path("rousseau-composed");
     build_synthetic_clip(&clip);
@@ -405,11 +405,11 @@ fn rousseau_style_renders_black_stage_and_glow_through_the_compositor() {
         frames.push(frame.expect("composed frame"));
     }
 
-    // The near-opaque black stage hides the synthetic blue source video,
-    // including the black footer below the keys.
+    // Rousseau has no opaque backdrop: the synthetic blue source video
+    // stays visible behind the notes and in the footer below the keys.
     let future = frame_near(&frames, 0.1);
-    assert_pixel_close(future, 5, 5, [5, 5, 6, 255], 14, "Rousseau black stage");
-    assert_pixel_close(future, 5, 102, [5, 5, 6, 255], 14, "black footer");
+    assert_pixel_close(future, 5, 5, [20, 50, 90, 255], 14, "video visible on stage");
+    assert_pixel_close(future, 5, 102, [20, 50, 90, 255], 14, "video visible in footer");
     // The unlit keybed is the dim cool console — not classic ivory.
     let key_row = pixel_at(future, 5, 80);
     assert!(
@@ -419,9 +419,9 @@ fn rousseau_style_renders_black_stage_and_glow_through_the_compositor() {
 
     // While the chord sounds, lit keys and the white-hot bloom put bright
     // near-white pixels above the strike line and across the keybed, while
-    // the stage corner stays black.
+    // the stage corner still shows the source video.
     let sounding = frame_near(&frames, 0.5);
-    assert_pixel_close(sounding, 2, 2, [5, 5, 6, 255], 16, "stage corner stays black");
+    assert_pixel_close(sounding, 2, 2, [20, 50, 90, 255], 16, "stage corner stays video");
     let bright = sounding
         .pixels
         .chunks_exact(4)

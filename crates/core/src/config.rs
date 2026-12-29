@@ -273,8 +273,9 @@ pub enum FallingStyle {
     /// Minimal flat keys and slimmer, quieter note bars.
     Minimal,
     /// Concert-hall look in the style of Rousseau's piano visualizations:
-    /// a velvet-black stage, frosted pill-shaped bars, a glossy keybed, and
-    /// a white-hot bloom with drifting sparks where notes meet the keys.
+    /// a transparent stage over the recording, frosted pill-shaped bars, a
+    /// glossy keybed, and a white-hot bloom with drifting sparks where
+    /// notes meet the keys.
     Rousseau,
 }
 

@@ -179,7 +179,7 @@
       value: "rousseau",
       label: "Rousseau",
       title:
-        "Concert-hall look: black stage, tall ivory keybed, frosted bars, white-hot bloom and rising sparks",
+        "Concert look over your video: transparent stage, tall glossy keybed, frosted bars, white-hot bloom and rising sparks",
     },
   ];
   type Tool = "assets" | "style" | "frame" | "colors" | "background" | "teaser" | "export";
@@ -3201,18 +3201,8 @@
     ctx.rect(0, 0, width, height);
     ctx.clip();
 
-    // Velvet-black stage.
-    rousseauGradientRect(
-      ctx,
-      0,
-      0,
-      width,
-      height,
-      0,
-      rousseauScale({ r: 0.018, g: 0.018, b: 0.024, a: 1 }, 0.58),
-      { r: 0.018, g: 0.018, b: 0.024, a: 1 },
-      0.985,
-    );
+    // The stage stays transparent so the recording or chosen background
+    // layer shows through behind the notes and in the footer below the keys.
 
     // Faint octave lanes.
     const laneW = clamp(whiteW * 0.045, 1, 2.5);

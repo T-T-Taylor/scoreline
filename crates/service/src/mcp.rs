@@ -368,7 +368,7 @@ fn create_export_tool() -> Value {
         "score_asset_id": { "type": "string", "description": "Asset ID of kind 'score' in this project" },
         "recording_asset_id": { "type": "string", "description": "Asset ID of kind 'recording' in this project" },
         "style": { "type": "string", "enum": ["sheet", "falling"], "default": "sheet", "description": "sheet = scrolling printed notation; falling = falling notes" },
-        "falling_style": { "type": "string", "enum": ["classic", "neon", "minimal", "rousseau"], "default": "classic", "description": "classic, neon, minimal, or rousseau (black concert stage, tall ivory keys, frosted bars, white-hot bloom and sparks)" },
+        "falling_style": { "type": "string", "enum": ["classic", "neon", "minimal", "rousseau"], "default": "classic", "description": "classic, neon, minimal, or rousseau (transparent stage over the video, tall glossy keys, frosted bars, white-hot bloom and sparks)" },
         "start_sec": { "type": "number", "minimum": 0, "description": "Clip start in recording seconds; must be paired with end_sec (omit both for the full recording)" },
         "end_sec": { "type": "number", "minimum": 0, "description": "Clip end in recording seconds; must be paired with start_sec" },
         "opacity": { "type": "number", "minimum": 0, "maximum": 1, "description": "Overlay opacity (default theme value when omitted)" },
