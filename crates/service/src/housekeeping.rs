@@ -53,6 +53,9 @@ pub struct FileCleanup {
 
 pub async fn run_once(state: &AppState) -> anyhow::Result<()> {
     let config = state.config.clone();
+    let _ = sqlx::query("DELETE FROM oauth_pending WHERE expires_at < now()")
+        .execute(&state.db)
+        .await;
     let retention_hours = config.upload_retention_hours as i32;
     let stale_uploads: Vec<String> = sqlx::query_scalar(
         "DELETE FROM uploads

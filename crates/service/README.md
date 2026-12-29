@@ -102,7 +102,9 @@ offer a refresh prompt when the fingerprint changes after a deploy.
 
 ```
 GET   /api/auth/login                       → { url } (GHL authorize URL; sets CSRF state cookie)
-GET   /api/auth/callback/scoreline          ← code+state+location → session cookie, redirect to app
+GET   /api/auth/callback/scoreline          ← code+state+location → session cookie (or workspace chooser), redirect to app
+GET   /api/auth/workspace                   → { workspaces } (pending multi-sub-account sign-in only)
+POST  /api/auth/workspace                   { location_id } → session cookie + me (completes the chooser)
 POST  /api/auth/dev                         (SCORELINE_AUTH_DEV=true, loopback only) → session cookie
 POST  /api/auth/logout                      → clears session cookie
 GET   /api/auth/me                          → { auth, user, tenant } — 401 when logged out
@@ -269,9 +271,15 @@ served media supports single-range requests so `<video>` seeking works.
    `user_type=Location`), and takes the `locationId`/`userId` from the
    token response. Agency/bulk installs return a Company token instead of
    a Location token: the callback then resolves the sub-account from the
-   callback's `location`, a single `approvedLocations` entry, or
-   `GET /oauth/installed-locations` (needs `oauth.readonly`, newest
-   install first).
+   callback's `location`/`locationId`, a single `approvedLocations`
+   entry, or `GET /oauth/installed-locations` (needs `oauth.readonly`;
+   `restrictToUserLocations=true`, all pages). When that leaves more than
+   one installed workspace, it does **not** guess: the Company token is
+   held in `oauth_pending` behind an httpOnly `scoreline_oauth_pending`
+   cookie (10-minute TTL), any old session cookie is cleared, and the
+   browser is sent to `/?choose_workspace=1` to pick named workspaces via
+   `GET/POST /api/auth/workspace`. Choosing one mints the Location token
+   and issues the session; only a single candidate signs in directly.
 4. **Company → Location token exchange.** Sub-account APIs (Media
    Library uploads, Social Planner posts) reject agency-level Company
    tokens. When the install returned a Company token, the callback calls
@@ -295,7 +303,11 @@ served media supports single-range requests so `<video>` seeking works.
    back to "GoHighLevel workspace" / "GoHighLevel user".
 6. The location upserts a tenant row carrying the fresh tokens; the GHL
    user (`ghl-<userId>`) upserts under it; a 30-day session cookie is
-   issued and the browser redirects to `SCORELINE_APP_URL/?signed_in=1`.
+   issued and the browser redirects to `SCORELINE_APP_URL/?signed_in=1`
+   (or `/?choose_workspace=1` for the workspace chooser above). The web
+   app's header also offers **Switch workspace** for GHL sessions, which
+   restarts this flow and returns to the chooser when several
+   sub-accounts are installed.
 7. Any failure (cancelled consent, state mismatch, token exchange error)
    redirects back to `SCORELINE_APP_URL/?login_error=…`; the login page
    shows the message and strips the query param.

@@ -40,10 +40,15 @@ use crate::AppState;
 pub const SESSION_COOKIE: &str = "scoreline_session";
 /// Short-lived CSRF token cookie for the OAuth state round trip.
 pub const OAUTH_STATE_COOKIE: &str = "scoreline_oauth_state";
+/// Short-lived cookie tying a pending sign-in to this browser while the
+/// user chooses which installed GoHighLevel workspace to open.
+pub const OAUTH_PENDING_COOKIE: &str = "scoreline_oauth_pending";
 /// Sessions last 30 days.
 const SESSION_LIFETIME_SECS: i64 = 30 * 24 * 60 * 60;
 /// OAuth state must be redeemed within 10 minutes.
 const STATE_LIFETIME_SECS: i64 = 600;
+/// A pending workspace choice likewise expires after 10 minutes.
+const PENDING_LIFETIME_SECS: i64 = 600;
 /// `Version` header for the GHL profile lookups (`/locations/{id}`,
 /// `/users/{id}`). The OAuth token endpoint itself takes no Version.
 const GHL_API_VERSION: &str = "v3";
@@ -315,6 +320,20 @@ fn clear_state_cookie(response: &mut Response, secure: bool) {
     attach_cookie(response, OAUTH_STATE_COOKIE, "", 0, secure);
 }
 
+fn set_pending_cookie(response: &mut Response, token: &str, secure: bool) {
+    attach_cookie(
+        response,
+        OAUTH_PENDING_COOKIE,
+        token,
+        PENDING_LIFETIME_SECS,
+        secure,
+    );
+}
+
+fn clear_pending_cookie(response: &mut Response, secure: bool) {
+    attach_cookie(response, OAUTH_PENDING_COOKIE, "", 0, secure);
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -431,6 +450,7 @@ pub async fn callback(
             };
             let mut response = redirect_to_app(&config, &[("login_error", message.as_str())]);
             clear_state_cookie(&mut response, config.cookie_secure);
+            clear_pending_cookie(&mut response, config.cookie_secure);
             response
         }
     }
@@ -507,144 +527,131 @@ async fn complete_callback(
         "GHL OAuth token exchange succeeded"
     );
 
-    let location_id =
+    let resolution =
         resolve_location_id(state, &tokens, &client_id, params.location.as_deref()).await?;
-
-    // Sub-account (Location) endpoints — Media Library, Social Planner,
-    // render delivery — reject agency-level Company tokens. When the
-    // marketplace returned a Company token for a bulk/agency install,
-    // mint a Location token for the resolved sub-account and store that
-    // (keeping the Company refresh token so a fresh Location token can
-    // always be minted later). If the exchange fails, keep the Company
-    // token and remember the Company identity for runtime auto-upgrade.
-    let company_id = tokens
-        .company_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    let is_location_token = tokens
-        .location_id
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty());
-    let mut effective_access = tokens.access_token.clone();
-    let mut effective_refresh = tokens.refresh_token.clone();
-    let mut effective_scope = tokens.scope.clone();
-    let mut effective_expires_in: Option<i64> = tokens.expires_in.map(|seconds| seconds as i64);
-    let mut company_refresh_token: Option<String> = None;
-    if !is_location_token {
-        if let Some(company_id) = company_id.as_deref() {
-            company_refresh_token = tokens.refresh_token.clone();
-            match crate::ghl::exchange_location_token(
-                state,
-                &tokens.access_token,
-                company_id,
-                &location_id,
-            )
-            .await
-            {
-                Ok(location_tokens) => {
-                    tracing::info!(
-                        location_id = %location_id,
-                        "exchanged GoHighLevel company token for a location token"
-                    );
-                    effective_access = location_tokens.access_token;
-                    if location_tokens
-                        .refresh_token
-                        .as_deref()
-                        .is_some_and(|value| !value.trim().is_empty())
-                    {
-                        effective_refresh = location_tokens.refresh_token;
-                    }
-                    if location_tokens
-                        .scope
-                        .as_deref()
-                        .is_some_and(|value| !value.trim().is_empty())
-                    {
-                        effective_scope = location_tokens.scope;
-                    }
-                    if location_tokens.expires_in.is_some() {
-                        effective_expires_in = location_tokens.expires_in;
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        location_id = %location_id,
-                        error = %error,
-                        "could not exchange GoHighLevel company token for a location token; keeping company token"
-                    );
-                }
-            }
+    let mut response = match resolution {
+        LocationResolution::One(location_id) => {
+            let session =
+                finish_sign_in(state, sign_in_material_from_tokens(&tokens), &location_id).await?;
+            let token = issue_session(&config.session_secret, &session)?;
+            let mut response = redirect_to_app(config, &[("signed_in", "1")]);
+            set_session_cookie(&mut response, &token, config.cookie_secure);
+            response
         }
-    }
-
-    // Both profile lookups are best-effort: identity/tenancy keyed by
-    // location_id already works if GHL's profile API hiccups or the app
-    // lacks the optional `users.readonly` scope.
-    let location = fetch_location(state, &effective_access, &location_id).await;
-    let location_name = location
-        .as_ref()
-        .and_then(|location| location.name.as_deref())
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| "GoHighLevel workspace".into());
-
-    let ghl_user_id = tokens
-        .user_id
-        .clone()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| format!("location-{location_id}"));
-    let has_user_scope = effective_scope.as_deref().map_or(true, |scope| {
-        scope
-            .split_whitespace()
-            .any(|item| item == "users.readonly")
-    });
-    let profile = if has_user_scope {
-        fetch_user(state, &effective_access, &ghl_user_id).await
-    } else {
-        None
+        LocationResolution::Choose(workspaces) => {
+            let company_id = tokens
+                .company_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    ApiError::BadRequest(
+                        "GoHighLevel did not return an agency id for the workspace choice.".into(),
+                    )
+                })?;
+            let pending_id =
+                create_pending_login(state, &tokens, company_id, &workspaces).await?;
+            tracing::info!(
+                workspaces = workspaces.len(),
+                "GoHighLevel sign-in has multiple installed workspaces; asking the user to choose"
+            );
+            let mut response = redirect_to_app(config, &[("choose_workspace", "1")]);
+            // Never let the previous tenant's session bypass the chooser:
+            // the user explicitly asked to sign in to a workspace.
+            clear_session_cookie(&mut response, config.cookie_secure);
+            set_pending_cookie(&mut response, &pending_id, config.cookie_secure);
+            response
+        }
     };
-    let display_name = profile
-        .as_ref()
-        .and_then(UserProfile::display_name)
-        .unwrap_or_else(|| "GoHighLevel user".into());
-    let email = profile
-        .as_ref()
-        .and_then(|profile| profile.email.as_deref())
-        .map(str::trim)
-        .filter(|email| !email.is_empty())
-        .map(str::to_string);
-
-    upsert_tenant(
-        state,
-        &location_id,
-        &location_name,
-        &effective_access,
-        effective_refresh.as_deref(),
-        effective_scope.as_deref(),
-        effective_expires_in,
-        company_id.as_deref(),
-        company_refresh_token.as_deref(),
-    )
-    .await?;
-    let user_id = format!("ghl-{ghl_user_id}");
-    let user = upsert_ghl_user(
-        state,
-        &user_id,
-        &location_id,
-        &ghl_user_id,
-        email.as_deref(),
-        &display_name,
-    )
-    .await?;
-
-    let session = build_claims(&user, &location_id);
-    let token = issue_session(&config.session_secret, &session)?;
-    let mut response = redirect_to_app(config, &[("signed_in", "1")]);
-    set_session_cookie(&mut response, &token, config.cookie_secure);
     clear_state_cookie(&mut response, config.cookie_secure);
+    Ok(response)
+}
+
+/// One selectable workspace option returned to the browser while choosing
+/// which GoHighLevel sub-account to open.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceOption {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PendingWorkspacesResponse {
+    pub workspaces: Vec<WorkspaceOption>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChooseWorkspaceRequest {
+    pub location_id: String,
+}
+
+/// Lists the installed GoHighLevel workspaces for the browser's pending
+/// sign-in. Requires the short-lived pending cookie set by the callback.
+pub async fn pending_workspaces(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<PendingWorkspacesResponse>, ApiError> {
+    let pending_id = read_cookie(&headers, OAUTH_PENDING_COOKIE)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "No GoHighLevel sign-in is waiting for a workspace choice. Start again from the login page."
+                    .into(),
+            )
+        })?;
+    let pending = load_pending_login(&state, &pending_id).await?;
+    let workspaces = parse_pending_workspaces(&pending.locations_json)?;
+    Ok(Json(PendingWorkspacesResponse { workspaces }))
+}
+
+/// Completes a pending sign-in under the workspace the user picked.
+pub async fn choose_workspace(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ChooseWorkspaceRequest>,
+) -> Result<Response, ApiError> {
+    let pending_id = read_cookie(&headers, OAUTH_PENDING_COOKIE)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "Workspace selection expired. Start sign-in again from the login page.".into(),
+            )
+        })?;
+    let pending = load_pending_login(&state, &pending_id).await?;
+    let workspaces = parse_pending_workspaces(&pending.locations_json)?;
+    let location_id = body.location_id.trim();
+    let chosen = workspaces
+        .into_iter()
+        .find(|workspace| workspace.id == location_id)
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "Choose one of the GoHighLevel workspaces from the list. Start sign-in again if the list is out of date."
+                    .into(),
+            )
+        })?;
+    let material = SignInMaterial {
+        access_token: pending.access_token,
+        refresh_token: pending.refresh_token.clone(),
+        scope: pending.scope.clone(),
+        expires_in: pending
+            .access_expires_at
+            .map(|expires_at| (expires_at - Utc::now()).num_seconds().max(60)),
+        user_id: pending.ghl_user_id.clone(),
+        company_id: Some(pending.company_id.clone()),
+        company_refresh_token: pending.refresh_token,
+        already_location_token: false,
+    };
+    let session = finish_sign_in(&state, material, &chosen.id).await?;
+    sqlx::query("DELETE FROM oauth_pending WHERE id = $1")
+        .bind(&pending_id)
+        .execute(&state.db)
+        .await?;
+    let token = issue_session(&state.config.session_secret, &session)?;
+    let me = me_response(&state, &session).await?;
+    let mut response = Json(me).into_response();
+    set_session_cookie(&mut response, &token, state.config.cookie_secure);
+    clear_pending_cookie(&mut response, state.config.cookie_secure);
+    clear_state_cookie(&mut response, state.config.cookie_secure);
     Ok(response)
 }
 
@@ -709,6 +716,8 @@ pub struct CallbackParams {
     pub state: Option<String>,
     /// The location picked on the marketplace's chooselocation screen
     /// (when the callback echoes it; token responses carry it too).
+    /// GHL has used both `location` and `locationId` for this echo.
+    #[serde(default, alias = "locationId")]
     pub location: Option<String>,
     /// OAuth error fields when consent/authorization failed upstream.
     pub error: Option<String>,
@@ -749,16 +758,78 @@ struct TokenResponse {
 struct InstalledLocation {
     #[serde(rename = "_id")]
     id: String,
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default, rename = "isInstalled")]
     is_installed: Option<bool>,
     #[serde(default, rename = "installedAt")]
     installed_at: Option<String>,
 }
 
+impl InstalledLocation {
+    fn workspace_option(&self) -> WorkspaceOption {
+        let name = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("GoHighLevel workspace ({})", self.id));
+        WorkspaceOption {
+            id: self.id.clone(),
+            name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct InstalledLocationsPagination {
+    #[serde(default, rename = "hasNextPage")]
+    has_next_page: bool,
+    #[serde(default, rename = "nextPageToken")]
+    next_page_token: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct InstalledLocationsResponse {
     #[serde(default)]
     items: Vec<InstalledLocation>,
+    #[serde(default)]
+    pagination: Option<InstalledLocationsPagination>,
+}
+
+/// Outcome of mapping an OAuth token to a Scoreline workspace.
+enum LocationResolution {
+    /// Exactly one sub-account applies: sign straight in.
+    One(String),
+    /// The token covers several installed sub-accounts: make the user choose.
+    Choose(Vec<WorkspaceOption>),
+}
+
+/// Row of `oauth_pending`: a browser waiting on a workspace choice.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct PendingLogin {
+    company_id: String,
+    access_token: String,
+    access_expires_at: Option<chrono::DateTime<Utc>>,
+    refresh_token: Option<String>,
+    scope: Option<String>,
+    ghl_user_id: Option<String>,
+    locations_json: String,
+}
+
+/// Everything needed to turn a resolved sub-account into a Scoreline
+/// session. Built either from the OAuth token exchange (direct login) or
+/// from a pending workspace-choice row.
+struct SignInMaterial {
+    access_token: String,
+    refresh_token: Option<String>,
+    scope: Option<String>,
+    expires_in: Option<i64>,
+    user_id: Option<String>,
+    company_id: Option<String>,
+    company_refresh_token: Option<String>,
+    already_location_token: bool,
 }
 
 /// `GET /locations/{locationId}` wraps the location in `{ "location": … }`.
@@ -872,28 +943,30 @@ async fn exchange_code(
 /// Works out which sub-account (tenant) this sign-in belongs to.
 ///
 /// Direct Location tokens carry `locationId`. Agency/bulk installs return a
-/// Company token with no `locationId`: prefer the callback's `location`, then
-/// a single `approvedLocations` entry, then the app's installed sub-accounts
-/// (`GET /oauth/installed-locations`, newest install first).
+/// Company token with no `locationId`: prefer the callback's `location` /
+/// `locationId`, then a single `approvedLocations` entry. Otherwise list the
+/// app's installed sub-accounts (restricted to locations this user can
+/// access): one choice signs straight in, while several are handed back to
+/// the user instead of guessing the newest install.
 async fn resolve_location_id(
     state: &AppState,
     tokens: &TokenResponse,
     client_id: &str,
     callback_location: Option<&str>,
-) -> Result<String, ApiError> {
+) -> Result<LocationResolution, ApiError> {
     if let Some(location_id) = tokens
         .location_id
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        return Ok(location_id.to_string());
+        return Ok(LocationResolution::One(location_id.to_string()));
     }
     if let Some(location) = callback_location
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        return Ok(location.to_string());
+        return Ok(LocationResolution::One(location.to_string()));
     }
     let approved: Vec<String> = tokens
         .approved_locations
@@ -903,7 +976,7 @@ async fn resolve_location_id(
         .map(str::to_string)
         .collect();
     if approved.len() == 1 {
-        return Ok(approved[0].clone());
+        return Ok(LocationResolution::One(approved[0].clone()));
     }
 
     let company_id = tokens
@@ -921,29 +994,36 @@ async fn resolve_location_id(
     let app_id = client_id.split('-').next().unwrap_or(client_id);
     let installed =
         fetch_installed_locations(state, &tokens.access_token, company_id, app_id).await?;
-    let mut candidates: Vec<InstalledLocation> = installed
-        .into_iter()
-        .filter(|location| location.is_installed != Some(false))
-        .collect();
-    if !approved.is_empty() {
-        candidates.retain(|location| approved.contains(&location.id));
-    }
-    match pick_latest_installed(candidates) {
-        Some(location_id) => Ok(location_id),
-        None => Err(ApiError::BadRequest(
-            "GoHighLevel returned an agency-level token, but Scoreline is not installed on any sub-account yet. Install Scoreline on a sub-account and try again."
+    let workspaces = installed_workspaces(installed, &approved);
+    match workspaces.len() {
+        0 => Err(ApiError::BadRequest(
+            "GoHighLevel returned an agency-level token, but Scoreline is not installed on any sub-account you can access. Install Scoreline on a sub-account and try again."
                 .into(),
         )),
+        1 => Ok(LocationResolution::One(
+            workspaces.into_iter().next().expect("length checked").id,
+        )),
+        _ => Ok(LocationResolution::Choose(workspaces)),
     }
 }
 
-/// Picks the most recently installed sub-account from the candidates.
-fn pick_latest_installed(mut locations: Vec<InstalledLocation>) -> Option<String> {
+/// Filters the installed-location rows to usable workspaces, newest install
+/// first, and maps them to the small option shape the chooser returns.
+fn installed_workspaces(
+    mut locations: Vec<InstalledLocation>,
+    approved: &[String],
+) -> Vec<WorkspaceOption> {
+    locations.retain(|location| location.is_installed != Some(false));
+    if !approved.is_empty() {
+        locations.retain(|location| approved.contains(&location.id));
+    }
     locations.sort_by(|a, b| b.installed_at.cmp(&a.installed_at));
+    let mut seen = std::collections::HashSet::new();
     locations
         .into_iter()
-        .find(|location| location.is_installed != Some(false))
-        .map(|location| location.id)
+        .filter(|location| seen.insert(location.id.clone()))
+        .map(|location| location.workspace_option())
+        .collect()
 }
 
 async fn fetch_installed_locations(
@@ -956,33 +1036,298 @@ async fn fetch_installed_locations(
         "{}/oauth/installed-locations",
         state.config.ghl_api_base.trim_end_matches('/')
     );
-    let response = state
-        .http
-        .get(&url)
-        .query(&[
-            ("companyId", company_id),
-            ("appId", app_id),
-            ("isInstalled", "true"),
-            ("pageSize", "100"),
-        ])
-        .bearer_auth(access_token)
-        .header("Version", GHL_API_VERSION)
-        .header(header::ACCEPT, "application/json")
-        .send()
-        .await
-        .map_err(|error| ApiError::Internal(format!("GHL installed-locations failed: {error}")))?;
-    let status = response.status();
-    let text = response.text().await.unwrap_or_default();
-    if !status.is_success() {
-        tracing::error!(status = %status, body = %text, "GHL installed-locations failed");
-        return Err(ApiError::BadRequest(format!(
-            "Could not list GoHighLevel sub-accounts for this sign-in (HTTP {}).",
-            status.as_u16()
-        )));
+    let mut all = Vec::new();
+    let mut page_token: Option<String> = None;
+    for _ in 0..20 {
+        let mut query = vec![
+            ("companyId", company_id.to_string()),
+            ("appId", app_id.to_string()),
+            ("isInstalled", "true".to_string()),
+            ("restrictToUserLocations", "true".to_string()),
+            ("pageSize", "100".to_string()),
+        ];
+        if let Some(token) = page_token.as_deref() {
+            query.push(("pageToken", token.to_string()));
+        }
+        let response = state
+            .http
+            .get(&url)
+            .query(&query)
+            .bearer_auth(access_token)
+            .header("Version", GHL_API_VERSION)
+            .header(header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|error| {
+                ApiError::Internal(format!("GHL installed-locations failed: {error}"))
+            })?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            tracing::error!(status = %status, body = %text, "GHL installed-locations failed");
+            return Err(ApiError::BadRequest(format!(
+                "Could not list GoHighLevel sub-accounts for this sign-in (HTTP {}).",
+                status.as_u16()
+            )));
+        }
+        let body: InstalledLocationsResponse = serde_json::from_str(&text).map_err(|error| {
+            ApiError::Internal(format!("parsing GHL installed-locations: {error}"))
+        })?;
+        let (has_next, next_token) = match body.pagination {
+            Some(pagination) => (pagination.has_next_page, pagination.next_page_token),
+            None => (false, None),
+        };
+        all.extend(body.items);
+        if !has_next || next_token.is_none() {
+            break;
+        }
+        page_token = next_token;
     }
-    serde_json::from_str::<InstalledLocationsResponse>(&text)
-        .map(|body| body.items)
-        .map_err(|error| ApiError::Internal(format!("parsing GHL installed-locations: {error}")))
+    Ok(all)
+}
+
+fn parse_pending_workspaces(json: &str) -> Result<Vec<WorkspaceOption>, ApiError> {
+    serde_json::from_str(json)
+        .map_err(|error| ApiError::Internal(format!("parsing pending workspaces: {error}")))
+}
+
+async fn create_pending_login(
+    state: &AppState,
+    tokens: &TokenResponse,
+    company_id: &str,
+    workspaces: &[WorkspaceOption],
+) -> Result<String, ApiError> {
+    let id = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let now = Utc::now();
+    let expires_at = now + TimeDelta::seconds(PENDING_LIFETIME_SECS);
+    let access_expires_at = tokens
+        .expires_in
+        .map(|seconds| now + TimeDelta::seconds(seconds.min(7 * 24 * 3600) as i64));
+    let locations_json = serde_json::to_string(workspaces)
+        .map_err(|error| ApiError::Internal(format!("encoding pending workspaces: {error}")))?;
+    // Best-effort prune so abandoned chooser rows do not accumulate.
+    let _ = sqlx::query("DELETE FROM oauth_pending WHERE expires_at < now()")
+        .execute(&state.db)
+        .await;
+    sqlx::query(
+        "INSERT INTO oauth_pending
+            (id, company_id, access_token, access_expires_at, refresh_token, scope,
+             ghl_user_id, locations_json, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(&id)
+    .bind(company_id)
+    .bind(&tokens.access_token)
+    .bind(access_expires_at)
+    .bind(
+        tokens
+            .refresh_token
+            .as_deref()
+            .filter(|value| !value.trim().is_empty()),
+    )
+    .bind(
+        tokens
+            .scope
+            .as_deref()
+            .filter(|value| !value.trim().is_empty()),
+    )
+    .bind(
+        tokens
+            .user_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty()),
+    )
+    .bind(&locations_json)
+    .bind(expires_at)
+    .execute(&state.db)
+    .await?;
+    Ok(id)
+}
+
+async fn load_pending_login(state: &AppState, pending_id: &str) -> Result<PendingLogin, ApiError> {
+    sqlx::query_as::<_, PendingLogin>(
+        "SELECT company_id, access_token, access_expires_at, refresh_token, scope,
+                ghl_user_id, locations_json
+           FROM oauth_pending
+          WHERE id = $1 AND expires_at > now()",
+    )
+    .bind(pending_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| {
+        ApiError::BadRequest(
+            "Workspace selection expired. Start sign-in again from the login page.".into(),
+        )
+    })
+}
+
+fn sign_in_material_from_tokens(tokens: &TokenResponse) -> SignInMaterial {
+    let is_location_token = tokens
+        .location_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    let company_id = tokens
+        .company_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    SignInMaterial {
+        access_token: tokens.access_token.clone(),
+        refresh_token: tokens.refresh_token.clone(),
+        scope: tokens.scope.clone(),
+        expires_in: tokens.expires_in.map(|seconds| seconds as i64),
+        user_id: tokens
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        company_refresh_token: if !is_location_token && company_id.is_some() {
+            tokens
+                .refresh_token
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        },
+        company_id,
+        already_location_token: is_location_token,
+    }
+}
+
+/// Finishes sign-in for one resolved sub-account: mints a Location token when
+/// the OAuth exchange returned an agency-level Company token, fetches the
+/// workspace/user profile best-effort, upserts tenant + user, and returns the
+/// session claims. Shared by the OAuth callback and the workspace chooser.
+async fn finish_sign_in(
+    state: &AppState,
+    material: SignInMaterial,
+    location_id: &str,
+) -> Result<SessionClaims, ApiError> {
+    // Sub-account (Location) endpoints — Media Library, Social Planner,
+    // render delivery — reject agency-level Company tokens. Mint a Location
+    // token and store that (keeping the Company refresh token so a fresh
+    // Location token can always be minted later). If the exchange fails,
+    // keep the Company token and remember the Company identity for runtime
+    // auto-upgrade.
+    let mut effective_access = material.access_token.clone();
+    let mut effective_refresh = material.refresh_token.clone();
+    let mut effective_scope = material.scope.clone();
+    let mut effective_expires_in = material.expires_in;
+    if !material.already_location_token {
+        if let Some(company_id) = material.company_id.as_deref() {
+            match crate::ghl::exchange_location_token(
+                state,
+                &material.access_token,
+                company_id,
+                location_id,
+            )
+            .await
+            {
+                Ok(location_tokens) => {
+                    tracing::info!(
+                        location_id = %location_id,
+                        "exchanged GoHighLevel company token for a location token"
+                    );
+                    effective_access = location_tokens.access_token;
+                    if location_tokens
+                        .refresh_token
+                        .as_deref()
+                        .is_some_and(|value| !value.trim().is_empty())
+                    {
+                        effective_refresh = location_tokens.refresh_token;
+                    }
+                    if location_tokens
+                        .scope
+                        .as_deref()
+                        .is_some_and(|value| !value.trim().is_empty())
+                    {
+                        effective_scope = location_tokens.scope;
+                    }
+                    if location_tokens.expires_in.is_some() {
+                        effective_expires_in = location_tokens.expires_in;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        location_id = %location_id,
+                        error = %error,
+                        "could not exchange GoHighLevel company token for a location token; keeping company token"
+                    );
+                }
+            }
+        }
+    }
+
+    // Both profile lookups are best-effort: identity/tenancy keyed by
+    // location_id already works if GHL's profile API hiccups or the app
+    // lacks the optional `users.readonly` scope.
+    let location = fetch_location(state, &effective_access, location_id).await;
+    let location_name = location
+        .as_ref()
+        .and_then(|location| location.name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "GoHighLevel workspace".into());
+
+    let ghl_user_id = material
+        .user_id
+        .clone()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| format!("location-{location_id}"));
+    let has_user_scope = effective_scope.as_deref().map_or(true, |scope| {
+        scope
+            .split_whitespace()
+            .any(|item| item == "users.readonly")
+    });
+    let profile = if has_user_scope {
+        fetch_user(state, &effective_access, &ghl_user_id).await
+    } else {
+        None
+    };
+    let display_name = profile
+        .as_ref()
+        .and_then(UserProfile::display_name)
+        .unwrap_or_else(|| "GoHighLevel user".into());
+    let email = profile
+        .as_ref()
+        .and_then(|profile| profile.email.as_deref())
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+        .map(str::to_string);
+
+    upsert_tenant(
+        state,
+        location_id,
+        &location_name,
+        &effective_access,
+        effective_refresh.as_deref(),
+        effective_scope.as_deref(),
+        effective_expires_in,
+        material.company_id.as_deref(),
+        material.company_refresh_token.as_deref(),
+    )
+    .await?;
+    let user_id = format!("ghl-{ghl_user_id}");
+    let user = upsert_ghl_user(
+        state,
+        &user_id,
+        location_id,
+        &ghl_user_id,
+        email.as_deref(),
+        &display_name,
+    )
+    .await?;
+
+    Ok(build_claims(&user, location_id))
 }
 
 async fn fetch_location(
@@ -1436,27 +1781,75 @@ mod tests {
     }
 
     #[test]
-    fn latest_installed_location_wins() {
+    fn installed_workspaces_keeps_usable_choices_and_does_not_guess() {
         let locations: Vec<InstalledLocation> = serde_json::from_str(
             r#"[
-                {"_id":"loc_old","isInstalled":true,"installedAt":"2026-01-01T00:00:00.000Z"},
-                {"_id":"loc_new","isInstalled":true,"installedAt":"2026-12-21T15:00:00.000Z"},
-                {"_id":"loc_removed","isInstalled":false,"installedAt":"2026-12-22T00:00:00.000Z"},
-                {"_id":"loc_nodate","isInstalled":true}
+                {"_id":"loc_old","name":"Split Rounder","isInstalled":true,"installedAt":"2026-01-01T00:00:00.000Z"},
+                {"_id":"loc_new","name":"Tonioli Studio & Choir","isInstalled":true,"installedAt":"2026-12-21T15:00:00.000Z"},
+                {"_id":"loc_newer","name":"Tonioli Music","isInstalled":true,"installedAt":"2026-12-21T15:00:00.001Z"},
+                {"_id":"loc_removed","name":"Removed","isInstalled":false,"installedAt":"2026-12-22T00:00:00.000Z"},
+                {"_id":"loc_nodate","isInstalled":true},
+                {"_id":"loc_old","name":"Duplicate","isInstalled":true,"installedAt":"2026-01-02T00:00:00.000Z"}
             ]"#,
         )
         .expect("parse");
-        assert_eq!(pick_latest_installed(locations).as_deref(), Some("loc_new"));
+        let choices = installed_workspaces(locations, &[]);
         assert_eq!(
-            pick_latest_installed(vec![InstalledLocation {
-                id: "loc_only".into(),
-                is_installed: Some(true),
-                installed_at: None,
-            }])
-            .as_deref(),
-            Some("loc_only")
+            choices.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
+            vec!["loc_newer", "loc_new", "loc_old", "loc_nodate"]
         );
-        assert_eq!(pick_latest_installed(vec![]), None);
+        assert_eq!(choices[0].name, "Tonioli Music");
+        assert!(choices[3].name.contains("loc_nodate"));
+
+        // approvedLocations narrows the chooser to the locations the user
+        // picked during GHL's install/reconnect flow.
+        let locations: Vec<InstalledLocation> = serde_json::from_str(
+            r#"[
+                {"_id":"loc_a","name":"A","isInstalled":true,"installedAt":"2026-01-01T00:00:00.000Z"},
+                {"_id":"loc_b","name":"B","isInstalled":true,"installedAt":"2026-02-01T00:00:00.000Z"}
+            ]"#,
+        )
+        .expect("parse");
+        let choices = installed_workspaces(locations.clone(), &["loc_a".to_string()]);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].id, "loc_a");
+        assert!(installed_workspaces(locations, &["loc_missing".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn callback_params_accept_location_id_alias() {
+        let params: CallbackParams =
+            serde_json::from_str(r#"{"code":"c","state":"s","locationId":"loc_1"}"#).expect("parse");
+        assert_eq!(params.location.as_deref(), Some("loc_1"));
+    }
+
+    #[test]
+    fn sign_in_material_keeps_company_refresh_only_for_company_tokens() {
+        let company: TokenResponse = serde_json::from_str(
+            r#"{
+                "access_token":"at","refresh_token":"rt","expires_in":86399,
+                "scope":"locations.readonly oauth.readonly","userType":"Company",
+                "companyId":"co_1","userId":"user_9"
+            }"#,
+        )
+        .expect("parse");
+        let material = sign_in_material_from_tokens(&company);
+        assert!(!material.already_location_token);
+        assert_eq!(material.company_id.as_deref(), Some("co_1"));
+        assert_eq!(material.company_refresh_token.as_deref(), Some("rt"));
+        assert_eq!(material.user_id.as_deref(), Some("user_9"));
+
+        let location: TokenResponse = serde_json::from_str(
+            r#"{
+                "access_token":"at","refresh_token":"rt","expires_in":86399,
+                "scope":"locations.readonly oauth.readonly","userType":"Location",
+                "locationId":"loc_1","companyId":"co_1","userId":"user_9"
+            }"#,
+        )
+        .expect("parse");
+        let material = sign_in_material_from_tokens(&location);
+        assert!(material.already_location_token);
+        assert_eq!(material.company_refresh_token, None);
     }
 
     #[test]

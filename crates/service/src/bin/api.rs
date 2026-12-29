@@ -67,6 +67,10 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/api/auth/login", get(auth::login))
         .route("/api/auth/callback/scoreline", get(auth::callback))
+        .route(
+            "/api/auth/workspace",
+            get(auth::pending_workspaces).post(auth::choose_workspace),
+        )
         .route("/api/auth/dev", post(auth::dev_login))
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/me", get(auth::me))

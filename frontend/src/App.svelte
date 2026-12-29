@@ -9,6 +9,7 @@
   import {
     assetFileUrl,
     cancelRender,
+    chooseWorkspace,
     createFeedback,
     createMcpToken,
     createProject,
@@ -33,6 +34,7 @@
     me,
     openRenderStream,
     outputUrl,
+    pendingWorkspaces,
     retryGhlDelivery,
     revokeMcpToken,
     uploadAsset,
@@ -43,6 +45,7 @@
     type FeedbackScreenshot,
     type FeedbackStatus,
     type GhlMediaFile,
+    type GhlWorkspace,
     type McpToken,
     type McpTokenCreated,
     type Me,
@@ -54,13 +57,16 @@
   import { clearProjectEditorSettings } from "./lib/editorStorage";
   import { clearProjectPlaybackPositions } from "./lib/playbackStorage";
 
-  type View = "login" | "dashboard" | "project";
+  type View = "login" | "choose" | "dashboard" | "project";
 
   let session = $state<Me | null>(null);
   let view = $state<View>("login");
   let booting = $state(true);
   let message = $state("");
   let authConfig = $state({ dev: false, ghl: true });
+  let pendingWorkspaceList = $state<GhlWorkspace[]>([]);
+  let pendingWorkspaceBusy = $state<string | null>(null);
+  let pendingWorkspaceError = $state("");
 
   // New-version detection: capture the fingerprint of the build this
   // page was loaded with, then poll `/health` (and re-check when the tab
@@ -353,12 +359,14 @@
     const params = new URLSearchParams(window.location.search);
     const loginError = params.get("login_error");
     if (loginError) message = loginError;
+    const choosingWorkspace = params.has("choose_workspace");
     const requestedProjectId = params.get("project");
     const requestedScoreId = params.get("score");
     const requestedRecordingId = params.get("recording");
-    if (loginError || params.has("signed_in")) {
+    if (loginError || params.has("signed_in") || choosingWorkspace) {
       params.delete("login_error");
       params.delete("signed_in");
+      params.delete("choose_workspace");
       const query = params.toString();
       window.history.replaceState(
         null,
@@ -369,6 +377,18 @@
     const [sessionResult, health] = await Promise.all([me(), fetchHealth()]);
     authConfig = { dev: health.dev, ghl: health.ghl };
     noteWebVersion(health.webVersion);
+    if (choosingWorkspace) {
+      try {
+        pendingWorkspaceList = await pendingWorkspaces();
+        pendingWorkspaceError = "";
+        view = "choose";
+        booting = false;
+        return;
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error);
+        pendingWorkspaceList = [];
+      }
+    }
     session = sessionResult;
     if (session) {
       if (requestedProjectId) {
@@ -654,6 +674,22 @@
       window.location.assign(url);
     } catch (error) {
       message = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  async function pickWorkspace(locationId: string) {
+    pendingWorkspaceBusy = locationId;
+    pendingWorkspaceError = "";
+    try {
+      const chosen = await chooseWorkspace(locationId);
+      session = chosen;
+      pendingWorkspaceList = [];
+      view = "dashboard";
+      await openDashboard({ history: "replace" });
+    } catch (error) {
+      pendingWorkspaceError = error instanceof Error ? error.message : String(error);
+    } finally {
+      pendingWorkspaceBusy = null;
     }
   }
 
@@ -1483,6 +1519,38 @@
 
 {#if booting}
   <div class="boot">Loading…</div>
+{:else if view === "choose"}
+  <main class="login">
+    <section class="card login-card">
+      <h1>Choose workspace</h1>
+      <p class="tagline">
+        Your GoHighLevel login has access to more than one sub-account. Pick
+        the workspace to open in Scoreline.
+      </p>
+      {#if pendingWorkspaceError}<p class="error">{pendingWorkspaceError}</p>{/if}
+      <div class="workspace-choices">
+        {#each pendingWorkspaceList as workspace (workspace.id)}
+          <button
+            class="ghost workspace-choice"
+            onclick={() => void pickWorkspace(workspace.id)}
+            disabled={pendingWorkspaceBusy !== null}
+          >
+            <span>{workspace.name}</span>
+            {#if pendingWorkspaceBusy === workspace.id}
+              <span class="hint">Opening…</span>
+            {/if}
+          </button>
+        {/each}
+      </div>
+      <button
+        class="ghost small"
+        onclick={signInGhl}
+        disabled={pendingWorkspaceBusy !== null}
+      >
+        Start over
+      </button>
+    </section>
+  </main>
 {:else if view === "login"}
   <main class="login">
     <section class="card login-card">
@@ -1535,6 +1603,15 @@
         <span class="feature-btn-short" aria-hidden="true">AI</span>
       </button>
       {@render feedbackMenu()}
+      {#if session?.auth === "ghl"}
+        <button
+          class="ghost small"
+          onclick={signInGhl}
+          title="Sign in to a different GoHighLevel workspace"
+        >
+          Switch workspace
+        </button>
+      {/if}
       <button class="ghost small" onclick={signOut}>Sign out</button>
     </header>
 
@@ -1627,6 +1704,17 @@
           <span class="feature-btn-short" aria-hidden="true">AI</span>
         </button>
         {@render feedbackMenu()}
+        {#if session?.auth === "ghl"}
+          <button
+            class="ghost small feature-btn"
+            onclick={signInGhl}
+            title="Sign in to a different GoHighLevel workspace"
+            aria-label="Switch GoHighLevel workspace"
+          >
+            <span class="feature-btn-full">Switch workspace</span>
+            <span class="feature-btn-short" aria-hidden="true">Switch</span>
+          </button>
+        {/if}
         <div class="renders-menu" bind:this={rendersMenuEl}>
           <button
             class="ghost small renders-toggle"

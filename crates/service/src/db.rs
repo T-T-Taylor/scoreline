@@ -149,6 +149,23 @@ const SCHEMA: &[&str] = &[
     "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS ghl_company_refresh_token TEXT",
     "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active'",
     "CREATE UNIQUE INDEX IF NOT EXISTS users_ghl_user_id_key ON users (ghl_user_id) WHERE ghl_user_id IS NOT NULL",
+    // Pending GoHighLevel sign-ins waiting for the user to choose which
+    // installed sub-account (workspace) to open. A Company-level token can
+    // cover several installed locations; the opaque id rides in an
+    // httpOnly cookie and the row expires after a few minutes.
+    "CREATE TABLE IF NOT EXISTS oauth_pending (
+        id TEXT PRIMARY KEY,
+        company_id TEXT NOT NULL,
+        access_token TEXT NOT NULL,
+        access_expires_at TIMESTAMPTZ,
+        refresh_token TEXT,
+        scope TEXT,
+        ghl_user_id TEXT,
+        locations_json TEXT NOT NULL,
+        expires_at TIMESTAMPTZ NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )",
+    "CREATE INDEX IF NOT EXISTS oauth_pending_expires_idx ON oauth_pending (expires_at)",
     // Structured feedback from the preview GUI / hosted web app. The
     // full report (JSON + Markdown + screenshot) lives under
     // `feedback/<id>/` in object storage; this row is the review index.

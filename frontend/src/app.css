@@ -117,6 +117,25 @@ a.primary {
   letter-spacing: -0.03em;
 }
 
+.workspace-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.workspace-choice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  text-align: left;
+  width: 100%;
+}
+
+.workspace-choice:hover:not(:disabled) {
+  border-color: var(--accent-mint);
+}
+
 .tagline {
   color: var(--muted);
   margin-bottom: 0.5rem;

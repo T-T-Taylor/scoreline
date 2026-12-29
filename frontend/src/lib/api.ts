@@ -412,6 +412,28 @@ export async function devLogin(): Promise<void> {
   await request("/api/auth/dev", { method: "POST" });
 }
 
+/** One GoHighLevel sub-account offered while a pending sign-in has
+ * access to more than one installed workspace. */
+export interface GhlWorkspace {
+  id: string;
+  name: string;
+}
+
+/** Lists the installed workspaces for the browser's pending sign-in. */
+export async function pendingWorkspaces(): Promise<GhlWorkspace[]> {
+  const body = await request<{ workspaces: GhlWorkspace[] }>("/api/auth/workspace");
+  return body.workspaces;
+}
+
+/** Completes the pending sign-in under the chosen GoHighLevel workspace. */
+export async function chooseWorkspace(locationId: string): Promise<Me> {
+  return await request<Me>("/api/auth/workspace", {
+    method: "POST",
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ location_id: locationId }),
+  });
+}
+
 export async function logout(): Promise<void> {
   await request("/api/auth/logout", { method: "POST" });
 }
