@@ -677,6 +677,16 @@
     }
   }
 
+  async function signInGhlAgency() {
+    message = "";
+    try {
+      const url = await ghlLoginUrl("agency");
+      window.location.assign(url);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+  }
+
   async function pickWorkspace(locationId: string) {
     pendingWorkspaceBusy = locationId;
     pendingWorkspaceError = "";
@@ -1544,7 +1554,7 @@
       </div>
       <button
         class="ghost small"
-        onclick={signInGhl}
+        onclick={signInGhlAgency}
         disabled={pendingWorkspaceBusy !== null}
       >
         Start over
@@ -1559,6 +1569,7 @@
       {#if message}<p class="error">{message}</p>{/if}
       {#if authConfig.ghl}
         <button class="primary" onclick={signInGhl}>Continue with GoHighLevel</button>
+        <button class="ghost" onclick={signInGhlAgency}>Agency sign-in</button>
       {/if}
       {#if authConfig.dev}
         <button
@@ -1573,11 +1584,15 @@
         <p class="hint">Sign-in is not configured on this server yet.</p>
       {:else if authConfig.ghl && authConfig.dev}
         <p class="hint">
-          Sign in with your GoHighLevel account. Dev log in is enabled for
-          local development.
+          Account team members: continue with GoHighLevel. Agency admins who
+          manage more than one account: use Agency sign-in. Dev log in is
+          enabled for local development.
         </p>
       {:else if authConfig.ghl}
-        <p class="hint">Sign in with your GoHighLevel account.</p>
+        <p class="hint">
+          Account team members: continue with GoHighLevel. Agency admins who
+          manage more than one account: use Agency sign-in.
+        </p>
       {:else}
         <p class="hint">Dev log in is enabled for local development.</p>
       {/if}
@@ -1606,7 +1621,7 @@
       {#if session?.auth === "ghl"}
         <button
           class="ghost small"
-          onclick={signInGhl}
+          onclick={signInGhlAgency}
           title="Sign in to a different GoHighLevel workspace"
         >
           Switch workspace
@@ -1707,7 +1722,7 @@
         {#if session?.auth === "ghl"}
           <button
             class="ghost small feature-btn"
-            onclick={signInGhl}
+            onclick={signInGhlAgency}
             title="Sign in to a different GoHighLevel workspace"
             aria-label="Switch GoHighLevel workspace"
           >

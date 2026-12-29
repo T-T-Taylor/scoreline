@@ -345,6 +345,13 @@ pub struct LoginQuery {
     /// button so existing deployments can grant them on demand).
     #[serde(default)]
     pub scope: Option<String>,
+    /// `flow=agency` selects GHL's v2 reconnect/workspace chooser. The
+    /// default is the account-user flow: GHL's standard OAuth chooser
+    /// without `reconnect=true`, which is the only flow location-only
+    /// users can complete (GHL's reconnect screen asks them to load
+    /// agency sub-accounts and fails).
+    #[serde(default)]
+    pub flow: Option<String>,
 }
 
 /// Starts the GHL OAuth dance: returns the marketplace authorize URL the
@@ -370,6 +377,10 @@ pub async fn login(
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
+    let agency_flow = query
+        .flow
+        .as_deref()
+        .is_some_and(|flow| flow.eq_ignore_ascii_case("agency"));
     let scope = if query
         .scope
         .as_deref()
@@ -379,28 +390,42 @@ pub async fn login(
     } else {
         config.ghl_scope.clone()
     };
-    let url = build_authorize_url(
-        &config.ghl_marketplace_base,
-        &client_id,
-        &config.ghl_redirect_uri,
-        &scope,
-        &state_token,
-        config.ghl_version_id.as_deref(),
-    )?;
+    let url = if agency_flow {
+        build_authorize_url(
+            &config.ghl_marketplace_base,
+            &client_id,
+            &config.ghl_redirect_uri,
+            &scope,
+            &state_token,
+            config.ghl_version_id.as_deref(),
+        )?
+        .to_string()
+    } else {
+        let account_scope = crate::ghl::scope_for_account_login(&scope);
+        build_account_authorize_url(
+            &config.ghl_marketplace_base,
+            &client_id,
+            &config.ghl_redirect_uri,
+            &account_scope,
+            &state_token,
+            config.ghl_version_id.as_deref(),
+        )?
+    };
 
     let mut response = Json(json!({ "url": url.as_str() })).into_response();
     set_state_cookie(&mut response, &state_token, config.cookie_secure);
     Ok(response)
 }
 
-/// Builds the marketplace chooselocation URL.
+/// Builds the marketplace chooselocation URL for the agency/workspace flow.
 /// `loginWindowOpenMode=self` keeps the consent/login flow in the same tab
 /// the app started it in (GHL otherwise opens a new tab when the user needs
 /// to log in). `reconnect=true` selects GHL's account-picker/reconnect flow,
 /// which stays usable when the app is already installed on a sub-account
 /// (including reconnecting installed sub-accounts and installing on new
-/// ones); without it GHL's marketplace page shows the app listing with no
-/// action for an already-installed app.
+/// ones). That reconnect screen is agency-only in practice: location-scoped
+/// users land on a sub-account picker that fails with "Failed to load
+/// locations", so account sign-in uses [`build_account_authorize_url`].
 fn build_authorize_url(
     marketplace_base: &str,
     client_id: &str,
@@ -427,6 +452,48 @@ fn build_authorize_url(
         }
     }
     Ok(url)
+}
+
+/// Builds the standard OAuth chooser URL a location-scoped user can
+/// complete. It is GHL's v1 `/oauth/chooselocation` flow (no
+/// `reconnect=true`), wrapped in `/oauth/login?mktph=...` so GHL signs the
+/// user in first and then returns them to the chooser. The legacy chooser
+/// opens the account picker and authorizes the selected location even when
+/// Scoreline is already installed there; the v2 reconnect screen instead
+/// asks location users to load agency sub-accounts and fails.
+///
+/// `scope` must not include agency-only permissions (see
+/// [`crate::ghl::scope_for_account_login`]).
+fn build_account_authorize_url(
+    marketplace_base: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    scope: &str,
+    state: &str,
+    version_id: Option<&str>,
+) -> Result<String, ApiError> {
+    let base = marketplace_base.trim_end_matches('/');
+    let mut chooser = Url::parse(&format!("{base}/oauth/chooselocation"))
+        .map_err(|error| ApiError::Internal(format!("bad GHL_AUTHORIZE_URL: {error}")))?;
+    {
+        let mut query = chooser.query_pairs_mut();
+        query
+            .append_pair("response_type", "code")
+            .append_pair("client_id", client_id)
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("scope", scope)
+            .append_pair("state", state)
+            .append_pair("loginWindowOpenMode", "self");
+        if let Some(version_id) = version_id.map(str::trim).filter(|value| !value.is_empty()) {
+            query.append_pair("version_id", version_id);
+        }
+    }
+    // GHL's `/oauth/login?mktph=` expects raw standard base64 in the query
+    // string (the page reads it with a regex, not URLSearchParams), so build
+    // this URL with format! rather than query_pairs_mut.
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(chooser.as_str());
+    Ok(format!("{base}/oauth/login?mktph={encoded}"))
 }
 
 /// The marketplace redirects here with `code` (+ `location` and the CSRF
@@ -989,6 +1056,24 @@ async fn resolve_location_id(
             "GoHighLevel did not return a sub-account (location) for this sign-in.".into(),
         ));
     };
+
+    // `oauth.readonly` is an agency-only scope. Account sign-in deliberately
+    // omits it so location users can authenticate; an agency-level login
+    // that lands on the account path therefore cannot list sub-accounts and
+    // should be sent to the agency flow instead of failing with a raw 403.
+    if let Some(scope) = tokens
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|scope| !scope.is_empty())
+    {
+        if !crate::ghl::has_scope(scope, "oauth.readonly") {
+            return Err(ApiError::BadRequest(
+                "This GoHighLevel login is an agency login. Return to the login page and choose Agency sign-in to select a workspace."
+                    .into(),
+            ));
+        }
+    }
 
     // `client_id` is `<appId>-<keySuffix>`.
     let app_id = client_id.split('-').next().unwrap_or(client_id);
@@ -1680,6 +1765,66 @@ mod tests {
         assert!(values
             .iter()
             .any(|value| value.starts_with("scoreline_oauth_state=;")));
+    }
+
+    #[test]
+    fn account_authorize_url_uses_v1_chooser_login_wrapper_without_reconnect() {
+        use base64::Engine as _;
+        let url = build_account_authorize_url(
+            "https://marketplace.gohighlevel.com/",
+            "client-123",
+            "http://localhost:8080/api/auth/callback/scoreline",
+            "locations.readonly medias.readonly",
+            "state-xyz",
+            Some("version-42"),
+        )
+        .expect("url");
+        let parsed = Url::parse(&url).expect("wrapped url");
+        assert_eq!(parsed.host_str(), Some("marketplace.gohighlevel.com"));
+        assert_eq!(parsed.path(), "/oauth/login");
+        let params: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        let encoded = params.get("mktph").expect("mktph");
+        let chooser = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .expect("base64"),
+        )
+        .expect("utf8");
+        let chooser = Url::parse(&chooser).expect("chooser url");
+        assert_eq!(chooser.path(), "/oauth/chooselocation");
+        let chooser_params: std::collections::HashMap<_, _> =
+            chooser.query_pairs().into_owned().collect();
+        assert_eq!(
+            chooser_params.get("response_type").map(String::as_str),
+            Some("code")
+        );
+        assert_eq!(
+            chooser_params.get("client_id").map(String::as_str),
+            Some("client-123")
+        );
+        assert_eq!(
+            chooser_params.get("redirect_uri").map(String::as_str),
+            Some("http://localhost:8080/api/auth/callback/scoreline")
+        );
+        assert_eq!(
+            chooser_params.get("scope").map(String::as_str),
+            Some("locations.readonly medias.readonly")
+        );
+        assert_eq!(
+            chooser_params.get("state").map(String::as_str),
+            Some("state-xyz")
+        );
+        assert_eq!(
+            chooser_params
+                .get("loginWindowOpenMode")
+                .map(String::as_str),
+            Some("self")
+        );
+        assert_eq!(chooser_params.get("reconnect"), None);
+        assert_eq!(
+            chooser_params.get("version_id").map(String::as_str),
+            Some("version-42")
+        );
     }
 
     #[test]

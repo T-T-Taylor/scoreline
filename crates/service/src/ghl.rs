@@ -828,10 +828,26 @@ pub fn media_file_name(project_name: &str, render_id: &str) -> String {
 // Tenant tokens
 // ---------------------------------------------------------------------------
 
-fn has_scope(scope: &str, wanted: &str) -> bool {
+pub fn has_scope(scope: &str, wanted: &str) -> bool {
     scope
         .split(|ch: char| ch.is_whitespace() || ch == ',')
         .any(|item| item.trim() == wanted)
+}
+
+/// Scopes reserved for agency-level (Company) tokens. A Location token
+/// cannot use these, and GHL's account-level OAuth flow rejects them, so
+/// never request them on the account sign-in path.
+const AGENCY_ONLY_SCOPES: [&str; 2] = ["oauth.readonly", "oauth.write"];
+
+/// Removes agency-only scopes from a login scope string. Account-level
+/// users sign in with the remaining sub-account scopes only.
+pub fn scope_for_account_login(configured_scope: &str) -> String {
+    configured_scope
+        .split(|ch: char| ch.is_whitespace() || ch == ',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty() && !AGENCY_ONLY_SCOPES.contains(item))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn missing_scope(scope: Option<&str>, wanted: &str) -> Option<String> {
@@ -2347,6 +2363,21 @@ mod tests {
                 "locations.readonly medias.readonly medias.write socialplanner/account.readonly socialplanner/post.write oauth.readonly"
             ),
             "locations.readonly medias.readonly medias.write socialplanner/account.readonly socialplanner/post.write oauth.readonly"
+        );
+    }
+
+    #[test]
+    fn account_login_scope_drops_agency_only_permissions() {
+        assert_eq!(
+            scope_for_account_login(
+                "locations.readonly oauth.readonly medias.readonly oauth.write socialplanner/post.write"
+            ),
+            "locations.readonly medias.readonly socialplanner/post.write"
+        );
+        assert_eq!(scope_for_account_login("oauth.readonly oauth.write"), "");
+        assert_eq!(
+            scope_for_account_login("locations.readonly,medias.readonly"),
+            "locations.readonly medias.readonly"
         );
     }
 

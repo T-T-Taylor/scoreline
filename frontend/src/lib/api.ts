@@ -399,10 +399,15 @@ export async function fetchHealth(): Promise<HealthStatus> {
 }
 
 /** The GHL Marketplace authorize URL to navigate the browser to.
- * `mode: "export"` additionally requests the Media Library + Social
- * Planner scopes (used by the Export panel's reconnect button). */
-export async function ghlLoginUrl(mode?: "export"): Promise<string> {
-  const query = mode === "export" ? "?scope=export" : "";
+ * The default is the account-user flow (works for location/team-member
+ * logins). `mode: "agency"` selects GHL's agency reconnect/workspace
+ * chooser. `mode: "export"` additionally requests the Media Library +
+ * Social Planner scopes (used by the Export panel's reconnect button). */
+export async function ghlLoginUrl(mode?: "export" | "agency"): Promise<string> {
+  const params = new URLSearchParams();
+  if (mode === "export") params.set("scope", "export");
+  if (mode === "agency") params.set("flow", "agency");
+  const query = params.size > 0 ? `?${params.toString()}` : "";
   const body = await request<{ url: string }>(`/api/auth/login${query}`);
   return body.url;
 }

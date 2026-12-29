@@ -101,7 +101,7 @@ with `Cache-Control: no-store`; `web.version` fingerprints the served
 offer a refresh prompt when the fingerprint changes after a deploy.
 
 ```
-GET   /api/auth/login                       → { url } (GHL authorize URL; sets CSRF state cookie)
+GET   /api/auth/login                       → { url } (GHL account OAuth URL; ?flow=agency uses the agency reconnect/workspace chooser, ?scope=export adds delivery scopes; sets CSRF state cookie)
 GET   /api/auth/callback/scoreline          ← code+state+location → session cookie (or workspace chooser), redirect to app
 GET   /api/auth/workspace                   → { workspaces } (pending multi-sub-account sign-in only)
 POST  /api/auth/workspace                   { location_id } → session cookie + me (completes the chooser)
@@ -256,16 +256,27 @@ served media supports single-range requests so `<video>` seeking works.
 
 ### GHL OAuth flow
 
-1. The app redirects the browser to
-   `{GHL_AUTHORIZE_URL}/v2/oauth/chooselocation` with
-   `response_type=code`, `client_id`, redirect URI, scope, a random
-   `state` (also set as the CSRF state cookie),
-   `loginWindowOpenMode=self` so login stays in the same tab, and
-   `reconnect=true` so already-installed sub-accounts remain selectable
-   (GHL's reconnect/account-picker flow).
+1. There are two GHL entry points. The default (account) flow is for
+   location-scoped users: the backend builds
+   `{GHL_AUTHORIZE_URL}/oauth/chooselocation` **without**
+   `reconnect=true` and wraps it in `/oauth/login?mktph=<base64>` so GHL
+   signs the user in first. Its scope omits agency-only permissions
+   (`oauth.readonly`, `oauth.write`). GHL's v2 `reconnect=true` screen is
+   agency-only in practice: location users land on a sub-account picker
+   that fails with “Failed to load locations”, before Scoreline sees a
+   callback. `?flow=agency` instead redirects to
+   `{GHL_AUTHORIZE_URL}/v2/oauth/chooselocation` with the full scope and
+   `reconnect=true` for agency admins; the login page's **Agency
+   sign-in** button and **Switch workspace** use this flow. Both URLs
+   carry `response_type=code`, `client_id`, redirect URI, scope, a random
+   `state` (also set as the CSRF state cookie), and
+   `loginWindowOpenMode=self`. The marketplace app must allow
+   sub-accounts to install it (**Who can install: Both Agency &
+   Sub-account**) for the account flow to succeed.
 2. The marketplace shows the chooselocation screen; on consent it
    redirects to `GHL_REDIRECT_URI?code=…&state=…` (sometimes also
-   `location=…`).
+   `location=…`). A location-scoped account login returns a Location
+   token directly.
 3. The callback requires the `state` cookie to exist and match, exchanges
    `code` at `GHL_TOKEN_URL` (form-encoded, `authorization_code` grant,
    `user_type=Location`), and takes the `locationId`/`userId` from the
@@ -280,6 +291,9 @@ served media supports single-range requests so `<video>` seeking works.
    browser is sent to `/?choose_workspace=1` to pick named workspaces via
    `GET/POST /api/auth/workspace`. Choosing one mints the Location token
    and issues the session; only a single candidate signs in directly.
+   The account flow omits `oauth.readonly`, so a Company token that
+   arrives there fails with a readable “use Agency sign-in” message
+   instead of calling the installed-locations API.
 4. **Company → Location token exchange.** Sub-account APIs (Media
    Library uploads, Social Planner posts) reject agency-level Company
    tokens. When the install returned a Company token, the callback calls
@@ -306,7 +320,7 @@ served media supports single-range requests so `<video>` seeking works.
    issued and the browser redirects to `SCORELINE_APP_URL/?signed_in=1`
    (or `/?choose_workspace=1` for the workspace chooser above). The web
    app's header also offers **Switch workspace** for GHL sessions, which
-   restarts this flow and returns to the chooser when several
+   restarts the agency flow and returns to the chooser when several
    sub-accounts are installed.
 7. Any failure (cancelled consent, state mismatch, token exchange error)
    redirects back to `SCORELINE_APP_URL/?login_error=…`; the login page
