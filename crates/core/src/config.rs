@@ -259,7 +259,8 @@ pub fn crop_at(base: Option<Rect>, keyframes: &[CropKeyframe], time: f64) -> Rec
 }
 
 /// Visual variant for the falling-notes style: how the keyboard and note
-/// bars are drawn. Serialized lowercase (`classic`, `neon`, `minimal`).
+/// bars are drawn. Serialized lowercase (`classic`, `neon`, `minimal`,
+/// `rousseau`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum FallingStyle {
@@ -271,32 +272,39 @@ pub enum FallingStyle {
     Neon,
     /// Minimal flat keys and slimmer, quieter note bars.
     Minimal,
+    /// Concert-hall look in the style of Rousseau's piano visualizations:
+    /// a velvet-black stage, frosted pill-shaped bars, a glossy keybed, and
+    /// a white-hot bloom with drifting sparks where notes meet the keys.
+    Rousseau,
 }
 
 impl FallingStyle {
     /// Every variant, in the order the UI lists them.
-    pub const ALL: [FallingStyle; 3] = [
+    pub const ALL: [FallingStyle; 4] = [
         FallingStyle::Classic,
         FallingStyle::Neon,
         FallingStyle::Minimal,
+        FallingStyle::Rousseau,
     ];
 
-    /// Parses a request value (`classic`, `neon`, `minimal`).
+    /// Parses a request value (`classic`, `neon`, `minimal`, `rousseau`).
     pub fn parse(value: &str) -> Option<Self> {
-        match value.to_ascii_lowercase().as_str() {
+        match value.trim().to_ascii_lowercase().as_str() {
             "classic" => Some(FallingStyle::Classic),
             "neon" => Some(FallingStyle::Neon),
             "minimal" => Some(FallingStyle::Minimal),
+            "rousseau" | "concert" => Some(FallingStyle::Rousseau),
             _ => None,
         }
     }
 
-    /// Wire/CLI name (`classic`, `neon`, `minimal`).
+    /// Wire/CLI name (`classic`, `neon`, `minimal`, `rousseau`).
     pub fn as_str(self) -> &'static str {
         match self {
             FallingStyle::Classic => "classic",
             FallingStyle::Neon => "neon",
             FallingStyle::Minimal => "minimal",
+            FallingStyle::Rousseau => "rousseau",
         }
     }
 }
@@ -732,6 +740,8 @@ mod tests {
             assert_eq!(serde_json::from_str::<FallingStyle>(&json).unwrap(), style);
         }
         assert_eq!(FallingStyle::parse("NEON"), Some(FallingStyle::Neon));
+        assert_eq!(FallingStyle::parse("rousseau"), Some(FallingStyle::Rousseau));
+        assert_eq!(FallingStyle::parse("concert"), Some(FallingStyle::Rousseau));
         assert_eq!(FallingStyle::parse("sparkle"), None);
         assert_eq!(FallingStyle::default(), FallingStyle::Classic);
     }

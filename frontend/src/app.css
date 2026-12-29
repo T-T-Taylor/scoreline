@@ -1302,6 +1302,15 @@ textarea {
   grid-template-columns: repeat(3, 1fr);
 }
 
+.segmented.four {
+  grid-template-columns: repeat(4, 1fr);
+}
+
+.segmented.four button {
+  padding: 0.45rem 0.2rem;
+  font-size: 0.8rem;
+}
+
 .segmented button.active {
   background: var(--panel);
   color: var(--text);

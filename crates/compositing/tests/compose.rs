@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use scoreline_compositing::{ComposeParams, CompositingError, compose_video};
 use scoreline_core::{
-    AlignedNoteEvent, AlignedTimeline, Color, CropKeyframe, HighlightEffect, Rect, RenderConfig,
-    Theme,
+    AlignedNoteEvent, AlignedTimeline, Color, CropKeyframe, FallingStyle, HighlightEffect, Rect,
+    RenderConfig, Theme,
 };
 use scoreline_render::RenderError;
 use scoreline_video_io::{
@@ -365,6 +365,72 @@ fn light_up_effects_render_through_the_compositor() {
         drop(decoder);
         let _ = std::fs::remove_file(&composed);
     }
+    let _ = std::fs::remove_file(&clip);
+}
+
+#[test]
+fn rousseau_style_renders_black_stage_and_glow_through_the_compositor() {
+    let clip = temp_path("rousseau-clip");
+    let composed = temp_path("rousseau-composed");
+    build_synthetic_clip(&clip);
+    let timeline = AlignedTimeline::new(
+        (60..=67).map(|pitch| note(pitch, 0.3, 1.0, 0)).collect(),
+        10.0,
+        44_100,
+        vec![],
+    );
+    let config = RenderConfig {
+        falling_style: FallingStyle::Rousseau,
+        opacity: 0.7,
+        ..RenderConfig::default()
+    };
+    let stats = match compose_or_skip(
+        &clip,
+        &composed,
+        &timeline,
+        ComposeParams { config, ..ComposeParams::default() },
+    ) {
+        Ok(stats) => stats,
+        Err(CompositingError::Render(RenderError::NoAdapter(_))) => {
+            let _ = std::fs::remove_file(&clip);
+            return;
+        }
+        Err(error) => panic!("rousseau compose failed: {error}"),
+    };
+    assert!(stats.frames_written >= 7);
+
+    let mut decoder = VideoDecoder::open(&composed).expect("re-open composed");
+    let mut frames = Vec::new();
+    for frame in decoder.by_ref() {
+        frames.push(frame.expect("composed frame"));
+    }
+
+    // The near-opaque black stage hides the synthetic blue source video,
+    // including the black footer below the keys.
+    let future = frame_near(&frames, 0.1);
+    assert_pixel_close(future, 5, 5, [5, 5, 6, 255], 14, "Rousseau black stage");
+    assert_pixel_close(future, 5, 102, [5, 5, 6, 255], 14, "black footer");
+    // The unlit keybed is the dim cool console — not classic ivory.
+    let key_row = pixel_at(future, 5, 80);
+    assert!(
+        key_row[0] > 70 && key_row[0] < 150 && key_row[2] >= key_row[0],
+        "unlit Rousseau key is dim lavender: {key_row:?}"
+    );
+
+    // While the chord sounds, lit keys and the white-hot bloom put bright
+    // near-white pixels above the strike line and across the keybed, while
+    // the stage corner stays black.
+    let sounding = frame_near(&frames, 0.5);
+    assert_pixel_close(sounding, 2, 2, [5, 5, 6, 255], 16, "stage corner stays black");
+    let bright = sounding
+        .pixels
+        .chunks_exact(4)
+        .filter(|p| p[0] > 170 && p[1] > 170 && p[2] > 170)
+        .count();
+    assert!(bright >= 40, "Rousseau glow should paint bright pixels, got {bright}");
+
+    drop(decoder);
+    let _ = std::fs::remove_file(&composed);
     let _ = std::fs::remove_file(&clip);
 }
 

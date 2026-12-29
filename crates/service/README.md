@@ -121,7 +121,7 @@ POST  /api/projects/{p}/uploads/{u}/complete → asset (idempotent; 409 while in
 DELETE /api/projects/{p}/uploads/{u}        → 204, drops the session and scratch file
 POST  /api/projects/{p}/renders             { score_asset_id, recording_asset_id,
                                               style: "sheet"|"falling",
-                                              falling_style?: "classic"|"neon"|"minimal",
+                                              falling_style?: "classic"|"neon"|"minimal"|"rousseau",
                                               theme?, band?, start_sec?, end_sec?,
                                               opacity?, background_asset_id?,
                                               ghl?: { upload_media, social_post?: {
@@ -248,6 +248,17 @@ and sends it inside the render's theme JSON; the worker validates the
 typed `Theme`, and themes saved before the field existed parse as `glow`.
 The effect helpers live in `scoreline-core` and are mirrored by the
 browser preview, so preview and export animate identically.
+
+`falling_style` accepts `classic` (default), `neon`, `minimal`, or
+`rousseau`. The `rousseau` style is a monochrome concert-stage look modeled
+on Rousseau's piano visualizations: a velvet-black stage, a tall glossy
+keybed with a black footer below the keys, frosted pill-shaped falling
+bars, and a white-hot bloom with curling smoke and drifting sparks where
+notes meet the keys. With the default `glow` effect it uses that built-in
+white-hot light-up; `fire`, `sparkle`, and `rainbow` recolor the glow and
+bars. Track and hand colors are intentionally ignored in this style. Like
+the other falling variants it is stored as a string on the render row, so
+no database migration is needed.
 
 Every project/asset/render query is scoped by the authenticated tenant —
 foreign rows read as 404, never as a leak. Uploads stream to a temp file

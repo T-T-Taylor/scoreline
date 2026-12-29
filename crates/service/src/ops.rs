@@ -226,7 +226,7 @@ pub async fn create_render(
         None => FallingStyle::Classic,
         Some(value) => FallingStyle::parse(value).ok_or_else(|| {
             ApiError::BadRequest(format!(
-                "falling_style must be 'classic', 'neon', or 'minimal', got {value}"
+                "falling_style must be 'classic', 'neon', 'minimal', or 'rousseau', got {value}"
             ))
         })?,
     };

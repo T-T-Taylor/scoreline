@@ -183,8 +183,8 @@ impl Renderer {
         });
 
         let vertex_layout = wgpu::VertexBufferLayout {
-            // Corner(2) + size(2) + color(4) as f32s.
-            array_stride: std::mem::size_of::<[f32; 8]>() as u64,
+            // Rect(4) + color(4) + look(4) as f32s.
+            array_stride: std::mem::size_of::<[f32; 12]>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &[
                 wgpu::VertexAttribute {
@@ -196,6 +196,11 @@ impl Renderer {
                     format: wgpu::VertexFormat::Float32x4,
                     offset: 16,
                     shader_location: 1,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 32,
+                    shader_location: 2,
                 },
             ],
         };
@@ -332,12 +337,16 @@ impl Renderer {
             return Err(RenderError::InvalidSize { width, height });
         }
 
-        // Instances as interleaved f32s: x, y, w, h, r, g, b, a
-        // (color premultiplied here so the fragment stays blend-simple).
-        let mut instances = Vec::with_capacity(quads.len() * 32);
+        // Instances as interleaved f32s: x, y, w, h, r, g, b, a, corner,
+        // feather, shape code, gradient. Straight alpha per crate contract;
+        // the fragment shader premultiplies and applies the quad's look.
+        let mut instances = Vec::with_capacity(quads.len() * 48);
         for quad in quads {
-            // Straight alpha per crate contract; the fragment shader does
-            // the (single!) premultiplication.
+            let shape = match quad.look.shape {
+                crate::layout::QuadShape::Rect => 0.0,
+                crate::layout::QuadShape::Rounded => 1.0,
+                crate::layout::QuadShape::Glow => 2.0,
+            };
             for v in [
                 quad.x,
                 quad.y,
@@ -347,6 +356,10 @@ impl Renderer {
                 quad.color.g,
                 quad.color.b,
                 quad.color.a,
+                quad.look.corner,
+                quad.look.feather,
+                shape,
+                quad.look.gradient,
             ] {
                 instances.extend_from_slice(&v.to_ne_bytes());
             }
@@ -435,6 +448,9 @@ const WGSL: &str = r#"
 struct VertexOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) color: vec4<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) size: vec2<f32>,
+    @location(3) look: vec4<f32>,
 }
 
 @vertex
@@ -442,6 +458,7 @@ fn vs_main(
     @builtin(vertex_index) vi: u32,
     @location(0) quad: vec4<f32>,
     @location(1) rgba: vec4<f32>,
+    @location(2) look: vec4<f32>,
 ) -> VertexOut {
     var corners: array<vec2<f32>, 6> = array(
         vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0),
@@ -458,20 +475,62 @@ fn vs_main(
         1.0,
     );
     out.color = rgba;
+    out.uv = corner;
+    out.size = quad.zw;
+    out.look = look;
     return out;
+}
+
+fn sd_round_box(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
+    let q = abs(p) - half_size + vec2<f32>(radius, radius);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - radius;
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let alpha = in.color.a;
-    return vec4<f32>(in.color.rgb * alpha, alpha);
+    let shape = in.look.z;
+    let base_alpha = in.color.a;
+
+    // Hard rectangle: the original contract, byte-for-byte.
+    if (shape < 0.5) {
+        return vec4<f32>(in.color.rgb * base_alpha, base_alpha);
+    }
+
+    // Soft elliptical glow: full at the center, fading to the box edge.
+    if (shape > 1.5) {
+        let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
+        let t = clamp(1.0 - length(p), 0.0, 1.0);
+        let alpha = base_alpha * t * t;
+        return vec4<f32>(in.color.rgb * alpha, alpha);
+    }
+
+    // Rounded rectangle with anti-aliased edges and optional feathering.
+    let px = (in.uv - vec2<f32>(0.5, 0.5)) * in.size;
+    let half_size = in.size * 0.5;
+    let short = min(in.size.x, in.size.y);
+    let radius = clamp(in.look.x, 0.0, 0.5) * short;
+    let dist = sd_round_box(px, half_size, radius);
+    let aa = max(fwidth(dist), 0.0001);
+    let edge = max(in.look.y, 0.0) * short * 0.5;
+    var mask = 1.0 - smoothstep(edge - aa, edge + aa, dist);
+
+    // Vertical shading: positive darkens the top, negative the bottom.
+    let g = in.look.w;
+    var shade = 1.0;
+    if (g >= 0.0) {
+        shade = mix(1.0 - g, 1.0, in.uv.y);
+    } else {
+        shade = mix(1.0, 1.0 + g, in.uv.y);
+    }
+    let alpha = base_alpha * mask;
+    return vec4<f32>(in.color.rgb * shade * alpha, alpha);
 }
 "#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{QuadKind, StyleContext, falling_quads};
+    use crate::layout::{QuadKind, QuadLook, QuadShape, StyleContext, falling_quads};
     use scoreline_core::{AlignedNoteEvent, AlignedTimeline, Theme};
 
     /// Paints with `Renderer::new()`; reservation: tests skip when the
@@ -623,5 +682,58 @@ mod tests {
             blended.iter().zip(expected).all(|(&got, want)| (got as i32 - want as i32).abs() <= 2),
             "50% white over transparent premultiplies to {blended:?}"
         );
+    }
+
+    #[test]
+    fn gpu_paints_rounded_gradient_and_soft_glow_looks() {
+        let Some(renderer) = renderer_or_skip("looks") else {
+            return;
+        };
+        let mut rounded = NoteQuad::opaque(
+            10.0,
+            10.0,
+            40.0,
+            40.0,
+            Color::new(1.0, 0.0, 0.0, 1.0),
+            QuadKind::NoteBody,
+        );
+        rounded.look = QuadLook::rounded(0.3, 0.0, 0.5);
+        let glow = NoteQuad {
+            x: 60.0,
+            y: 10.0,
+            width: 40.0,
+            height: 40.0,
+            color: Color::new(0.0, 1.0, 0.0, 0.8),
+            kind: QuadKind::NoteGlow,
+            look: QuadLook::glow(),
+            ..NoteQuad::flat()
+        };
+        let frame = renderer
+            .paint_rgba(Color::TRANSPARENT, &[rounded, glow], (120, 60))
+            .expect("paint");
+
+        // Rounded corner is cut away; center carries half the gradient shade,
+        // the bottom is nearly unshaded.
+        assert_eq!(frame.pixel(10, 10), Some([0, 0, 0, 0]), "rounded corner cut");
+        let center = frame.pixel(30, 30).expect("center");
+        assert!(
+            (center[0] as i32 - 191).abs() <= 10
+                && center[1] <= 2
+                && center[2] <= 2
+                && center[3] == 255,
+            "gradient center ~191 red, got {center:?}"
+        );
+        let bottom = frame.pixel(30, 48).expect("bottom");
+        assert!(bottom[0] >= 240, "bottom stays near full red: {bottom:?}");
+
+        // Glow fades radially from its center to transparent at the edges.
+        let glow_center = frame.pixel(79, 29).expect("glow center");
+        assert!(
+            glow_center[1] >= 180 && glow_center[0] <= 4 && glow_center[3] >= 180,
+            "glow center is mostly green: {glow_center:?}"
+        );
+        let glow_edge = frame.pixel(60, 29).expect("glow edge");
+        assert!(glow_edge[3] <= 16, "glow edge is nearly transparent: {glow_edge:?}");
+        assert_eq!(glow.look.shape, QuadShape::Glow);
     }
 }

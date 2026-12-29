@@ -121,7 +121,7 @@ export interface RenderInput {
   score_asset_id: string;
   recording_asset_id: string;
   style?: "sheet" | "falling";
-  falling_style?: "classic" | "neon" | "minimal";
+  falling_style?: "classic" | "neon" | "minimal" | "rousseau";
   theme?: unknown;
   start_sec?: number;
   end_sec?: number;

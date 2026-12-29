@@ -60,7 +60,7 @@
   }: Props = $props();
 
   type Style = "sheet" | "falling";
-  type FallingStyle = "classic" | "neon" | "minimal";
+  type FallingStyle = "classic" | "neon" | "minimal" | "rousseau";
   type HighlightEffect = "glow" | "fire" | "sparkle" | "rainbow";
   type TimeoutTextStyle = "bold" | "regular" | "italic" | "bold-italic";
   type BandHandle = "nw" | "ne" | "sw" | "se" | "n" | "e" | "s" | "w";
@@ -175,6 +175,12 @@
     { value: "classic", label: "Classic", title: "Ivory white keys, dark sharps, solid note bars" },
     { value: "neon", label: "Neon", title: "Dark glowing keybed, haloed notes and lane guides" },
     { value: "minimal", label: "Minimal", title: "Flat keys with slimmer, quieter note bars" },
+    {
+      value: "rousseau",
+      label: "Rousseau",
+      title:
+        "Concert-hall look: black stage, tall ivory keybed, frosted bars, white-hot bloom and rising sparks",
+    },
   ];
   type Tool = "assets" | "style" | "frame" | "colors" | "background" | "teaser" | "export";
   const TOOLS: { value: Tool; label: string; title: string }[] = [
@@ -3005,6 +3011,505 @@
     }
   }
 
+  // ---- Rousseau-style falling notes (mirrors rousseau_quads in Rust) ----
+  const ROUSSEAU_LAVENDER: Rgba = { r: 0.9, g: 0.91, b: 1.0, a: 1 };
+  const ROUSSEAU_KEY_BASE: Rgba = { r: 0.455, g: 0.445, b: 0.505, a: 1 };
+  const ROUSSEAU_KEY_LIT: Rgba = { r: 0.93, g: 0.95, b: 1.0, a: 1 };
+  const ROUSSEAU_GLOW_COOL: Rgba = { r: 0.86, g: 0.89, b: 1.0, a: 1 };
+  const ROUSSEAU_BLOOM_COOL: Rgba = { r: 0.95, g: 0.97, b: 1.0, a: 1 };
+  const ROUSSEAU_SPARK_COOL: Rgba = { r: 0.97, g: 0.98, b: 1.0, a: 1 };
+  const ROUSSEAU_HALO_VIOLET: Rgba = { r: 0.36, g: 0.4, b: 1.0, a: 1 };
+  const ROUSSEAU_WISP: Rgba = { r: 0.62, g: 0.65, b: 0.8, a: 1 };
+  const ROUSSEAU_WHITE: Rgba = { r: 1, g: 1, b: 1, a: 1 };
+  const rousseauSprites = new Map<string, HTMLCanvasElement>();
+
+  function rousseauRand(seed: number, i: number, salt: number): number {
+    const x = Math.sin((seed + 1) * 12.9898 + (i + 1) * 78.233 + salt * 37.719) * 43758.5453;
+    return x - Math.floor(x);
+  }
+
+  function rousseauScale(color: Rgba, scale: number): Rgba {
+    return {
+      r: clamp(color.r * scale, 0, 1),
+      g: clamp(color.g * scale, 0, 1),
+      b: clamp(color.b * scale, 0, 1),
+      a: color.a,
+    };
+  }
+
+  function rousseauSprite(color: Rgba): HTMLCanvasElement {
+    const qr = Math.round(clamp(color.r, 0, 1) * 15);
+    const qg = Math.round(clamp(color.g, 0, 1) * 15);
+    const qb = Math.round(clamp(color.b, 0, 1) * 15);
+    const key = `${qr}:${qg}:${qb}`;
+    const cached = rousseauSprites.get(key);
+    if (cached) return cached;
+    if (rousseauSprites.size > 300) rousseauSprites.clear();
+    const canvas = document.createElement("canvas");
+    canvas.width = 64;
+    canvas.height = 64;
+    const c = canvas.getContext("2d");
+    if (c) {
+      const r = Math.round((qr / 15) * 255);
+      const g = Math.round((qg / 15) * 255);
+      const b = Math.round((qb / 15) * 255);
+      const gradient = c.createRadialGradient(32, 32, 0, 32, 32, 32);
+      for (const t of [0, 0.15, 0.3, 0.45, 0.6, 0.75, 0.88, 1]) {
+        const f = (1 - t) * (1 - t);
+        gradient.addColorStop(t, `rgba(${r}, ${g}, ${b}, ${f})`);
+      }
+      c.fillStyle = gradient;
+      c.fillRect(0, 0, 64, 64);
+    }
+    rousseauSprites.set(key, canvas);
+    return canvas;
+  }
+
+  function rousseauGlow(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    cy: number,
+    w: number,
+    h: number,
+    color: Rgba,
+    alpha: number,
+  ) {
+    const a = clamp(alpha, 0, 1);
+    if (a <= 0.002 || w <= 0 || h <= 0) return;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.drawImage(rousseauSprite(color), cx - w * 0.5, cy - h * 0.5, w, h);
+    ctx.restore();
+  }
+
+  function rousseauRoundPath(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    radius: number,
+  ) {
+    const r = Math.max(0, Math.min(radius, w * 0.5, h * 0.5));
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.arcTo(x + w, y, x + w, y + r, r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
+    ctx.lineTo(x + r, y + h);
+    ctx.arcTo(x, y + h, x, y + h - r, r);
+    ctx.lineTo(x, y + r);
+    ctx.arcTo(x, y, x + r, y, r);
+    ctx.closePath();
+  }
+
+  function rousseauGradientRect(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    cornerFrac: number,
+    top: Rgba,
+    bottom: Rgba,
+    alpha: number,
+  ) {
+    const a = clamp(alpha, 0, 1);
+    if (a <= 0.002 || w <= 0 || h <= 0) return;
+    const radius = clamp(cornerFrac, 0, 0.5) * Math.min(w, h);
+    ctx.save();
+    ctx.globalAlpha = a;
+    const gradient = ctx.createLinearGradient(x, y, x, y + h);
+    gradient.addColorStop(0, cssRgba(top, 1));
+    gradient.addColorStop(1, cssRgba(bottom, 1));
+    rousseauRoundPath(ctx, x, y, w, h, radius);
+    ctx.fillStyle = gradient;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function rousseauKeyTint(
+    effect: HighlightEffect,
+    base: Rgba,
+    seed: number,
+    nowSec: number,
+    active: Rgba,
+  ): Rgba {
+    return effect === "glow" ? base : highlightTint(effect, base, active, nowSec, seed, false);
+  }
+
+  function rousseauGlowColor(
+    effect: HighlightEffect,
+    seed: number,
+    nowSec: number,
+    active: Rgba,
+  ): Rgba {
+    switch (effect) {
+      case "fire":
+        return lerpRgba(FIRE_FLAME, FIRE_GOLD, 0.35 * flicker(nowSec, seed + 1.3));
+      case "sparkle":
+        return lerpRgba(lerpRgba(ROUSSEAU_LAVENDER, active, 0.35), SPARKLE_WARM, 0.5);
+      case "rainbow":
+        return rainbowColor(nowSec + 0.12, seed);
+      default:
+        return ROUSSEAU_GLOW_COOL;
+    }
+  }
+
+  function rousseauBodyColor(
+    effect: HighlightEffect,
+    seed: number,
+    nowSec: number,
+    active: Rgba,
+  ): Rgba {
+    if (effect === "glow") return ROUSSEAU_WHITE;
+    return highlightTint(effect, ROUSSEAU_LAVENDER, active, nowSec, seed, false);
+  }
+
+  function drawRousseau(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    now: number,
+    current: PreviewBundle,
+  ) {
+    const overlayOpacity = clamp(opacity, 0, 1);
+    const barAlpha = clamp(overlayOpacity * 1.22, 0, 1);
+    const effect = theme.highlight_effect;
+    const activeRgba = parseHexColor(theme.active_color);
+    const nowSec = now;
+    const whiteW = width / WHITE_KEY_COUNT;
+    const footerH = height * 0.14;
+    const kbH = Math.min(
+      Math.max(Math.min(whiteW * 7.0, height * 0.26), height * 0.12),
+      Math.max(height - footerH - 1, height * 0.1),
+    );
+    const keyboardBottom = height - footerH;
+    const keyTop = Math.max(keyboardBottom - kbH, 0);
+    const lineY = keyTop;
+    const pxPerSecond = Math.max(lineY, 0) / LOOKAHEAD_SECONDS;
+    const railH = clamp(whiteW * 0.12, 1.5, 3.5);
+    const frameH = railH * 1.25;
+    const noteGap = whiteW * 0.3;
+    const noteFloor = Math.max(keyTop - frameH - noteGap, 1);
+    const noteW = whiteW * 0.64;
+    const frameTop = keyTop - frameH;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, width, height);
+    ctx.clip();
+
+    // Velvet-black stage.
+    rousseauGradientRect(
+      ctx,
+      0,
+      0,
+      width,
+      height,
+      0,
+      rousseauScale({ r: 0.018, g: 0.018, b: 0.024, a: 1 }, 0.58),
+      { r: 0.018, g: 0.018, b: 0.024, a: 1 },
+      0.985,
+    );
+
+    // Faint octave lanes.
+    const laneW = clamp(whiteW * 0.045, 1, 2.5);
+    if (frameTop > 0) {
+      ctx.fillStyle = "rgba(140, 148, 189, 0.12)";
+      for (const pitch of [24, 36, 48, 60, 72, 84, 96]) {
+        const x = whiteKeysBelow(pitch) * whiteW - laneW * 0.5;
+        if (x > 1 && x + laneW < width - 1) {
+          ctx.fillRect(x, 0, laneW, frameTop);
+        }
+      }
+    }
+
+    // Sounding notes; the last note per pitch owns the lit key.
+    const lit = new Array<{ track: number } | null>(PITCH_COUNT).fill(null);
+    for (const note of current.notes) {
+      if (note.audio_start <= now && now < note.audio_end) {
+        const pitch = clamp(Math.round(note.pitch), MIN_PITCH, MAX_PITCH);
+        lit[pitch - MIN_PITCH] = note;
+      }
+    }
+
+    // Keyboard.
+    if (kbH > 0) {
+      rousseauGradientRect(
+        ctx,
+        0,
+        frameTop,
+        width,
+        frameH,
+        0,
+        rousseauScale({ r: 0.012, g: 0.012, b: 0.017, a: 1 }, 0.8),
+        { r: 0.012, g: 0.012, b: 0.017, a: 1 },
+        0.985,
+      );
+      if (theme.show_line) {
+        ctx.fillStyle = `rgba(204, 209, 242, 0.82)`;
+        ctx.fillRect(0, keyTop - railH * 0.95, width, Math.max(railH * 0.62, 1));
+      }
+      ctx.fillStyle = "rgba(5, 5, 6, 1)";
+      ctx.fillRect(0, keyTop, width, kbH);
+
+      const gap = clamp(whiteW * 0.055, 0.7, 2.0);
+      for (let pitch = MIN_PITCH; pitch <= MAX_PITCH; pitch++) {
+        if (!isWhiteKey(pitch)) continue;
+        const x = whiteKeysBelow(pitch) * whiteW + gap * 0.5;
+        rousseauGradientRect(
+          ctx,
+          x,
+          keyTop,
+          Math.max(0, whiteW - gap),
+          kbH,
+          0.04,
+          rousseauScale(ROUSSEAU_KEY_BASE, 1 - 0.13),
+          ROUSSEAU_KEY_BASE,
+          1,
+        );
+      }
+      for (let pitch = MIN_PITCH; pitch <= MAX_PITCH; pitch++) {
+        if (isWhiteKey(pitch)) continue;
+        const key = keyBox(pitch, whiteW, kbH);
+        const base = { r: 0.075, g: 0.075, b: 0.1, a: 1 };
+        rousseauGradientRect(
+          ctx,
+          key.x,
+          keyTop,
+          key.width,
+          key.height,
+          0.12,
+          base,
+          rousseauScale(base, 1 - 0.48),
+          1,
+        );
+      }
+
+      // Violet halos under the pressed keys.
+      const litKeys: { pitch: number; key: { x: number; width: number; height: number }; color: Rgba }[] = [];
+      for (let pitch = MIN_PITCH; pitch <= MAX_PITCH; pitch++) {
+        const note = lit[pitch - MIN_PITCH];
+        if (!note) continue;
+        const key = keyBox(pitch, whiteW, kbH);
+        const seed = effectSeed(pitch, note.track * 13.0 + 5.0);
+        const color = rousseauKeyTint(effect, ROUSSEAU_KEY_LIT, seed, nowSec, activeRgba);
+        const haloColor = effect === "glow" ? ROUSSEAU_HALO_VIOLET : color;
+        const pad = whiteW * 0.2;
+        ctx.save();
+        ctx.shadowColor = cssRgba(haloColor, 0.55);
+        ctx.shadowBlur = whiteW * 0.9;
+        ctx.fillStyle = cssRgba(haloColor, 0.22);
+        rousseauRoundPath(
+          ctx,
+          key.x - pad * 0.5,
+          keyTop - pad * 0.35,
+          key.width + pad,
+          key.height + pad * 0.35,
+          Math.min(key.width, whiteW) * 0.3,
+        );
+        ctx.fill();
+        ctx.restore();
+        litKeys.push({ pitch, key, color });
+      }
+
+      // Lit key caps, then a white-hot crown at the top.
+      for (const { pitch, key, color } of litKeys) {
+        const white = isWhiteKey(pitch);
+        const x = white ? whiteKeysBelow(pitch) * whiteW + gap * 0.5 : key.x;
+        const w = white ? Math.max(0, whiteW - gap) : key.width;
+        const grad = white ? 0.32 : 0.3;
+        rousseauGradientRect(
+          ctx,
+          x,
+          keyTop + 0.3,
+          w,
+          Math.max(0, key.height - 0.6),
+          white ? 0.05 : 0.12,
+          color,
+          rousseauScale(color, 1 - grad),
+          0.97,
+        );
+        const cx = key.x + key.width * 0.5;
+        const crown =
+          effect === "glow" ? { r: 0.94, g: 0.96, b: 1.0, a: 1 } : lerpRgba(color, ROUSSEAU_WHITE, 0.35);
+        rousseauGlow(ctx, cx, keyTop + kbH * 0.05, Math.max(key.width, whiteW) * 1.9, kbH * 0.4, crown, 0.95);
+      }
+    }
+
+    // Falling notes.
+    const active: {
+      cx: number;
+      keyW: number;
+      noteW: number;
+      seed: number;
+      release: number;
+      ageSecs: number;
+      glowColor: Rgba;
+    }[] = [];
+
+    for (const note of current.notes) {
+      const pitch = clamp(Math.round(note.pitch), MIN_PITCH, MAX_PITCH);
+      const key = keyBox(pitch, whiteW, kbH);
+      const x = key.x + (key.width - noteW) * 0.5;
+      const yBottom = lineY + (now - note.audio_start) * pxPerSecond;
+      const yTop = lineY + (now - note.audio_end) * pxPerSecond;
+      if (yTop >= noteFloor || yBottom <= 0) continue;
+      const top = Math.max(yTop, 0);
+      const bottom = Math.min(yBottom, noteFloor);
+      if (!(bottom > top)) continue;
+      const barH = bottom - top;
+      const cx = x + noteW * 0.5;
+      const seed = effectSeed(note.audio_start, note.pitch + note.track * 13.0 + 1.0);
+      const sounding = note.audio_start <= now && now < note.audio_end;
+
+      if (!sounding) {
+        rousseauGlow(
+          ctx,
+          cx,
+          top + barH * 0.5,
+          noteW * 2.1,
+          barH + noteW * 1.4,
+          { r: 0.68, g: 0.71, b: 0.9, a: 1 },
+          overlayOpacity * 0.07,
+        );
+        rousseauGradientRect(
+          ctx,
+          x,
+          top,
+          noteW,
+          barH,
+          0.3,
+          rousseauScale(ROUSSEAU_LAVENDER, 1 - 0.36),
+          ROUSSEAU_LAVENDER,
+          barAlpha,
+        );
+        continue;
+      }
+
+      const bodyBase = rousseauBodyColor(effect, seed, now, activeRgba);
+      const glowColor = rousseauGlowColor(effect, seed, nowSec, activeRgba);
+      rousseauGradientRect(
+        ctx,
+        x,
+        top,
+        noteW,
+        barH,
+        0.3,
+        rousseauScale(bodyBase, 1 - 0.34),
+        bodyBase,
+        barAlpha,
+      );
+      const remaining = Math.max(0, note.audio_end - now);
+      active.push({
+        cx,
+        keyW: key.width,
+        noteW,
+        seed,
+        release: clamp(remaining / 0.09, 0, 1),
+        ageSecs: Math.max(0, now - note.audio_start),
+        glowColor,
+      });
+    }
+
+    // Bloom, wisps, onset burst and drifting sparks.
+    for (const item of active) {
+      const { cx, noteW: nw, seed, release, glowColor } = item;
+      const glowAlpha = overlayOpacity * release;
+      if (glowAlpha <= 0.002) continue;
+      const bloomColor = effect === "glow" ? ROUSSEAU_BLOOM_COOL : glowColor;
+      const sparkColor = effect === "glow" ? ROUSSEAU_SPARK_COOL : ROUSSEAU_GLOW_COOL;
+      const hot = ROUSSEAU_WHITE;
+
+      rousseauGlow(
+        ctx,
+        cx,
+        noteFloor - nw * 0.9,
+        nw * 11.5,
+        nw * 8.6,
+        { r: 0.6, g: 0.63, b: 0.8, a: 1 },
+        glowAlpha * 0.32,
+      );
+      rousseauGlow(ctx, cx, noteFloor - nw * 0.35, nw * 7.6, nw * 7.2, bloomColor, glowAlpha * 0.72);
+      rousseauGlow(
+        ctx,
+        cx,
+        keyTop - railH * 0.35,
+        Math.max(item.keyW, whiteW) * 4.6,
+        kbH * 1.25,
+        bloomColor,
+        glowAlpha * 0.82,
+      );
+      rousseauGlow(ctx, cx, keyTop - railH * 0.55, whiteW * 5.2, Math.max(railH * 8.0, 7.0), hot, Math.min(glowAlpha, 1));
+      rousseauGlow(ctx, cx, noteFloor + nw * 0.1, nw * 3.4, nw * 5.6, hot, glowAlpha * 0.95);
+      rousseauGlow(ctx, cx, noteFloor - nw * 0.25, nw * 2.0, nw * 3.6, hot, glowAlpha * 0.95);
+      rousseauGlow(ctx, cx, noteFloor + nw * 0.05, nw * 4.2, nw * 3.2, hot, glowAlpha * 0.85);
+
+      const age = item.ageSecs;
+      if (age < 0.16) {
+        const burst = 1 - age / 0.16;
+        rousseauGlow(
+          ctx,
+          cx,
+          noteFloor - nw * 0.2,
+          nw * 9.0,
+          nw * 6.4,
+          lerpRgba(glowColor, ROUSSEAU_WHITE, 0.35),
+          glowAlpha * burst * 0.5,
+        );
+      }
+
+      for (let i = 0; i < 4; i++) {
+        const life = 2.3 + rousseauRand(seed, i, 11.0) * 1.8;
+        const phase = rousseauRand(seed, i, 12.0);
+        const raw = nowSec / life + phase;
+        const u = raw - Math.floor(raw);
+        const env = Math.max(0, Math.sin(Math.PI * u));
+        const sway =
+          Math.sin(u * 6.0 + phase * 6.2832) * nw * (0.5 + 1.5 * u) +
+          (rousseauRand(seed, i, 13.0) - 0.5) * nw * 1.4;
+        const rise = u * nw * (2.5 + rousseauRand(seed, i, 14.0) * 4.5);
+        const w = nw * (1.4 + rousseauRand(seed, i, 15.0) * 1.4) * (0.8 + 0.5 * u);
+        const h = nw * (2.4 + rousseauRand(seed, i, 16.0) * 3.0);
+        rousseauGlow(ctx, cx + sway, noteFloor - nw * 0.5 - rise, w, h, ROUSSEAU_WISP, glowAlpha * 0.13 * env);
+      }
+
+      for (let i = 0; i < 80; i++) {
+        const life = 0.4 + rousseauRand(seed, i, 21.0) * 0.95;
+        const phase = rousseauRand(seed, i, 22.0);
+        const raw = item.ageSecs / life + phase;
+        const u = raw - Math.floor(raw);
+        const spread = rousseauRand(seed, i, 23.0);
+        const amp = rousseauRand(seed, i, 24.0);
+        const freq = 0.7 + rousseauRand(seed, i, 25.0) * 1.6;
+        const swirl = Math.sin(u * freq * 6.2832 + phase * 6.2832) * nw * (0.5 + 2.3 * u) * (0.35 + amp * 0.65);
+        const lateral = (rousseauRand(seed, i, 26.0) - 0.5) * nw * 2.4 * (1 - 0.45 * u);
+        const rise = Math.pow(u, 1.05) * nw * (1.1 + spread * 4.0);
+        const size = nw * (0.075 + spread * 0.15) * (0.8 + 0.45 * (1 - u));
+        const env = Math.pow(Math.max(0, Math.sin(Math.PI * u)), 0.35);
+        const twinkle =
+          0.72 + 0.28 * Math.sin(nowSec * (15.0 + spread * 9.0) + phase * 6.2832);
+        const alpha = clamp(glowAlpha * 1.35 * env * clamp(twinkle, 0, 1), 0, 1);
+        const sx = cx + swirl + lateral;
+        const sy = noteFloor - nw * 0.15 - rise;
+        if (i % 5 === 0) {
+          rousseauGlow(ctx, sx, sy, size * 4.6, size * 4.6, sparkColor, alpha * 0.26);
+        }
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = cssRgba(sparkColor, 1);
+        ctx.beginPath();
+        ctx.arc(sx, sy, Math.max(size * 0.5, 0.35), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    ctx.restore();
+  }
+
   function drawFalling(
     ctx: CanvasRenderingContext2D,
     width: number,
@@ -3012,6 +3517,10 @@
     now: number,
     current: PreviewBundle,
   ) {
+    if (fallingStyle === "rousseau") {
+      drawRousseau(ctx, width, height, now, current);
+      return;
+    }
     const overlayOpacity = clamp(opacity, 0, 1);
     const active = parseHexColor(theme.active_color);
     const grid = parseHexColor(theme.grid_color);
@@ -4160,7 +4669,7 @@
                 </div>
                 {#if style === "falling"}
                   <div class="field-label sub-label"><span>Keyboard &amp; note look</span></div>
-                  <div class="segmented three" role="group" aria-label="Falling notes visual style">
+                  <div class="segmented four" role="group" aria-label="Falling notes visual style">
                     {#each FALLING_STYLES as variant (variant.value)}
                       <button
                         class:active={fallingStyle === variant.value}
@@ -4508,16 +5017,28 @@
                       (theme.highlight_effect = (event.currentTarget as HTMLSelectElement)
                         .value as HighlightEffect)}
                   >
-                    <option value="glow">Glow (selected colors)</option>
+                    <option value="glow">
+                      {style === "falling" && fallingStyle === "rousseau"
+                        ? "Glow (white-hot bloom + sparks)"
+                        : "Glow (selected colors)"}
+                    </option>
                     <option value="fire">Fire</option>
                     <option value="sparkle">Sparkle</option>
                     <option value="rainbow">Rainbow</option>
                   </select>
                 </label>
-                <p class="hint">
-                  Fire, Sparkle and Rainbow animate sounding notes, pressed keys, and sheet
-                  highlights; Glow uses the selected colors.
-                </p>
+                {#if style === "falling" && fallingStyle === "rousseau"}
+                  <p class="hint">
+                    Rousseau uses its own white-hot bloom, curling smoke and rising sparks.
+                    Fire, Sparkle and Rainbow still recolor that glow; track and hand colors
+                    stay monochrome in this style.
+                  </p>
+                {:else}
+                  <p class="hint">
+                    Fire, Sparkle and Rainbow animate sounding notes, pressed keys, and sheet
+                    highlights; Glow uses the selected colors.
+                  </p>
+                {/if}
                 {#each trackIds as track (track)}
                   <label class="color-field">
                     <input

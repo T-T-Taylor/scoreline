@@ -37,11 +37,13 @@ const BLACK_KEY_WIDTH_FRACTION: f32 = 0.60;
 const BLACK_KEY_HEIGHT_FRACTION: f32 = 0.62;
 
 /// What a quad depicts. Only meaningful to layouts (and future style tests);
-/// the renderer paints all quads the same way.
+/// the renderer paints all quads the same way, honoring their [`QuadLook`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum QuadKind {
     /// Static guide element (e.g. the strike line).
     Guide,
+    /// Near-opaque stage behind the falling notes (Rousseau variant).
+    Backdrop,
     /// Opaque backing behind the keyboard.
     KeyboardBack,
     /// One white piano key (unlit).
@@ -50,17 +52,72 @@ pub enum QuadKind {
     KeyboardBlack,
     /// A pressed key's highlight, drawn over the keybed.
     KeyLit,
-    /// Soft halo behind a note bar (neon variant).
+    /// Soft halo behind a note bar (neon and Rousseau variants).
     NoteGlow,
     /// A note's un-played (future) or sounding body.
     NoteBody,
     /// Faint octave lane guide in the falling area.
     LaneGuide,
+    /// A tiny drifting spark (Rousseau variant).
+    Spark,
+}
+
+/// How a quad's pixels are shaped inside its bounding box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuadShape {
+    /// Hard-edged rectangle — the original quad contract.
+    Rect,
+    /// Rounded rectangle with an optional soft edge and vertical shade.
+    Rounded,
+    /// Soft elliptical glow: full color at the center, fading to the box's
+    /// edges as `(1 - r)^2`. Premultiplied in the shader.
+    Glow,
+}
+
+/// Shape, edge softness and shading for one quad.
+///
+/// Geometry stays in [`NoteQuad`]; this only affects how the renderer paints
+/// the box. `corner` and `feather` are fractions of the box's shorter side
+/// (so layouts stay resolution-independent). `gradient` shades a rounded
+/// quad vertically: positive darkens the top toward `1.0` at the bottom,
+/// negative keeps the top at `1.0` and darkens the bottom. `0.0` is flat.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuadLook {
+    pub shape: QuadShape,
+    pub corner: f32,
+    pub feather: f32,
+    pub gradient: f32,
+}
+
+impl QuadLook {
+    /// Hard, flat rectangle.
+    pub const RECT: Self = Self {
+        shape: QuadShape::Rect,
+        corner: 0.0,
+        feather: 0.0,
+        gradient: 0.0,
+    };
+
+    /// Rounded rectangle with a soft edge and vertical shading.
+    pub const fn rounded(corner: f32, feather: f32, gradient: f32) -> Self {
+        Self { shape: QuadShape::Rounded, corner, feather, gradient }
+    }
+
+    /// Soft elliptical glow filling the whole box.
+    pub const fn glow() -> Self {
+        Self { shape: QuadShape::Glow, corner: 0.0, feather: 1.0, gradient: 0.0 }
+    }
+}
+
+impl Default for QuadLook {
+    fn default() -> Self {
+        Self::RECT
+    }
 }
 
 /// One drawable rectangle, in output-frame pixels.
 ///
-/// Laid out by a style function; the renderer just paints it.
+/// Laid out by a style function; the renderer paints it with its [`QuadLook`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NoteQuad {
     /// Left edge, px.
@@ -72,12 +129,27 @@ pub struct NoteQuad {
     /// Straight-alpha color to draw with.
     pub color: Color,
     pub kind: QuadKind,
+    /// Optional rounded/glow shape and shading.
+    pub look: QuadLook,
 }
 
 impl NoteQuad {
     /// Fully-opaque helper for tests.
     pub fn opaque(x: f32, y: f32, width: f32, height: f32, color: Color, kind: QuadKind) -> Self {
-        Self { x, y, width, height, color, kind }
+        Self { x, y, width, height, color, kind, look: QuadLook::RECT }
+    }
+
+    /// Empty flat quad used as a struct-update base by layout literals.
+    pub const fn flat() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            color: Color::TRANSPARENT,
+            kind: QuadKind::Guide,
+            look: QuadLook::RECT,
+        }
     }
 }
 
@@ -225,6 +297,7 @@ fn fire_dressing(
             height: h * 0.82,
             color: Color { a: alpha * 0.60, ..FIRE_FLAME },
             kind: QuadKind::NoteGlow,
+            ..NoteQuad::flat()
         },
         region,
     );
@@ -240,6 +313,7 @@ fn fire_dressing(
             height: hot_h,
             color: Color { a: alpha * 0.85, ..FIRE_GOLD },
             kind: QuadKind::NoteGlow,
+            ..NoteQuad::flat()
         },
         region,
     );
@@ -268,6 +342,7 @@ fn fire_dressing(
                 height: tongue_h,
                 color: Color { a: alpha * (0.50 + 0.30 * n), ..color },
                 kind: QuadKind::NoteGlow,
+                ..NoteQuad::flat()
             },
             region,
         );
@@ -294,6 +369,7 @@ fn fire_dressing(
                 height: size,
                 color: Color { a: alpha * (1.0 - rise) * 0.9, ..color },
                 kind: QuadKind::NoteGlow,
+                ..NoteQuad::flat()
             },
             region,
         );
@@ -343,6 +419,7 @@ fn sparkle_dressing(
                 height: s * 0.4,
                 color,
                 kind: QuadKind::NoteGlow,
+                ..NoteQuad::flat()
             },
             region,
         );
@@ -355,6 +432,7 @@ fn sparkle_dressing(
                 height: s * 2.0,
                 color,
                 kind: QuadKind::NoteGlow,
+                ..NoteQuad::flat()
             },
             region,
         );
@@ -382,6 +460,7 @@ fn rainbow_dressing(
             height: bottom - top,
             color: Color { a: alpha * 0.35, ..Color::WHITE },
             kind: QuadKind::NoteGlow,
+            ..NoteQuad::flat()
         },
         region,
     );
@@ -436,8 +515,10 @@ fn non_empty(quad: &NoteQuad) -> bool {
 /// reaches the keyboard top exactly at `audio_start`; its body extends
 /// upward by `duration × px_per_second`. Notes stop at the keyboard and
 /// the matching keys light up while their notes sound. Three visual
-/// variants (`classic`, `neon`, `minimal`) restyle the keybed, note bars
-/// and guides; `theme.show_line` toggles the strike line independently.
+/// variants (`classic`, `neon`, `minimal`, `rousseau`) restyle the keybed,
+/// note bars and guides; `theme.show_line` toggles the strike line
+/// independently. `rousseau` has its own taller console geometry and is
+/// documented on [`rousseau_quads`].
 ///
 /// Notes already scrolled out of the region are omitted; partially visible
 /// notes are clipped to the region.
@@ -447,6 +528,9 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
         return Vec::new();
     }
     let style = ctx.config.falling_style;
+    if style == FallingStyle::Rousseau {
+        return rousseau_quads(ctx);
+    }
     let pps = ctx.px_per_second();
     let line_y = ctx.strike_line_y();
     let keyboard_bottom = region.y + region.height;
@@ -485,6 +569,7 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                 0.62,
                 0.68,
             ),
+            FallingStyle::Rousseau => unreachable!("handled by rousseau_quads"),
         };
 
     // Which keys are pressed right now: last sounding note per pitch
@@ -511,12 +596,14 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                 keyboard_back
             },
             kind: QuadKind::KeyboardBack,
+            ..NoteQuad::flat()
         });
 
         let gap = match style {
             FallingStyle::Classic => (white_w * 0.045).clamp(0.0, 1.5),
             FallingStyle::Neon => (white_w * 0.06).clamp(0.6, 1.8),
             FallingStyle::Minimal => (white_w * 0.03).clamp(0.0, 1.0),
+            FallingStyle::Rousseau => unreachable!("handled by rousseau_quads"),
         };
 
         // White keys (unlit), then black keys over them.
@@ -556,6 +643,7 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                     key_top,
                     (kb_h - 1.0).max(0.0),
                 ),
+                FallingStyle::Rousseau => unreachable!("handled by rousseau_quads"),
             };
             quads.push(NoteQuad {
                 x: ix,
@@ -564,6 +652,7 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                 height: ih,
                 color: fill,
                 kind: QuadKind::KeyboardWhite,
+                ..NoteQuad::flat()
             });
         }
         for pitch in MIN_PITCH..=MAX_PITCH {
@@ -590,6 +679,7 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                 height: key.height,
                 color: fill,
                 kind: QuadKind::KeyboardBlack,
+                ..NoteQuad::flat()
             });
         }
 
@@ -613,6 +703,7 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                         height: key.height + pad * 0.4,
                         color: glow,
                         kind: QuadKind::KeyLit,
+                        ..NoteQuad::flat()
                     });
                     quads.push(NoteQuad {
                         x: key.x,
@@ -625,6 +716,7 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                             color.lerp(Color::WHITE, 0.18)
                         },
                         kind: QuadKind::KeyLit,
+                        ..NoteQuad::flat()
                     });
                 } else {
                     // Minimal: a bright cap on the pressed key.
@@ -636,6 +728,7 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                         height: cap_h,
                         color,
                         kind: QuadKind::KeyLit,
+                        ..NoteQuad::flat()
                     });
                 }
             }
@@ -658,6 +751,7 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                     height: key_top - region.y,
                     color: guide_color,
                     kind: QuadKind::LaneGuide,
+                    ..NoteQuad::flat()
                 });
             }
         }
@@ -676,6 +770,7 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                     height: 9.0,
                     color: glow,
                     kind: QuadKind::Guide,
+                    ..NoteQuad::flat()
                 });
                 quads.push(NoteQuad {
                     x: region.x,
@@ -684,6 +779,7 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                     height: 3.0,
                     color: theme.grid_color,
                     kind: QuadKind::Guide,
+                    ..NoteQuad::flat()
                 });
             }
             FallingStyle::Minimal => {
@@ -694,6 +790,7 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                     height: 2.0,
                     color: theme.grid_color,
                     kind: QuadKind::Guide,
+                    ..NoteQuad::flat()
                 });
             }
             FallingStyle::Classic => {
@@ -704,8 +801,10 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                     height: 3.0,
                     color: theme.grid_color,
                     kind: QuadKind::Guide,
+                    ..NoteQuad::flat()
                 });
             }
+            FallingStyle::Rousseau => unreachable!("handled by rousseau_quads"),
         }
     }
 
@@ -765,6 +864,7 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                     ..effect_glow.unwrap_or(base)
                 },
                 kind: QuadKind::NoteGlow,
+                ..NoteQuad::flat()
             };
             push_clamped(&mut quads, glow, region);
         } else if let Some(glow_color) = effect_glow {
@@ -778,6 +878,7 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                 height: (bottom - top) + pad * 0.5,
                 color: Color { a: alpha * 0.34, ..glow_color },
                 kind: QuadKind::NoteGlow,
+                ..NoteQuad::flat()
             };
             push_clamped(&mut quads, glow, region);
         }
@@ -789,6 +890,7 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
             height: bottom - top,
             color: Color { a: alpha, ..painted },
             kind: QuadKind::NoteBody,
+            ..NoteQuad::flat()
         };
         push_clamped(&mut quads, body, region);
 
@@ -806,6 +908,654 @@ pub fn falling_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                     rainbow_dressing(&mut quads, region, x, note_w, top, bottom, alpha)
                 }
             }
+        }
+    }
+
+    quads
+}
+
+/// Deterministic pseudo-random in `0.0..1.0` for Rousseau sparks and
+/// wisps. Mirrored by `rousseauRand` in the browser preview.
+fn rousseau_rand(seed: f64, i: u32, salt: f64) -> f32 {
+    let x = ((seed + 1.0) * 12.9898
+        + f64::from(i + 1) * 78.233
+        + salt * 37.719)
+        .sin()
+        * 43758.5453;
+    (x - x.floor()) as f32
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rousseau_glow(
+    quads: &mut Vec<NoteQuad>,
+    region: Rect,
+    cx: f32,
+    cy: f32,
+    width: f32,
+    height: f32,
+    color: Color,
+    alpha: f32,
+    kind: QuadKind,
+) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.002 || width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    push_clamped(
+        quads,
+        NoteQuad {
+            x: cx - width * 0.5,
+            y: cy - height * 0.5,
+            width,
+            height,
+            color: Color { a: alpha, ..color },
+            kind,
+            look: QuadLook::glow(),
+            ..NoteQuad::flat()
+        },
+        region,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rousseau_rounded(
+    quads: &mut Vec<NoteQuad>,
+    region: Rect,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    color: Color,
+    kind: QuadKind,
+    corner: f32,
+    feather: f32,
+    gradient: f32,
+) {
+    if color.a <= 0.002 || width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    push_clamped(
+        quads,
+        NoteQuad {
+            x,
+            y,
+            width,
+            height,
+            color,
+            kind,
+            look: QuadLook::rounded(corner, feather, gradient),
+            ..NoteQuad::flat()
+        },
+        region,
+    );
+}
+
+/// Rousseau-style falling notes: a velvet-black concert stage, a dim
+/// console of glossy ivory keys, frosted pill-shaped bars, and a white-hot
+/// bloom with curling sparks where notes meet the keybed.
+///
+/// Notes keep the standard strike-line timing and geometry, but rest a
+/// small gap above the keybed's thin strike line; the bloom bridges that
+/// gap while a note sounds. `Theme.highlight_effect` defaults to the
+/// built-in white-hot look and can still swap the glow to fire, sparkle or
+/// rainbow. Track/hand colors are intentionally ignored here: this style
+/// is the monochrome Rousseau look.
+fn rousseau_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
+    let region = ctx.region();
+    if region.width <= 0.0 || region.height <= 0.0 {
+        return Vec::new();
+    }
+    let white_w = region.width / WHITE_KEY_COUNT as f32;
+    let opacity = ctx.config.opacity.clamp(0.0, 1.0);
+    let bar_alpha = (opacity * 1.22).clamp(0.0, 1.0);
+    let theme = &ctx.config.theme;
+    let effect = theme.highlight_effect;
+    let now = ctx.now;
+
+    // Rousseau's piano is a tall console set into the stage with a black
+    // footer below the keys. Derive its height from key width (keys stay
+    // about seven times taller than wide, like a real piano) while keeping
+    // it bounded in short or portrait frames.
+    let footer_h = region.height * 0.14;
+    let kb_h = (white_w * 7.0)
+        .min(region.height * 0.26)
+        .max(region.height * 0.12)
+        .min((region.height - footer_h - 1.0).max(region.height * 0.10));
+    let keyboard_bottom = region.y + region.height - footer_h;
+    let key_top = (keyboard_bottom - kb_h).max(region.y);
+    let key_region = Rect::new(
+        region.x,
+        region.y,
+        region.width,
+        (keyboard_bottom - region.y).max(1.0),
+    );
+    let line_y = key_top;
+    let pps = ((line_y - region.y).max(0.0) / LOOKAHEAD_SECONDS)
+        * ctx.config.speed_multiplier.max(0.0);
+
+    let rail_h = (white_w * 0.12).clamp(1.5, 3.5);
+    let frame_h = rail_h * 1.25;
+    let note_gap = white_w * 0.30;
+    let note_floor = (key_top - frame_h - note_gap).max(region.y + 1.0);
+    let note_w = white_w * 0.64;
+
+    // Fixed monochrome palette: cool lavender frost on black.
+    const LAVENDER: Color = Color::rgb(0.90, 0.91, 1.0);
+    const KEY_BASE: Color = Color::rgb(0.455, 0.445, 0.505);
+    const KEY_LIT: Color = Color::rgb(0.93, 0.95, 1.0);
+    const GLOW_COOL: Color = Color::rgb(0.86, 0.89, 1.0);
+    const BLOOM_COOL: Color = Color::rgb(0.95, 0.97, 1.0);
+    const SPARK_COOL: Color = Color::rgb(0.97, 0.98, 1.0);
+    const HALO_VIOLET: Color = Color::rgb(0.36, 0.40, 1.0);
+
+    let mut quads: Vec<NoteQuad> =
+        Vec::with_capacity(820 + ctx.timeline.notes.len() * 2);
+
+    // --- Stage & guides ----------------------------------------------
+    rousseau_rounded(
+        &mut quads,
+        region,
+        region.x,
+        region.y,
+        region.width,
+        region.height,
+        Color::new(0.018, 0.018, 0.024, 0.985),
+        QuadKind::Backdrop,
+        0.0,
+        0.0,
+        0.42,
+    );
+    let frame_top = key_top - frame_h;
+    let lane_w = (white_w * 0.045).clamp(1.0, 2.5);
+    if frame_top > region.y {
+        for pitch in [24u8, 36, 48, 60, 72, 84, 96] {
+            let x = region.x + white_keys_below(pitch) as f32 * white_w - lane_w * 0.5;
+            if x > region.x + 1.0 && x + lane_w < region.x + region.width - 1.0 {
+                quads.push(NoteQuad {
+                    x,
+                    y: region.y,
+                    width: lane_w,
+                    height: frame_top - region.y,
+                    color: Color::new(0.55, 0.58, 0.74, 0.12),
+                    kind: QuadKind::LaneGuide,
+                    ..NoteQuad::flat()
+                });
+            }
+        }
+    }
+
+    // Which keys are pressed right now: the last sounding note per pitch
+    // wins, matching the other falling styles.
+    let mut lit: Vec<Option<&AlignedNoteEvent>> =
+        vec![None; usize::from(MAX_PITCH - MIN_PITCH + 1)];
+    for note in &ctx.timeline.notes {
+        if note.audio_start <= now && now < note.audio_end {
+            let pitch = note.pitch.clamp(MIN_PITCH, MAX_PITCH);
+            lit[usize::from(pitch - MIN_PITCH)] = Some(note);
+        }
+    }
+
+    // --- Keyboard -----------------------------------------------------
+    if kb_h > 0.0 {
+        // Dark console frame just above the keys, then the thin pale
+        // strike line (unless the user hid it).
+        rousseau_rounded(
+            &mut quads,
+            region,
+            region.x,
+            frame_top,
+            region.width,
+            frame_h,
+            Color::new(0.012, 0.012, 0.017, 0.985),
+            QuadKind::KeyboardBack,
+            0.0,
+            0.0,
+            0.2,
+        );
+        if theme.show_line {
+            quads.push(NoteQuad {
+                x: region.x,
+                y: key_top - rail_h * 0.95,
+                width: region.width,
+                height: (rail_h * 0.62).max(1.0),
+                color: Color::new(0.80, 0.82, 0.95, 0.82),
+                kind: QuadKind::Guide,
+                ..NoteQuad::flat()
+            });
+        }
+        rousseau_rounded(
+            &mut quads,
+            region,
+            region.x,
+            key_top,
+            region.width,
+            kb_h,
+            Color::new(0.018, 0.018, 0.024, 1.0),
+            QuadKind::KeyboardBack,
+            0.0,
+            0.0,
+            0.0,
+        );
+
+        let gap = (white_w * 0.055).clamp(0.7, 2.0);
+        for pitch in MIN_PITCH..=MAX_PITCH {
+            if !is_white_key(pitch) {
+                continue;
+            }
+            let index = white_keys_below(pitch);
+            let x = region.x + index as f32 * white_w + gap * 0.5;
+            rousseau_rounded(
+                &mut quads,
+                region,
+                x,
+                key_top,
+                (white_w - gap).max(0.0),
+                kb_h,
+                KEY_BASE,
+                QuadKind::KeyboardWhite,
+                0.04,
+                0.012,
+                0.13,
+            );
+        }
+        for pitch in MIN_PITCH..=MAX_PITCH {
+            if is_white_key(pitch) {
+                continue;
+            }
+            let key = key_box(pitch, key_region, key_top, white_w);
+            rousseau_rounded(
+                &mut quads,
+                region,
+                key.x,
+                key_top,
+                key.width,
+                key.height,
+                Color::new(0.075, 0.075, 0.100, 1.0),
+                QuadKind::KeyboardBlack,
+                0.12,
+                0.025,
+                -0.48,
+            );
+        }
+
+        // Lit keys: violet halo underneath, then a cool luminous cap with
+        // a white-hot crown at the top.
+        let mut lit_keys: Vec<(u8, KeyBox, Color)> = Vec::new();
+        for pitch in MIN_PITCH..=MAX_PITCH {
+            let Some(note) = lit[usize::from(pitch - MIN_PITCH)] else {
+                continue;
+            };
+            let key = key_box(pitch, key_region, key_top, white_w);
+            let seed =
+                effect_seed(f64::from(pitch), f64::from(note.track) * 13.0 + 5.0);
+            let color = if effect == HighlightEffect::Glow {
+                KEY_LIT
+            } else {
+                highlight_tint(effect, KEY_LIT, theme.active_color, now, seed, false)
+            };
+            let pad = white_w * 0.20;
+            rousseau_rounded(
+                &mut quads,
+                region,
+                key.x - pad,
+                key_top - pad * 0.35,
+                key.width + pad * 2.0,
+                key.height + pad * 0.35,
+                Color {
+                    a: 0.38,
+                    ..if effect == HighlightEffect::Glow { HALO_VIOLET } else { color }
+                },
+                QuadKind::KeyLit,
+                0.12,
+                0.45,
+                0.0,
+            );
+            lit_keys.push((pitch, key, color));
+        }
+        for (pitch, key, color) in &lit_keys {
+            let white = is_white_key(*pitch);
+            let (x, w) = if white {
+                (
+                    region.x + white_keys_below(*pitch) as f32 * white_w + gap * 0.5,
+                    (white_w - gap).max(0.0),
+                )
+            } else {
+                (key.x, key.width)
+            };
+            rousseau_rounded(
+                &mut quads,
+                region,
+                x,
+                key_top + 0.3,
+                w,
+                (key.height - 0.6).max(0.0),
+                Color {
+                    a: 0.97,
+                    ..if effect == HighlightEffect::Glow { KEY_LIT } else { *color }
+                },
+                QuadKind::KeyLit,
+                if white { 0.05 } else { 0.12 },
+                0.025,
+                if white { -0.32 } else { -0.30 },
+            );
+            let cx = key.x + key.width * 0.5;
+            rousseau_glow(
+                &mut quads,
+                region,
+                cx,
+                key_top + kb_h * 0.05,
+                key.width.max(white_w) * 1.9,
+                kb_h * 0.40,
+                if effect == HighlightEffect::Glow {
+                    Color::rgb(0.94, 0.96, 1.0)
+                } else {
+                    color.lerp(Color::WHITE, 0.35)
+                },
+                0.95,
+                QuadKind::KeyLit,
+            );
+        }
+    }
+
+    // --- Falling notes -----------------------------------------------
+    struct ActiveNote {
+        cx: f32,
+        key_w: f32,
+        note_w: f32,
+        seed: f64,
+        release: f32,
+        age_secs: f64,
+        glow_color: Color,
+    }
+    let mut active: Vec<ActiveNote> = Vec::new();
+
+    for note in &ctx.timeline.notes {
+        let pitch = note.pitch.clamp(MIN_PITCH, MAX_PITCH);
+        let key = key_box(pitch, key_region, key_top, white_w);
+        let x = key.x + (key.width - note_w) * 0.5;
+        let y_bottom = line_y + ((now - note.audio_start) as f32) * pps;
+        let y_top = line_y + ((now - note.audio_end) as f32) * pps;
+        if y_top >= note_floor || y_bottom <= region.y {
+            continue;
+        }
+        let top = y_top.max(region.y);
+        let bottom = y_bottom.min(note_floor);
+        if !(bottom > top) {
+            continue;
+        }
+        let bar_h = bottom - top;
+        let cx = x + note_w * 0.5;
+        let seed = note_effect_seed(note);
+        if !(note.audio_start <= now && now < note.audio_end) {
+            rousseau_glow(
+                &mut quads,
+                region,
+                cx,
+                top + bar_h * 0.5,
+                note_w * 2.1,
+                bar_h + note_w * 1.4,
+                Color::new(0.68, 0.71, 0.90, 1.0),
+                opacity * 0.07,
+                QuadKind::NoteGlow,
+            );
+            rousseau_rounded(
+                &mut quads,
+                region,
+                x,
+                top,
+                note_w,
+                bar_h,
+                Color { a: bar_alpha, ..LAVENDER },
+                QuadKind::NoteBody,
+                0.30,
+                0.02,
+                0.36,
+            );
+            continue;
+        }
+
+        let (body_base, glow_color) = match effect {
+            HighlightEffect::Glow => (Color::WHITE, GLOW_COOL),
+            HighlightEffect::Fire => (
+                highlight_tint(effect, LAVENDER, theme.active_color, now, seed, false),
+                FIRE_FLAME.lerp(FIRE_GOLD, 0.35 * flicker(now, seed + 1.3)),
+            ),
+            HighlightEffect::Sparkle => (
+                highlight_tint(effect, LAVENDER, theme.active_color, now, seed, false),
+                LAVENDER.lerp(theme.active_color, 0.35).lerp(SPARKLE_WARM, 0.5),
+            ),
+            HighlightEffect::Rainbow => (
+                highlight_tint(effect, LAVENDER, theme.active_color, now, seed, false),
+                rainbow_color(now + 0.12, seed),
+            ),
+        };
+        rousseau_rounded(
+            &mut quads,
+            region,
+            x,
+            top,
+            note_w,
+            bar_h,
+            Color { a: bar_alpha, ..body_base },
+            QuadKind::NoteBody,
+            0.30,
+            0.02,
+            0.34,
+        );
+        let remaining = (note.audio_end - now).max(0.0) as f32;
+        active.push(ActiveNote {
+            cx,
+            key_w: key.width,
+            note_w,
+            seed,
+            release: (remaining / 0.09).clamp(0.0, 1.0),
+            age_secs: (now - note.audio_start).max(0.0),
+            glow_color,
+        });
+    }
+
+    // --- Bloom, smoke wisps, sparks ----------------------------------
+    for item in &active {
+        let cx = item.cx;
+        let nw = item.note_w;
+        let seed = item.seed;
+        let release = item.release;
+        let glow_alpha = opacity * release;
+        if glow_alpha <= 0.002 {
+            continue;
+        }
+        let glow_color = item.glow_color;
+        let hot = Color::WHITE;
+        let bloom_color = if effect == HighlightEffect::Glow {
+            BLOOM_COOL
+        } else {
+            glow_color
+        };
+        let spark_color = if effect == HighlightEffect::Glow {
+            SPARK_COOL
+        } else {
+            GLOW_COOL
+        };
+
+        // Wide bloom around the contact point, stacked white-hot cores up
+        // the lower bar, and a bright spot right where the bar dissolves.
+        // First a broad cool haze so the sparks sit in smoke-like bloom.
+        rousseau_glow(
+            &mut quads,
+            region,
+            cx,
+            note_floor - nw * 0.9,
+            nw * 11.5,
+            nw * 8.6,
+            Color::new(0.60, 0.63, 0.80, 1.0),
+            glow_alpha * 0.32,
+            QuadKind::NoteGlow,
+        );
+        rousseau_glow(
+            &mut quads,
+            region,
+            cx,
+            note_floor - nw * 0.35,
+            nw * 7.6,
+            nw * 7.2,
+            bloom_color,
+            glow_alpha * 0.72,
+            QuadKind::NoteGlow,
+        );
+        rousseau_glow(
+            &mut quads,
+            region,
+            cx,
+            key_top - rail_h * 0.35,
+            item.key_w.max(white_w) * 4.6,
+            kb_h * 1.25,
+            bloom_color,
+            glow_alpha * 0.82,
+            QuadKind::NoteGlow,
+        );
+        rousseau_glow(
+            &mut quads,
+            region,
+            cx,
+            key_top - rail_h * 0.55,
+            white_w * 5.2,
+            (rail_h * 8.0).max(7.0),
+            hot,
+            glow_alpha * 1.0,
+            QuadKind::NoteGlow,
+        );
+        rousseau_glow(
+            &mut quads,
+            region,
+            cx,
+            note_floor + nw * 0.10,
+            nw * 3.4,
+            nw * 5.6,
+            hot,
+            glow_alpha * 0.95,
+            QuadKind::NoteGlow,
+        );
+        rousseau_glow(
+            &mut quads,
+            region,
+            cx,
+            note_floor - nw * 0.25,
+            nw * 2.0,
+            nw * 3.6,
+            hot,
+            glow_alpha * 0.95,
+            QuadKind::NoteGlow,
+        );
+        rousseau_glow(
+            &mut quads,
+            region,
+            cx,
+            note_floor + nw * 0.05,
+            nw * 4.2,
+            nw * 3.2,
+            hot,
+            glow_alpha * 0.85,
+            QuadKind::NoteGlow,
+        );
+
+        // Onset burst: a brief wide flash as the bar first lands.
+        let age = item.age_secs as f32;
+        if age < 0.16 {
+            let burst = 1.0 - age / 0.16;
+            rousseau_glow(
+                &mut quads,
+                region,
+                cx,
+                note_floor - nw * 0.20,
+                nw * 9.0,
+                nw * 6.4,
+                glow_color.lerp(Color::WHITE, 0.35),
+                glow_alpha * burst * 0.50,
+                QuadKind::NoteGlow,
+            );
+        }
+
+        // Smoke wisps: large, faint, slowly curling upward from the key.
+        for i in 0..4u32 {
+            let life = 2.3 + rousseau_rand(seed, i, 11.0) * 1.8;
+            let phase = rousseau_rand(seed, i, 12.0);
+            let raw = now / f64::from(life) + f64::from(phase);
+            let u = (raw - raw.floor()) as f32;
+            let env = (std::f32::consts::PI * u).sin().max(0.0);
+            let sway = (u * 6.0 + phase * 6.2832).sin()
+                * nw
+                * (0.5 + 1.5 * u)
+                + (rousseau_rand(seed, i, 13.0) - 0.5) * nw * 1.4;
+            let rise = u * nw * (2.5 + rousseau_rand(seed, i, 14.0) * 4.5);
+            let w = nw * (1.4 + rousseau_rand(seed, i, 15.0) * 1.4) * (0.8 + 0.5 * u);
+            let h = nw * (2.4 + rousseau_rand(seed, i, 16.0) * 3.0);
+            rousseau_glow(
+                &mut quads,
+                region,
+                cx + sway,
+                note_floor - nw * 0.5 - rise,
+                w,
+                h,
+                Color::new(0.62, 0.65, 0.80, 1.0),
+                glow_alpha * 0.13 * env,
+                QuadKind::NoteGlow,
+            );
+        }
+
+        // Drifting sparks: tight bright dots swirling up from the strike,
+        // with a soft halo on every fifth one.
+        for i in 0..80u32 {
+            let life = 0.40 + rousseau_rand(seed, i, 21.0) * 0.95;
+            let phase = rousseau_rand(seed, i, 22.0);
+            let raw = item.age_secs / f64::from(life) + f64::from(phase);
+            let u = (raw - raw.floor()) as f32;
+            let spread = rousseau_rand(seed, i, 23.0);
+            let amp = rousseau_rand(seed, i, 24.0);
+            let freq = 0.7 + rousseau_rand(seed, i, 25.0) * 1.6;
+            let swirl = (u * freq * 6.2832 + phase * 6.2832).sin()
+                * nw
+                * (0.50 + 2.3 * u)
+                * (0.35 + amp * 0.65);
+            let lateral =
+                (rousseau_rand(seed, i, 26.0) - 0.5) * nw * 2.4 * (1.0 - 0.45 * u);
+            let rise = u.powf(1.05) * nw * (1.1 + spread * 4.0);
+            let size = nw * (0.075 + spread * 0.15) * (0.8 + 0.45 * (1.0 - u));
+            let env = (std::f32::consts::PI * u).sin().max(0.0).powf(0.35);
+            let twinkle = 0.72
+                + 0.28
+                    * (now * (15.0 + f64::from(spread) * 9.0)
+                        + f64::from(phase) * 6.2832)
+                        .sin() as f32;
+            let alpha =
+                (glow_alpha * 1.35 * env * twinkle.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let sx = cx + swirl + lateral;
+            let sy = note_floor - nw * 0.15 - rise;
+            if i % 5 == 0 {
+                rousseau_glow(
+                    &mut quads,
+                    region,
+                    sx,
+                    sy,
+                    size * 4.6,
+                    size * 4.6,
+                    spark_color,
+                    alpha * 0.26,
+                    QuadKind::Spark,
+                );
+            }
+            rousseau_rounded(
+                &mut quads,
+                region,
+                sx - size * 0.5,
+                sy - size * 0.5,
+                size,
+                size,
+                Color { a: alpha, ..spark_color },
+                QuadKind::Spark,
+                0.5,
+                0.08,
+                0.0,
+            );
         }
     }
 
@@ -1166,7 +1916,7 @@ mod tests {
     fn falling_variants_restyle_without_changing_musical_geometry() {
         let timeline = timeline(vec![aligned_note(60, 1.0, 1.5, 0)]);
         let mut signatures = Vec::new();
-        for style in [FallingStyle::Classic, FallingStyle::Neon, FallingStyle::Minimal] {
+        for style in FallingStyle::ALL {
             let config = RenderConfig {
                 falling_style: style,
                 ..RenderConfig::default()
@@ -1180,12 +1930,18 @@ mod tests {
                 assert!(quads.iter().any(|q| q.kind == QuadKind::NoteGlow));
                 assert!(!keys(&quads, QuadKind::LaneGuide).is_empty());
             }
+            if style == FallingStyle::Rousseau {
+                assert!(quads.iter().any(|q| q.kind == QuadKind::Backdrop));
+                assert!(!keys(&quads, QuadKind::Spark).is_empty());
+            }
             signatures.push((quads.len(), bodies[0].width, quads[0].color));
         }
-        // Each variant differs visibly.
-        assert_ne!(signatures[0], signatures[1]);
-        assert_ne!(signatures[1], signatures[2]);
-        assert_ne!(signatures[0], signatures[2]);
+        // Every variant differs visibly.
+        for i in 0..signatures.len() {
+            for j in i + 1..signatures.len() {
+                assert_ne!(signatures[i], signatures[j], "variants {i} and {j} collide");
+            }
+        }
     }
 
     #[test]
@@ -1305,5 +2061,191 @@ mod tests {
             future.iter().all(|q| q.kind != QuadKind::NoteGlow),
             "no fire dressing on future notes"
         );
+    }
+
+    #[test]
+    fn rousseau_style_paints_concert_stage_and_white_hot_bloom() {
+        let timeline = timeline(vec![
+            aligned_note(60, 1.0, 1.5, 0),
+            aligned_note(48, 1.05, 1.5, 1),
+        ]);
+        let config = RenderConfig {
+            falling_style: FallingStyle::Rousseau,
+            ..RenderConfig::default()
+        };
+        let quads = falling_quads(&ctx(&timeline, &config, 1.2));
+
+        // Velvet-black stage covers the whole frame.
+        let backdrop = quads
+            .iter()
+            .find(|q| q.kind == QuadKind::Backdrop)
+            .expect("backdrop");
+        assert_eq!((backdrop.x, backdrop.y, backdrop.width, backdrop.height), (0.0, 0.0, 640.0, 640.0));
+        assert_eq!(backdrop.look.shape, QuadShape::Rounded);
+        assert!(backdrop.look.gradient > 0.3, "stage shades darker at the top");
+        assert!((backdrop.color.a - 0.985).abs() < 1e-3);
+
+        // Tall, dim lavender console keys — not the classic ivory keybed.
+        let white = keys(&quads, QuadKind::KeyboardWhite);
+        let black = keys(&quads, QuadKind::KeyboardBlack);
+        assert_eq!(white.len(), 52);
+        assert_eq!(black.len(), 36);
+        for key in &white {
+            assert_eq!(key.look.shape, QuadShape::Rounded, "rounded key: {key:?}");
+            assert!(key.color.r < 0.6 && key.color.b > key.color.r, "dim cool key: {key:?}");
+        }
+        let key_top = white.iter().map(|k| k.y).fold(f32::INFINITY, f32::min);
+        let kb_h = white[0].height;
+        assert!(
+            (kb_h / (CANVAS.0 / 52.0) - 7.0).abs() < 0.01,
+            "Rousseau keys stay about seven times taller than wide: {kb_h}"
+        );
+        let key_bottom = key_top + kb_h;
+        assert!(key_bottom < CANVAS.1 - 10.0, "black footer below the keys");
+
+        // Notes rest just above the keybed and use frosted rounded bars.
+        let bodies = notes(&quads);
+        assert_eq!(bodies.len(), 2);
+        for body in &bodies {
+            assert_eq!(body.look.shape, QuadShape::Rounded);
+            assert!((body.look.corner - 0.30).abs() < 1e-4);
+            assert!(body.look.gradient > 0.3, "bar frosts from gray to light");
+            assert!(bottom(body) <= key_top - 2.0, "note stops above the strike line");
+            assert!(body.color.r > 0.95, "Glow uses the built-in white-hot body");
+            assert!((body.color.a - 0.854).abs() < 1e-3, "0.7 opacity × 1.22 bar boost");
+        }
+
+        // Pressed keys stay inside the keybed (never spill into the footer)
+        // and get violet/white-hot overlay treatment.
+        let lit_round: Vec<&NoteQuad> = quads
+            .iter()
+            .filter(|q| q.kind == QuadKind::KeyLit && q.look.shape == QuadShape::Rounded)
+            .collect();
+        assert!(lit_round.iter().any(|q| q.color.a > 0.9), "lit key caps drawn");
+        for cap in lit_round.iter().filter(|q| q.color.a > 0.9) {
+            assert!(bottom(cap) <= key_bottom + 0.02, "lit cap inside keybed: {cap:?}");
+        }
+        let glows: Vec<&NoteQuad> = keys(&quads, QuadKind::NoteGlow);
+        assert!(glows.len() >= 12, "bloom cores for both sounding notes");
+        assert!(
+            glows.iter().any(|q| q.look.shape == QuadShape::Glow
+                && q.color.r > 0.98
+                && q.color.g > 0.98
+                && q.color.a > 0.5),
+            "white-hot bloom present"
+        );
+        let sparks = keys(&quads, QuadKind::Spark);
+        assert!(sparks.len() > 100, "drifting sparks: {}", sparks.len());
+        assert!(sparks.iter().any(|s| s.look.shape == QuadShape::Rounded && s.look.corner == 0.5));
+        assert!(sparks.iter().any(|s| s.look.shape == QuadShape::Glow), "spark halos");
+        assert!(!keys(&quads, QuadKind::LaneGuide).is_empty());
+        assert!(!guides(&quads).is_empty(), "pale strike line drawn by default");
+
+        // Same instant is deterministic; later time animates the dressing.
+        assert_eq!(quads, falling_quads(&ctx(&timeline, &config, 1.2)));
+        let later = falling_quads(&ctx(&timeline, &config, 1.26));
+        assert_ne!(quads, later, "sparks and bloom animate");
+
+        // Future notes stay frosted lavender and carry no bloom or sparks.
+        let future = falling_quads(&ctx(&timeline, &config, 0.5));
+        let future_bodies = notes(&future);
+        assert_eq!(future_bodies.len(), 2);
+        for body in &future_bodies {
+            assert!((body.color.r - 0.90).abs() < 1e-3);
+            assert!(body.color.b > 0.95);
+        }
+        assert!(future.iter().all(|q| q.kind != QuadKind::Spark && q.kind != QuadKind::KeyLit));
+
+        // The strike line obeys the same toggle as the other styles.
+        let hidden = RenderConfig {
+            theme: scoreline_core::Theme {
+                show_line: false,
+                ..config.theme.clone()
+            },
+            ..config.clone()
+        };
+        let no_line = falling_quads(&ctx(&timeline, &hidden, 1.2));
+        assert!(guides(&no_line).is_empty());
+        assert_eq!(keys(&no_line, QuadKind::KeyboardWhite).len(), 52);
+
+        // Highlight effects recolor Rousseau's bars and glows.
+        let fire = RenderConfig {
+            theme: scoreline_core::Theme {
+                highlight_effect: HighlightEffect::Fire,
+                ..config.theme.clone()
+            },
+            ..config.clone()
+        };
+        let fire_quads = falling_quads(&ctx(&timeline, &fire, 1.2));
+        let fire_body = notes(&fire_quads)[0];
+        assert!(fire_body.color.r > fire_body.color.b + 0.3, "fire body warm: {fire_body:?}");
+        let rainbow = RenderConfig {
+            theme: scoreline_core::Theme {
+                highlight_effect: HighlightEffect::Rainbow,
+                ..config.theme.clone()
+            },
+            ..config.clone()
+        };
+        let rainbow_quads = falling_quads(&ctx(&timeline, &rainbow, 1.2));
+        assert_ne!(notes(&rainbow_quads)[0].color, quads_body_color(&quads));
+    }
+
+    fn quads_body_color(quads: &[NoteQuad]) -> Color {
+        notes(quads)[0].color
+    }
+
+    #[test]
+    fn rousseau_style_stays_inside_portrait_and_subregions() {
+        let portrait = (360.0_f32, 640.0_f32);
+        let portrait_timeline = timeline(vec![aligned_note(60, 0.0, 1.0, 0)]);
+        let config = RenderConfig {
+            falling_style: FallingStyle::Rousseau,
+            ..RenderConfig::default()
+        };
+        let context = StyleContext {
+            timeline: &portrait_timeline,
+            config: &config,
+            canvas: portrait,
+            now: 0.4,
+        };
+        let quads = falling_quads(&context);
+        for quad in &quads {
+            assert!(quad.x >= -1e-3 && quad.y >= -1e-3, "inside portrait: {quad:?}");
+            assert!(
+                quad.x + quad.width <= portrait.0 + 1e-3
+                    && quad.y + quad.height <= portrait.1 + 1e-3,
+                "inside portrait: {quad:?}"
+            );
+        }
+        assert_eq!(keys(&quads, QuadKind::KeyboardWhite).len(), 52);
+        assert!(!keys(&quads, QuadKind::Spark).is_empty());
+
+        // Sub-region placement: every quad stays within the region.
+        let sub = RenderConfig {
+            falling_style: FallingStyle::Rousseau,
+            position: Rect::new(0.5, 0.25, 0.5, 0.5),
+            ..RenderConfig::default()
+        };
+        let context = StyleContext {
+            timeline: &portrait_timeline,
+            config: &sub,
+            canvas: CANVAS,
+            now: 0.4,
+        };
+        let region = context.region();
+        for quad in falling_quads(&context) {
+            assert!(quad.x >= region.x - 0.5, "x {quad:?}");
+            assert!(quad.y >= region.y - 0.5, "y {quad:?}");
+            assert!(quad.x + quad.width <= region.x + region.width + 0.5, "{quad:?}");
+            assert!(quad.y + quad.height <= region.y + region.height + 0.5, "{quad:?}");
+        }
+
+        // Empty timeline: the stage and keyboard still render safely.
+        let empty = timeline(vec![]);
+        let empty_quads = falling_quads(&ctx(&empty, &config, 0.0));
+        assert_eq!(keys(&empty_quads, QuadKind::KeyboardWhite).len(), 52);
+        assert_eq!(keys(&empty_quads, QuadKind::KeyboardBlack).len(), 36);
+        assert!(notes(&empty_quads).is_empty());
+        assert!(empty_quads.iter().all(|q| q.width.is_finite() && q.height.is_finite()));
     }
 }

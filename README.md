@@ -485,9 +485,18 @@ path assumptions).
   the keyboard top exactly at `audio_start`, and its body extends upward by
   its duration, glowing 35% toward `Theme::active_color` while sounding.
   Notes stop at the keyboard; the matching keys light while sounding.
-  Three variants (`RenderConfig.falling_style`: `classic`, `neon`,
-  `minimal`) restyle the keybed, notes and guides, and `Theme.show_line`
-  toggles the strike line (and the sheet playhead) independently.
+  Four variants (`RenderConfig.falling_style`: `classic`, `neon`,
+  `minimal`, `rousseau`) restyle the keybed, notes and guides, and
+  `Theme.show_line` toggles the strike line (and the sheet playhead)
+  independently. `rousseau` is a monochrome concert stage modeled on
+  Rousseau's piano visualizations: a near-black stage, a tall glossy
+  keybed over a black footer, frosted pill-shaped bars, and a white-hot
+  bloom with curling smoke and drifting sparks where notes meet the keys.
+  It derives its own taller keybed geometry from the frame (roughly seven
+  times taller than a white key is wide, within size bounds) and, under
+  the default `glow` effect, lights notes with that built-in white-hot
+  look; `fire`, `sparkle` and `rainbow` recolor the glow, while track and
+  hand colors stay monochrome by design.
   Falling notes can optionally color by hand instead of by source track:
   with `Theme.falling_hand_colors` on, notes and lit keys use
   `right_hand_color` for staff 1 / track 0 (the upper staff) and

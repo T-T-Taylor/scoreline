@@ -26,5 +26,5 @@
 pub mod layout;
 pub mod renderer;
 
-pub use layout::{NoteQuad, QuadKind, StyleContext, falling_quads};
+pub use layout::{NoteQuad, QuadKind, QuadLook, QuadShape, StyleContext, falling_quads};
 pub use renderer::{Frame, RenderError, Renderer};

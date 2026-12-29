@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--style" => {
                 falling_style = FallingStyle::parse(&args[index + 1])
-                    .ok_or("--style wants classic, neon, or minimal")?;
+                    .ok_or("--style wants classic, neon, minimal, or rousseau")?;
                 index += 2;
             }
             other => return Err(format!("unknown flag: {other}").into()),

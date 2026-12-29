@@ -109,7 +109,7 @@ pub struct Render {
     pub crop_keyframes_json: Option<String>,
     /// Optional background asset replacing the recording's picture.
     pub background_asset_id: Option<String>,
-    /// Falling-notes visual variant (`classic` | `neon` | `minimal`).
+    /// Falling-notes visual variant (`classic` | `neon` | `minimal` | `rousseau`).
     pub falling_style: String,
     /// Seconds after which the visualization fades out for a teaser.
     pub timeout_sec: Option<f64>,
@@ -206,7 +206,7 @@ pub struct RenderInput {
     /// post that uses it. Ignored/forbidden for quick drafts.
     #[serde(default)]
     pub ghl: Option<GhlDeliveryInput>,
-    /// Falling-notes visual variant: `classic`, `neon`, or `minimal`.
+    /// Falling-notes visual variant: `classic`, `neon`, `minimal`, or `rousseau`.
     pub falling_style: Option<String>,
     /// Seconds from the start of the rendered video after which the
     /// visualization fades out and `timeout_text` appears. `None` keeps
