@@ -390,10 +390,13 @@ remain available. Mask PNGs are cut into horizontal tiles of
 for the n-th slice (the bundle's `ink_mask_url` / `line_mask_url` are the
 base URLs). Tiling keeps full-book strips (hundreds of thousands of pixels
 wide) inside browser image/canvas limits and lets the editor load only the
-tiles around the playhead. The preview-version revision includes the bundle
-format version, so a `BUNDLE_VERSION` bump still reads as stale to an
-already-open tab and triggers a rebuild instead of leaving it on the old
-bundle.
+tiles around the playhead. Bundle schema 62 also stores each highlight's
+exact ink pixels as a `bbox` plus base64 bitset `mask` instead of a raw
+`pixels` coordinate list, and simplifies `scroll_knots` to a 0.25 px error
+bound, cutting a full-book bundle from ~52 MB to a few MB of JSON. The
+preview-version revision includes the bundle format version, so a
+`BUNDLE_VERSION` bump still reads as stale to an already-open tab and
+triggers a rebuild instead of leaving it on the old bundle.
 
 Before a bundle is built (in preview and in render/export jobs), the
 alignment must pass the note-level reliability guard in
@@ -423,7 +426,7 @@ that excerpt, a strip cropped to the excerpt's measures (restoring the
 original printed clef/key/time header in front of an excerpt that opens away
 from the score's first measure), a `score_time_offset`
 in the timeline, and `excerpt: { score_start, score_end, notes }` in the
-bundle (schema version 42+; current bundle version 61). A recording that
+bundle (schema version 42+; current bundle version 62). A recording that
 matches neither the whole score nor any excerpt is rejected exactly as
 before; passing full bundles keep their old shape with `excerpt` absent.
 

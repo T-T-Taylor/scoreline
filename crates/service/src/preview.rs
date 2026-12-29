@@ -22,6 +22,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Context};
+use base64::Engine as _;
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -37,7 +38,7 @@ use scoreline_sheet::{SheetLayer, StripOptions, DEFAULT_BAND, PLAYHEAD_FRACTION}
 /// Bundle schema revision: bumped whenever the bundle's fields change
 /// meaning (new QA fields, geometry semantics) so cached bundles from
 /// an older build are rebuilt instead of served.
-pub const BUNDLE_VERSION: u32 = 61;
+pub const BUNDLE_VERSION: u32 = 62;
 
 /// Width in strip pixels of each preview mask tile PNG. Long full-book
 /// strips can be 300k+ pixels wide; slicing them into 4096 px tiles keeps
@@ -72,7 +73,17 @@ pub struct PreviewHighlight {
     /// `ChordInk`, `ProvenInk`, `Ghost`) — triage for lights that sit
     /// on the wrong ink.
     pub origin: String,
-    /// Exact ink pixels of the notehead in strip coordinates.
+    /// Bounding box `[min_x, min_y, width, height]` of the exact ink pixels.
+    #[serde(default)]
+    pub bbox: [i32; 4],
+    /// Base64 bitset of the exact ink pixels inside `bbox` (row-major,
+    /// LSB-first within each byte). Replaces the raw `pixels` list that
+    /// made a full-book bundle 46 MB of JSON.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mask: String,
+    /// Legacy exact ink pixel list (schema 61 and earlier). Empty on new
+    /// bundles; still deserialized so old cached bundles remain readable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pixels: Vec<[i32; 2]>,
 }
 
@@ -524,20 +535,29 @@ pub fn build_preview_bundle(
     // World-readable as plain arrays; keep sorted by time for the
     // browser's binary search.
     scroll_knots.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
+    // A full-book performance yields ~60 knots/s (4+ MB of JSON) even
+    // though the curve is nearly linear between notes. Drop knots that
+    // stay within a quarter strip pixel of the chord between kept ones.
+    scroll_knots = simplify_scroll_knots(&scroll_knots, SCROLL_KNOT_TOLERANCE_PX);
 
     let highlights = layer
         .highlights()
         .iter()
-        .map(|highlight| PreviewHighlight {
-            audio_start: highlight.audio_start,
-            audio_end: highlight.audio_end,
-            x: highlight.spot.x,
-            y: highlight.spot.y,
-            half_w: highlight.spot.half_w,
-            half_h: highlight.spot.half_h,
-            track: highlight.spot.track,
-            origin: highlight.spot.origin.origin_name().to_string(),
-            pixels: highlight.spot.pixels.iter().map(|&(x, y)| [x, y]).collect(),
+        .map(|highlight| {
+            let (bbox, mask) = encode_highlight_pixels(&highlight.spot.pixels);
+            PreviewHighlight {
+                audio_start: highlight.audio_start,
+                audio_end: highlight.audio_end,
+                x: highlight.spot.x,
+                y: highlight.spot.y,
+                half_w: highlight.spot.half_w,
+                half_h: highlight.spot.half_h,
+                track: highlight.spot.track,
+                origin: highlight.spot.origin.origin_name().to_string(),
+                bbox,
+                mask,
+                pixels: Vec::new(),
+            }
         })
         .collect();
 
@@ -752,6 +772,88 @@ pub fn build_preview_bundle(
     })
 }
 
+/// Maximum x error, in strip pixels, allowed when simplifying the
+/// preview's scroll curve. At a typical 578 px strip shown ~100 px tall
+/// this is well under a tenth of a screen pixel.
+const SCROLL_KNOT_TOLERANCE_PX: f64 = 0.25;
+
+/// Encode exact ink pixels as `[min_x, min_y, width, height]` plus a
+/// base64 row-major bitset (LSB first). The bitset is ~100x smaller than
+/// the raw coordinate list for a notehead (≈80 bytes vs ≈5 KB).
+fn encode_highlight_pixels(pixels: &[(i32, i32)]) -> ([i32; 4], String) {
+    if pixels.is_empty() {
+        return ([0, 0, 0, 0], String::new());
+    }
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for &(x, y) in pixels {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    let width = (max_x - min_x + 1) as usize;
+    let height = (max_y - min_y + 1) as usize;
+    let mut bits = vec![0u8; (width * height).div_ceil(8)];
+    for &(x, y) in pixels {
+        let index = (y - min_y) as usize * width + (x - min_x) as usize;
+        bits[index >> 3] |= 1 << (index & 7);
+    }
+    (
+        [min_x, min_y, width as i32, height as i32],
+        base64::engine::general_purpose::STANDARD.encode(bits),
+    )
+}
+
+/// Drop interior knots whose x stays within `tolerance` px of the chord
+/// between the nearest kept knots before and after them. Endpoints are
+/// always preserved. Uses an explicit stack so a full-book knot list
+/// cannot overflow the call stack.
+fn simplify_scroll_knots(knots: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
+    let n = knots.len();
+    if n <= 2 || !(tolerance > 0.0) {
+        return knots.to_vec();
+    }
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+    let mut stack = vec![(0usize, n - 1usize)];
+    while let Some((start, end)) = stack.pop() {
+        if end <= start + 1 {
+            continue;
+        }
+        let (t0, x0) = (knots[start][0], knots[start][1]);
+        let (t1, x1) = (knots[end][0], knots[end][1]);
+        let span = t1 - t0;
+        let mut worst = -1.0_f64;
+        let mut worst_at = 0usize;
+        for (offset, knot) in knots[start + 1..end].iter().enumerate() {
+            let predicted = if span <= 0.0 {
+                x1
+            } else {
+                x0 + (x1 - x0) * ((knot[0] - t0) / span)
+            };
+            let error = (knot[1] - predicted).abs();
+            if error > worst {
+                worst = error;
+                worst_at = start + 1 + offset;
+            }
+        }
+        if worst > tolerance {
+            keep[worst_at] = true;
+            stack.push((start, worst_at));
+            stack.push((worst_at, end));
+        }
+    }
+    knots
+        .iter()
+        .zip(keep)
+        .filter_map(|(knot, keep)| keep.then_some(*knot))
+        .collect()
+}
+
 /// Splits the strip's ink coverage into two alpha masks: staff-line rows
 /// (same ±1 px row band as `SheetLayer`) and everything else. Both keep
 /// the antialiased coverage as alpha so the browser can tint them with
@@ -938,5 +1040,65 @@ mod tests {
         assert_eq!(line1.get_pixel(0, 0)[3], 0);
         assert_eq!(line2.get_pixel(1, 2)[3], 0);
         assert_eq!(ink1.get_pixel(0, 0)[3], 0);
+    }
+
+    #[test]
+    fn highlight_bitset_roundtrips_exact_pixels() {
+        let pixels = [(10, 20), (11, 20), (10, 21), (12, 22)];
+        let (bbox, mask) = encode_highlight_pixels(&pixels);
+        assert_eq!(bbox, [10, 20, 3, 3]);
+        let bits = base64::engine::general_purpose::STANDARD
+            .decode(mask)
+            .expect("base64");
+        assert_eq!(bits.len(), 2); // 9 pixels -> 2 bytes
+        let mut decoded = Vec::new();
+        for (at, bit) in bits[..]
+            .iter()
+            .flat_map(|byte| (0..8).map(move |shift| (byte >> shift) & 1))
+            .enumerate()
+        {
+            let index = at;
+            let x = 10 + (index % 3) as i32;
+            let y = 20 + (index / 3) as i32;
+            if bit == 1 && index < 9 {
+                decoded.push((x, y));
+            }
+        }
+        assert_eq!(decoded, pixels);
+        assert_eq!(encode_highlight_pixels(&[]), ([0, 0, 0, 0], String::new()));
+    }
+
+    #[test]
+    fn scroll_knot_simplification_stays_within_tolerance() {
+        let knots: Vec<[f64; 2]> = (0..2000)
+            .map(|i| {
+                let t = i as f64 * 0.01;
+                [t, t * 100.0 + (t * 3.0).sin() * 4.0]
+            })
+            .collect();
+        let simplified = simplify_scroll_knots(&knots, 0.25);
+        assert_eq!(simplified.first(), knots.first());
+        assert_eq!(simplified.last(), knots.last());
+        assert!(simplified.len() < knots.len());
+        // Reconstruct the curve and compare every original knot against
+        // the simplified chord containing its time.
+        for knot in &knots {
+            let t = knot[0];
+            let upper = simplified
+                .partition_point(|candidate| candidate[0] < t)
+                .max(1)
+                .min(simplified.len() - 1);
+            let left = simplified[upper - 1];
+            let right = simplified[upper];
+            let predicted = if right[0] <= left[0] {
+                right[1]
+            } else {
+                left[1] + (right[1] - left[1]) * ((t - left[0]) / (right[0] - left[0]))
+            };
+            assert!((knot[1] - predicted).abs() <= 0.25 + 1e-9);
+        }
+        // Degenerate inputs are returned unchanged.
+        assert_eq!(simplify_scroll_knots(&[], 0.25), Vec::<[f64; 2]>::new());
+        assert_eq!(simplify_scroll_knots(&knots, 0.0), knots);
     }
 }

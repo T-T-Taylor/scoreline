@@ -11,6 +11,7 @@
     createRender,
     getGhlSocialAccounts,
     ghlLoginUrl,
+    isTransientPreviewError,
     pollPreviewBundle,
     previewVersion,
     startPreviewBundle,
@@ -28,6 +29,7 @@
     type Render,
     type RenderInput,
   } from "./api";
+  import { decodeHighlightMaskRgba } from "./highlightMask";
   import { mipLevelFor } from "./sheetMipmap";
   import { clipStorageKey as clipKeyFor } from "./clipStorage";
   import {
@@ -440,6 +442,7 @@
   let bundleLoading = $state(false);
   let bundleError = $state("");
   let bundleErrorCopyNote = $state("");
+  let bundleRetryNote = $state("");
   let bundleForced = $state(false);
   let allowUnreliableAlignment = $state(false);
   /** Live server-side progress while the bundle builds; null between
@@ -1671,6 +1674,16 @@
     spriteCache.clear();
     for (let index = 0; index < highlights.length; index++) {
       const highlight = highlights[index];
+      const bbox = highlight.bbox;
+      if (
+        bbox &&
+        bbox[2] > 0 &&
+        bbox[3] > 0 &&
+        (highlight.mask || (highlight.pixels && highlight.pixels.length > 0))
+      ) {
+        highlightBounds[index] = { minX: bbox[0], minY: bbox[1], width: bbox[2], height: bbox[3] };
+        continue;
+      }
       const pixels = highlight.pixels;
       if (!pixels || pixels.length === 0) {
         highlightBounds[index] = null;
@@ -1704,7 +1717,8 @@
     if (existing !== undefined) return existing;
     const bounds = highlightBounds[index];
     const highlight = bundle?.sheet.highlights[index];
-    if (!bounds || !highlight || !highlight.pixels || highlight.pixels.length === 0) {
+    const pixels = highlight?.pixels;
+    if (!bounds || !highlight || (!highlight.mask && (!pixels || pixels.length === 0))) {
       highlightMasks[index] = null;
       return null;
     }
@@ -1717,13 +1731,17 @@
       return null;
     }
     const maskImage = mctx.createImageData(bounds.width, bounds.height);
-    for (let at = 0; at < highlight.pixels.length; at++) {
-      const [x, y] = highlight.pixels[at];
-      const offset = ((y - bounds.minY) * bounds.width + (x - bounds.minX)) * 4;
-      maskImage.data[offset] = 255;
-      maskImage.data[offset + 1] = 255;
-      maskImage.data[offset + 2] = 255;
-      maskImage.data[offset + 3] = 255;
+    if (highlight.mask) {
+      maskImage.data.set(decodeHighlightMaskRgba(highlight.mask, bounds.width, bounds.height));
+    } else if (pixels) {
+      for (let at = 0; at < pixels.length; at++) {
+        const [x, y] = pixels[at];
+        const offset = ((y - bounds.minY) * bounds.width + (x - bounds.minX)) * 4;
+        maskImage.data[offset] = 255;
+        maskImage.data[offset + 1] = 255;
+        maskImage.data[offset + 2] = 255;
+        maskImage.data[offset + 3] = 255;
+      }
     }
     mctx.putImageData(maskImage, 0, 0);
     highlightMasks[index] = membership;
@@ -1841,6 +1859,7 @@
     bundle = null;
     bundleError = "";
     bundleErrorCopyNote = "";
+    bundleRetryNote = "";
     bundleForced = force;
     bundleLoading = false;
     editorError = "";
@@ -1858,7 +1877,27 @@
       // returns 202 immediately (long-held requests time out behind
       // proxies); a warm cache returns the bundle straight away. Poll
       // GET on the same path for progress and completion.
-      let outcome = await startPreviewBundle(project, scoreId, recordingId, force);
+      // A warm cache returns the whole bundle body from this POST, so a
+      // tunnel/network drop surfaces here as "Failed to fetch". Starting
+      // or joining a build is idempotent, so retry a few times with
+      // backoff before showing the error.
+      let outcome: Awaited<ReturnType<typeof startPreviewBundle>> | null = null;
+      let startFailures = 0;
+      while (outcome === null) {
+        try {
+          outcome = await startPreviewBundle(project, scoreId, recordingId, force);
+          bundleRetryNote = "";
+        } catch (error) {
+          if (seq !== loadSeq) return;
+          if (!isTransientPreviewError(error) || startFailures >= 4) throw error;
+          startFailures += 1;
+          bundleRetryNote = `Connection interrupted — retrying (attempt ${startFailures + 1} of 5)…`;
+          await new Promise<void>((resolve) => {
+            window.setTimeout(resolve, 1000 * 2 ** (startFailures - 1));
+          });
+          if (seq !== loadSeq) return;
+        }
+      }
       if (seq !== loadSeq) return;
       while (outcome.state === "building") {
         bundleProgress = outcome.progress;
@@ -1874,10 +1913,17 @@
         try {
           outcome = await pollPreviewBundle(project, scoreId, recordingId, force);
           transientPollFailures = 0;
+          bundleRetryNote = "";
         } catch (error) {
+          if (seq !== loadSeq) return;
           // Tolerate a brief transport hiccup (or an API restart, which
-          // makes the next poll resume the build) before giving up.
-          if (++transientPollFailures >= 5) throw error;
+          // makes the next poll resume the build) before giving up. A
+          // real API/build error is surfaced immediately.
+          if (!isTransientPreviewError(error) || ++transientPollFailures >= 8) throw error;
+          bundleRetryNote = `Connection interrupted — retrying (attempt ${transientPollFailures + 1} of 8)…`;
+          const delay = Math.min(8000, 1000 * 2 ** Math.min(transientPollFailures - 1, 3));
+          await new Promise<void>((resolve) => window.setTimeout(resolve, delay));
+          if (seq !== loadSeq) return;
           continue;
         }
         if (seq !== loadSeq) return;
@@ -1903,6 +1949,7 @@
       if (seq !== loadSeq) return;
       bundleLoading = false;
       bundle = null;
+      bundleRetryNote = "";
       bundleError = error instanceof Error ? error.message : String(error);
     } finally {
       if (seq === loadSeq) stopProgressPoll();
@@ -6096,6 +6143,9 @@
                 The first run transcribes the score and aligns the recording. Later loads are instant.
               {/if}
             </p>
+            {#if bundleRetryNote}
+              <p class="hint" role="status">{bundleRetryNote}</p>
+            {/if}
           </div>
         {:else if bundleError}
           <div class="stage-loading stage-error">

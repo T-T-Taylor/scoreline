@@ -612,8 +612,14 @@ export interface PreviewHighlight {
   half_w: number;
   half_h: number;
   track: number;
-  /** Exact ink pixels of the notehead in strip coordinates. */
-  pixels: [number, number][];
+  /** Bounding box `[min_x, min_y, width, height]` of the exact ink pixels
+   * (schema 62+). */
+  bbox?: [number, number, number, number];
+  /** Base64 row-major LSB-first bitset of the exact ink pixels inside
+   * `bbox` (schema 62+). */
+  mask?: string;
+  /** Legacy exact ink pixel list (schema <= 61). New bundles omit it. */
+  pixels?: [number, number][];
 }
 
 export interface SheetPreview {
@@ -674,6 +680,26 @@ export type PreviewBundleStatus =
   | { state: "ready"; bundle: PreviewBundle }
   | { state: "building"; progress: PreviewProgress | null };
 
+// Cloudflare/proxy gateway errors mean the request never reached the API
+// (or the tunnel dropped mid-response); retrying those is safe. An API
+// 500 is a real build/validation failure and is surfaced immediately.
+const TRANSIENT_PREVIEW_HTTP = new Set([502, 503, 504, 520, 521, 522, 523, 524, 525, 530]);
+
+function previewHttpError(status: number, message: string): Error {
+  const error = new Error(message) as Error & { transient?: boolean };
+  error.transient = TRANSIENT_PREVIEW_HTTP.has(status);
+  return error;
+}
+
+/** True for network drops, tunnel blips and truncated proxy responses —
+ *  errors the editor may retry automatically instead of dead-ending on
+ *  "Failed to fetch". */
+export function isTransientPreviewError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if ((error as Error & { transient?: boolean }).transient) return true;
+  return error instanceof TypeError && /fetch|network|load failed|connection/i.test(error.message);
+}
+
 async function readPreviewBundleResponse(res: Response): Promise<PreviewBundleStatus> {
   if (res.status === 202) {
     const body = (await res.json().catch(() => ({}))) as {
@@ -689,9 +715,23 @@ async function readPreviewBundleResponse(res: Response): Promise<PreviewBundleSt
     } catch {
       /* non-JSON error body */
     }
-    throw new Error(message);
+    throw previewHttpError(res.status, message);
   }
-  return { state: "ready", bundle: (await res.json()) as PreviewBundle };
+  try {
+    return { state: "ready", bundle: (await res.json()) as PreviewBundle };
+  } catch (error) {
+    // A tunnel drop mid-body can leave res.json() with a generic
+    // SyntaxError/TypeError rather than a failed fetch; both are worth
+    // another attempt.
+    if (error instanceof SyntaxError) {
+      const interrupted = new Error(
+        `Preview download was interrupted (${error.message})`,
+      ) as Error & { transient?: boolean };
+      interrupted.transient = true;
+      throw interrupted;
+    }
+    throw error;
+  }
 }
 
 /** Starts a preview-bundle build or joins the one already running.

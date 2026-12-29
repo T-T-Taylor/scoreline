@@ -609,7 +609,9 @@ path assumptions).
   band, so scaling the band small never point-samples thin staff or bar
   lines into uneven/dropped rows. Sounding-notehead masks and sprites
   are built lazily from the same tiles rather than one crop per
-  highlight at load time.
+  highlight at load time. Highlights carry a compact base64 pixel bitset
+  (`bbox` + `mask`) and `scroll_knots` are simplified within 0.25 strip
+  pixels, so a 35-minute full book is a few MB of JSON instead of ~50 MB.
 * **OMR results cache content-keyed:** with `TranscribeOptions::cache_dir`,
   each page's MusicXML lands in `<cache>/<key>/page-NNN.xml` where `<key>`
   is FNV-1a-64 over the PDF's bytes plus the DPI — deterministic, std-only,
