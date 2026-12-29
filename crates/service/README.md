@@ -384,9 +384,16 @@ holds an HTTP request open for the minutes-long OMR pass. Poll
 202 carries `{ "state": "building", "progress": {…} }`, 200 streams the
 finished bundle, and 500 `{ "error": "…" }` reports a failed build. The
 older `GET /preview-progress`, `GET /preview-version` and mask endpoints
-remain available. The preview-version revision includes the bundle format
-version, so a `BUNDLE_VERSION` bump still reads as stale to an already-open
-tab and triggers a rebuild instead of leaving it on the old bundle.
+remain available. Mask PNGs are cut into horizontal tiles of
+`sheet.mask_tile_width` (4096) strip pixels; fetch
+`GET /preview-bundle/masks/{ink|line}?score_asset_id=…&recording_asset_id=…&tile=<n>`
+for the n-th slice (the bundle's `ink_mask_url` / `line_mask_url` are the
+base URLs). Tiling keeps full-book strips (hundreds of thousands of pixels
+wide) inside browser image/canvas limits and lets the editor load only the
+tiles around the playhead. The preview-version revision includes the bundle
+format version, so a `BUNDLE_VERSION` bump still reads as stale to an
+already-open tab and triggers a rebuild instead of leaving it on the old
+bundle.
 
 Before a bundle is built (in preview and in render/export jobs), the
 alignment must pass the note-level reliability guard in
@@ -416,7 +423,7 @@ that excerpt, a strip cropped to the excerpt's measures (restoring the
 original printed clef/key/time header in front of an excerpt that opens away
 from the score's first measure), a `score_time_offset`
 in the timeline, and `excerpt: { score_start, score_end, notes }` in the
-bundle (schema version 42+; current bundle version 60). A recording that
+bundle (schema version 42+; current bundle version 61). A recording that
 matches neither the whole score nor any excerpt is rejected exactly as
 before; passing full bundles keep their old shape with `excerpt` absent.
 

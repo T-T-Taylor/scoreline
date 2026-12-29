@@ -1345,6 +1345,10 @@ struct PreviewQuery {
     recording_asset_id: String,
     #[serde(default)]
     force: bool,
+    /// Mask tile index for `/preview-bundle/masks/{mask}`. Ignored by the
+    /// bundle/version/progress endpoints.
+    #[serde(default)]
+    tile: Option<u32>,
 }
 
 /// Preview bundles built with the alignment override live beside the
@@ -1364,8 +1368,6 @@ fn preview_cache_key_for_force(base: String, force: bool) -> String {
 struct PreviewKeys {
     cache_key: String,
     bundle: String,
-    ink: String,
-    line: String,
     meta: String,
     progress: String,
     error: String,
@@ -1376,23 +1378,33 @@ impl PreviewKeys {
         let base = format!("previews/{cache_key}");
         Self {
             bundle: format!("{base}/bundle.json"),
-            ink: format!("{base}/ink.png"),
-            line: format!("{base}/line.png"),
             meta: format!("{base}/meta.json"),
             progress: format!("{base}/progress.json"),
             error: format!("{base}/error.json"),
             cache_key,
         }
     }
+
+    /// Key for one mask PNG: `tile = Some(n)` is the n-th horizontal
+    /// tile; `None` is the legacy untiled full-strip image.
+    fn mask(&self, mask: &str, tile: Option<u32>) -> String {
+        match tile {
+            Some(tile) => format!("previews/{}/{mask}-{tile}.png", self.cache_key),
+            None => format!("previews/{}/{mask}.png", self.cache_key),
+        }
+    }
 }
 
-/// Streams the cached bundle when all three files exist and the schema
-/// version matches `BUNDLE_VERSION`. A hit is one tiny sidecar read +
-/// stat + streamed file — never a read/parse of the tens-of-MB JSON.
-/// Legacy entries without the sidecar are verified (and upgraded) once.
+/// Streams the cached bundle when the bundle, its first mask tiles, and
+/// the schema version matching `BUNDLE_VERSION` all exist. A hit is one
+/// tiny sidecar read + stat + streamed file — never a read/parse of the
+/// tens-of-MB JSON. Legacy entries without the sidecar are verified (and
+/// upgraded) once.
 async fn serve_cached_preview_bundle(state: &AppState, keys: &PreviewKeys) -> Option<Response> {
     let bundle_path = state.storage.read_path(&keys.bundle).ok()?;
-    if !state.storage.exists(&keys.ink) || !state.storage.exists(&keys.line) {
+    if !state.storage.exists(&keys.mask("ink", Some(0)))
+        || !state.storage.exists(&keys.mask("line", Some(0)))
+    {
         return None;
     }
     let mut version = None;
@@ -1555,13 +1567,28 @@ async fn start_preview_build(
                     version: preview::BUNDLE_VERSION,
                 })?;
                 let storage = state.storage.clone();
-                let ink_key = keys.ink.clone();
-                let line_key = keys.line.clone();
+                let ink_keys: Vec<String> = (0..built.ink_tiles.len())
+                    .map(|tile| keys.mask("ink", Some(tile as u32)))
+                    .collect();
+                let line_keys: Vec<String> = (0..built.line_tiles.len())
+                    .map(|tile| keys.mask("line", Some(tile as u32)))
+                    .collect();
+                let legacy_ink = keys.mask("ink", None);
+                let legacy_line = keys.mask("line", None);
+                let ink_tiles = built.ink_tiles;
+                let line_tiles = built.line_tiles;
                 let bundle_key = keys.bundle.clone();
                 let meta_key = keys.meta.clone();
                 tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                    storage.put_bytes(&ink_key, &built.ink_png)?;
-                    storage.put_bytes(&line_key, &built.line_png)?;
+                    for (key, bytes) in ink_keys.iter().zip(ink_tiles.iter()) {
+                        storage.put_bytes(key, bytes)?;
+                    }
+                    for (key, bytes) in line_keys.iter().zip(line_tiles.iter()) {
+                        storage.put_bytes(key, bytes)?;
+                    }
+                    // Drop any untiled masks from an older bundle layout.
+                    let _ = storage.delete(&legacy_ink);
+                    let _ = storage.delete(&legacy_line);
                     // Bundle before meta: the meta sidecar is the commit
                     // marker that cache lookups trust.
                     storage.put_bytes(&bundle_key, &bundle_bytes)?;
@@ -1855,12 +1882,13 @@ async fn preview_mask(
     )
     .await?;
     let cache_key = preview_cache_key_for_force(base_key, query.force);
-    let key = format!("previews/{cache_key}/{mask}.png");
+    let keys = PreviewKeys::new(cache_key);
+    let key = keys.mask(&mask, query.tile);
     let path = state
         .storage
         .read_path(&key)
         .map_err(|_| ApiError::NotFound)?;
-    // Stream instead of buffering the multi-MB mask per request.
+    // Stream instead of buffering the mask tile per request.
     stream_static_bytes(&path, "image/png", "private, max-age=31536000, immutable").await
 }
 

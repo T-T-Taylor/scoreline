@@ -598,11 +598,18 @@ path assumptions).
 * **The sheet path uses no GPU:** `SheetLayer::draw` is pure CPU over
   RGBA buffers — exports compose headless, and the compositing GPU
   painter is only created for falling-style runs.
-* **Preview mask strips use a mip pyramid:** the live preview halves
-  the high-resolution ink/line masks into cached power-of-two levels
-  and draws the smallest level still at least as tall as the band, so
-  scaling the band small never point-samples thin staff or bar lines
-  into uneven/dropped rows.
+* **Preview mask strips are tiled and use a per-tile mip pyramid:** the
+  server cuts the high-resolution ink/line masks into 4096 px wide PNG
+  tiles (`sheet.mask_tile_width`), so a 35-minute full-book strip
+  hundreds of thousands of pixels wide never loads or decodes as one
+  giant browser image (Chromium caps canvas dimensions well below that).
+  The live preview fetches only tiles around the playhead under a
+  bounded LRU tile cache, halves each tile into cached power-of-two
+  levels, and draws the smallest level still at least as tall as the
+  band, so scaling the band small never point-samples thin staff or bar
+  lines into uneven/dropped rows. Sounding-notehead masks and sprites
+  are built lazily from the same tiles rather than one crop per
+  highlight at load time.
 * **OMR results cache content-keyed:** with `TranscribeOptions::cache_dir`,
   each page's MusicXML lands in `<cache>/<key>/page-NNN.xml` where `<key>`
   is FNV-1a-64 over the PDF's bytes plus the DPI — deterministic, std-only,

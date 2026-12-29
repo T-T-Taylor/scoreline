@@ -619,6 +619,8 @@ export interface PreviewHighlight {
 export interface SheetPreview {
   strip_width: number;
   strip_height: number;
+  /** Width in strip pixels of each mask tile (`tile=<n>` query). */
+  mask_tile_width: number;
   ink_mask_url: string;
   line_mask_url: string;
   scroll_knots: [number, number][];

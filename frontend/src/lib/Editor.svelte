@@ -114,6 +114,11 @@
     width: number;
     height: number;
   }
+  interface MaskTileSet {
+    images: (HTMLImageElement | null)[];
+    pending: Map<number, Promise<HTMLImageElement>>;
+    touches: Map<number, number>;
+  }
   interface TimeoutOverlayBox {
     x: number;
     y: number;
@@ -718,16 +723,29 @@
   // Non-reactive render caches.
   let loadSeq = 0;
   let destroyed = false;
-  let inkImage: HTMLImageElement | null = null;
-  let lineImage: HTMLImageElement | null = null;
+  // The sheet masks arrive as horizontal tiles (~4096 px wide). Only the
+  // tiles around the playhead are fetched, so a full-book strip hundreds
+  // of thousands of pixels wide never loads or decodes as one giant image.
+  let maskTileEpoch = 0;
+  let tileTouchSeq = 0;
+  // Bounded cache: a full-book scrub crosses dozens of tiles, and each
+  // decoded tile (plus its mip levels) is ~12 MB. Keep only recent tiles.
+  const MAX_CACHED_MASK_TILES = 12;
+  const emptyMaskTiles = (): MaskTileSet => ({
+    images: [],
+    pending: new Map(),
+    touches: new Map(),
+  });
+  let inkTiles: MaskTileSet = emptyMaskTiles();
+  let lineTiles: MaskTileSet = emptyMaskTiles();
   // Exact head-membership masks (opaque pixels) erase normal ink under
   // active heads; coverage sprites carry the printed alpha so highlights
-  // keep antialiased edges.
-  let highlightMasks: (HTMLCanvasElement | null)[] = [];
-  let highlightSprites: (HTMLCanvasElement | null)[] = [];
+  // keep antialiased edges. Built lazily for sounding heads only.
+  let highlightMasks: (HTMLCanvasElement | null | undefined)[] = [];
+  let highlightSprites: (HTMLCanvasElement | null | undefined)[] = [];
   let highlightBounds: (HighlightBounds | null)[] = [];
   const spriteCache = new Map<string, HTMLCanvasElement>();
-  // Power-of-two mip pyramid per mask strip image. Populated lazily down to
+  // Power-of-two mip pyramid per mask tile image. Populated lazily down to
   // the level the current band height needs; WeakMap lets old bundles GC.
   const stripMips = new WeakMap<
     HTMLImageElement,
@@ -737,6 +755,8 @@
   let bandCtx: CanvasRenderingContext2D | null = null;
   let tintCanvas: HTMLCanvasElement | null = null;
   let tintCtx: CanvasRenderingContext2D | null = null;
+  let stripCanvas: HTMLCanvasElement | null = null;
+  let stripCtx: CanvasRenderingContext2D | null = null;
   let weightMaskCanvas: HTMLCanvasElement | null = null;
   let weightMaskCtx: CanvasRenderingContext2D | null = null;
   let weightMaskKey = "";
@@ -1530,79 +1550,250 @@
     return levels[Math.min(level, levels.length - 1)];
   }
 
-  function buildHighlightMasks(
-    highlights: PreviewHighlight[],
-    ink: HTMLImageElement,
-    line: HTMLImageElement,
-  ) {
+  function resetSheetMaskCaches() {
+    maskTileEpoch++;
+    inkTiles = emptyMaskTiles();
+    lineTiles = emptyMaskTiles();
     highlightMasks = [];
     highlightSprites = [];
     highlightBounds = [];
     spriteCache.clear();
-    for (const highlight of highlights) {
-      if (!highlight.pixels || highlight.pixels.length === 0) {
-        highlightMasks.push(null);
-        highlightSprites.push(null);
-        highlightBounds.push(null);
+  }
+
+  function sheetTileWidth(sheet: PreviewBundle["sheet"]): number {
+    const width = Math.floor(sheet.mask_tile_width || 0);
+    return width > 0 ? width : 4096;
+  }
+
+  function trimMaskTiles(set: MaskTileSet) {
+    if (set.touches.size <= MAX_CACHED_MASK_TILES) return;
+    const oldest = [...set.touches.entries()].sort((a, b) => a[1] - b[1]);
+    const drop = oldest.length - MAX_CACHED_MASK_TILES;
+    for (let at = 0; at < drop; at++) {
+      const tile = oldest[at][0];
+      if (set.pending.has(tile)) continue;
+      set.images[tile] = null;
+      set.touches.delete(tile);
+    }
+  }
+
+  function maskTileUrl(baseUrl: string, tile: number, revision: string): string {
+    const sep = baseUrl.includes("?") ? "&" : "?";
+    return withCacheBust(`${baseUrl}${sep}tile=${tile}`, revision);
+  }
+
+  function loadMaskTile(
+    kind: "ink" | "line",
+    tile: number,
+    sheet: PreviewBundle["sheet"],
+    revision: string,
+  ): Promise<HTMLImageElement> {
+    const set = kind === "ink" ? inkTiles : lineTiles;
+    const loaded = set.images[tile];
+    if (loaded) return Promise.resolve(loaded);
+    const pending = set.pending.get(tile);
+    if (pending) return pending;
+    const baseUrl = kind === "ink" ? sheet.ink_mask_url : sheet.line_mask_url;
+    const epoch = maskTileEpoch;
+    const promise = loadImage(maskTileUrl(baseUrl, tile, revision))
+      .then((image) => {
+        if (epoch === maskTileEpoch) {
+          set.images[tile] = image;
+          set.touches.set(tile, ++tileTouchSeq);
+          trimMaskTiles(set);
+        }
+        return image;
+      })
+      .finally(() => {
+        if (set.pending.get(tile) === promise) set.pending.delete(tile);
+      });
+    set.pending.set(tile, promise);
+    return promise;
+  }
+
+  function ensureMaskTile(
+    kind: "ink" | "line",
+    tile: number,
+    sheet: PreviewBundle["sheet"],
+  ): HTMLImageElement | null {
+    const tileW = sheetTileWidth(sheet);
+    const tileCount = Math.max(1, Math.ceil(sheet.strip_width / tileW));
+    if (tile < 0 || tile >= tileCount) return null;
+    const set = kind === "ink" ? inkTiles : lineTiles;
+    const loaded = set.images[tile];
+    if (loaded) {
+      set.touches.set(tile, ++tileTouchSeq);
+      return loaded;
+    }
+    if (set.pending.has(tile)) return null;
+    const epoch = maskTileEpoch;
+    void loadMaskTile(kind, tile, sheet, bundleRevision).then(
+      () => {
+        if (epoch === maskTileEpoch) scheduleDraw();
+      },
+      () => {
+        // A transient network failure should not leave a permanent hole:
+        // retry on a later paint instead of hammering in a tight loop.
+        if (epoch === maskTileEpoch && !destroyed) {
+          window.setTimeout(() => {
+            if (epoch === maskTileEpoch) scheduleDraw();
+          }, 2000);
+        }
+      },
+    );
+    return null;
+  }
+
+  async function preloadInitialMaskTiles(
+    sheet: PreviewBundle["sheet"],
+    time: number,
+  ): Promise<void> {
+    if (sheet.strip_width <= 0 || sheet.strip_height <= 0) return;
+    const tileW = sheetTileWidth(sheet);
+    const tileCount = Math.max(1, Math.ceil(sheet.strip_width / tileW));
+    const x = scrollXAt(time, sheet.scroll_knots);
+    const centre = clamp(Math.floor(x / tileW), 0, tileCount - 1);
+    const indices = new Set<number>([centre]);
+    if (centre > 0) indices.add(centre - 1);
+    if (centre + 1 < tileCount) indices.add(centre + 1);
+    await Promise.all(
+      [...indices].flatMap((tile) => [
+        loadMaskTile("ink", tile, sheet, bundleRevision),
+        loadMaskTile("line", tile, sheet, bundleRevision),
+      ]),
+    );
+  }
+
+  function prepareHighlights(highlights: PreviewHighlight[]) {
+    highlightMasks = new Array(highlights.length);
+    highlightSprites = new Array(highlights.length);
+    highlightBounds = new Array(highlights.length);
+    spriteCache.clear();
+    for (let index = 0; index < highlights.length; index++) {
+      const highlight = highlights[index];
+      const pixels = highlight.pixels;
+      if (!pixels || pixels.length === 0) {
+        highlightBounds[index] = null;
+        highlightMasks[index] = null;
+        highlightSprites[index] = null;
         continue;
       }
       let minX = Infinity;
       let minY = Infinity;
       let maxX = -Infinity;
       let maxY = -Infinity;
-      for (const [x, y] of highlight.pixels) {
+      for (let at = 0; at < pixels.length; at++) {
+        const x = pixels[at][0];
+        const y = pixels[at][1];
         if (x < minX) minX = x;
         if (x > maxX) maxX = x;
         if (y < minY) minY = y;
         if (y > maxY) maxY = y;
       }
-      const width = maxX - minX + 1;
-      const height = maxY - minY + 1;
-      const membership = document.createElement("canvas");
-      membership.width = width;
-      membership.height = height;
-      const mctx = membership.getContext("2d");
-      if (!mctx) {
-        highlightMasks.push(null);
-        highlightSprites.push(null);
-        highlightBounds.push(null);
-        continue;
-      }
-      const maskImage = mctx.createImageData(width, height);
-      for (const [x, y] of highlight.pixels) {
-        const index = ((y - minY) * width + (x - minX)) * 4;
-        maskImage.data[index] = 255;
-        maskImage.data[index + 1] = 255;
-        maskImage.data[index + 2] = 255;
-        maskImage.data[index + 3] = 255;
-      }
-      mctx.putImageData(maskImage, 0, 0);
-
-      // The two masks are row-disjoint, so drawing both and clipping to
-      // exact membership gives the head's ink coverage.
-      const sprite = document.createElement("canvas");
-      sprite.width = width;
-      sprite.height = height;
-      const sctx = sprite.getContext("2d");
-      if (sctx) {
-        sctx.imageSmoothingEnabled = false;
-        sctx.drawImage(ink, minX, minY, width, height, 0, 0, width, height);
-        sctx.drawImage(line, minX, minY, width, height, 0, 0, width, height);
-        sctx.globalCompositeOperation = "destination-in";
-        sctx.drawImage(membership, 0, 0);
-        sctx.globalCompositeOperation = "source-over";
-      }
-      highlightMasks.push(membership);
-      highlightSprites.push(sctx ? sprite : null);
-      highlightBounds.push({ minX, minY, width, height });
+      highlightBounds[index] = {
+        minX,
+        minY,
+        width: maxX - minX + 1,
+        height: maxY - minY + 1,
+      };
     }
+  }
+
+  function ensureHighlightMask(index: number): HTMLCanvasElement | null {
+    const existing = highlightMasks[index];
+    if (existing !== undefined) return existing;
+    const bounds = highlightBounds[index];
+    const highlight = bundle?.sheet.highlights[index];
+    if (!bounds || !highlight || !highlight.pixels || highlight.pixels.length === 0) {
+      highlightMasks[index] = null;
+      return null;
+    }
+    const membership = document.createElement("canvas");
+    membership.width = bounds.width;
+    membership.height = bounds.height;
+    const mctx = membership.getContext("2d");
+    if (!mctx) {
+      highlightMasks[index] = null;
+      return null;
+    }
+    const maskImage = mctx.createImageData(bounds.width, bounds.height);
+    for (let at = 0; at < highlight.pixels.length; at++) {
+      const [x, y] = highlight.pixels[at];
+      const offset = ((y - bounds.minY) * bounds.width + (x - bounds.minX)) * 4;
+      maskImage.data[offset] = 255;
+      maskImage.data[offset + 1] = 255;
+      maskImage.data[offset + 2] = 255;
+      maskImage.data[offset + 3] = 255;
+    }
+    mctx.putImageData(maskImage, 0, 0);
+    highlightMasks[index] = membership;
+    return membership;
+  }
+
+  function ensureHighlightSprite(index: number): HTMLCanvasElement | null {
+    const existing = highlightSprites[index];
+    if (existing !== undefined) return existing;
+    const bounds = highlightBounds[index];
+    const current = bundle;
+    if (!bounds || !current) return null;
+    const highlight = current.sheet.highlights[index];
+    if (!highlight) {
+      highlightSprites[index] = null;
+      return null;
+    }
+    const sheet = current.sheet;
+    const tileW = sheetTileWidth(sheet);
+    const firstTile = Math.floor(bounds.minX / tileW);
+    const lastTile = Math.floor((bounds.minX + bounds.width - 1) / tileW);
+    // Wait for the tile(s) under this head; ensureMaskTile requests them so
+    // the sheet repaints as soon as they arrive.
+    for (let tile = firstTile; tile <= lastTile; tile++) {
+      if (!ensureMaskTile("ink", tile, sheet) || !ensureMaskTile("line", tile, sheet)) {
+        return null;
+      }
+    }
+    const membership = ensureHighlightMask(index);
+    if (!membership) {
+      highlightSprites[index] = null;
+      return null;
+    }
+    // The two masks are row-disjoint, so drawing both crops and clipping
+    // to exact membership gives the head's printed ink coverage.
+    const sprite = document.createElement("canvas");
+    sprite.width = bounds.width;
+    sprite.height = bounds.height;
+    const sctx = sprite.getContext("2d");
+    if (!sctx) {
+      highlightSprites[index] = null;
+      return null;
+    }
+    sctx.imageSmoothingEnabled = false;
+    for (let tile = firstTile; tile <= lastTile; tile++) {
+      const ink = inkTiles.images[tile];
+      const line = lineTiles.images[tile];
+      if (!ink || !line) return null;
+      const tileStart = tile * tileW;
+      const tileEnd = Math.min(sheet.strip_width, tileStart + tileW);
+      const gx0 = Math.max(bounds.minX, tileStart);
+      const gx1 = Math.min(bounds.minX + bounds.width, tileEnd);
+      if (gx1 <= gx0) continue;
+      const dx = gx0 - bounds.minX;
+      const w = gx1 - gx0;
+      sctx.drawImage(ink, gx0 - tileStart, bounds.minY, w, bounds.height, dx, 0, w, bounds.height);
+      sctx.drawImage(line, gx0 - tileStart, bounds.minY, w, bounds.height, dx, 0, w, bounds.height);
+    }
+    sctx.globalCompositeOperation = "destination-in";
+    sctx.drawImage(membership, 0, 0);
+    sctx.globalCompositeOperation = "source-over";
+    highlightSprites[index] = sprite;
+    return sprite;
   }
 
   function coloredHighlightSprite(index: number, color: string): HTMLCanvasElement | null {
     const key = `${index}|${color}`;
     const cached = spriteCache.get(key);
     if (cached) return cached;
-    const raw = highlightSprites[index];
+    const raw = ensureHighlightSprite(index);
     if (!raw) return null;
     const canvas = document.createElement("canvas");
     canvas.width = raw.width;
@@ -1654,12 +1845,7 @@
     bundleLoading = false;
     editorError = "";
     exportNote = "";
-    inkImage = null;
-    lineImage = null;
-    highlightMasks = [];
-    highlightSprites = [];
-    highlightBounds = [];
-    spriteCache.clear();
+    resetSheetMaskCaches();
     pauseVideo();
     resetTime();
     mediaDuration = 0;
@@ -1702,14 +1888,13 @@
       // colliding with a year-long immutable one.
       bundleRevision = (await previewVersion(project, scoreId, recordingId, force)) ?? "";
       if (seq !== loadSeq) return;
-      const [ink, line] = await Promise.all([
-        loadImage(withCacheBust(result.sheet.ink_mask_url, bundleRevision)),
-        loadImage(withCacheBust(result.sheet.line_mask_url, bundleRevision)),
-      ]);
+      prepareHighlights(result.sheet.highlights);
+      const initialTime =
+        pendingPlaybackRestore && pendingPlaybackRestore.time > 0.05
+          ? pendingPlaybackRestore.time
+          : Math.max(0, result.music_start || 0);
+      await preloadInitialMaskTiles(result.sheet, initialTime);
       if (seq !== loadSeq) return;
-      buildHighlightMasks(result.sheet.highlights, ink, line);
-      inkImage = ink;
-      lineImage = line;
       bundle = result;
       bundleLoading = false;
       maybeRestorePlayback();
@@ -2012,6 +2197,7 @@
     persistPlayback(true);
     destroyed = true;
     loadSeq++;
+    resetSheetMaskCaches();
     stopProgressPoll();
     if (drawRaf !== null) cancelAnimationFrame(drawRaf);
     if (playRaf !== null) cancelAnimationFrame(playRaf);
@@ -2430,6 +2616,14 @@
       tintCanvas.width = width;
       tintCanvas.height = height;
     }
+    if (!stripCanvas) {
+      stripCanvas = document.createElement("canvas");
+      stripCtx = stripCanvas.getContext("2d");
+    }
+    if (stripCanvas.width !== width || stripCanvas.height !== height) {
+      stripCanvas.width = width;
+      stripCanvas.height = height;
+    }
   }
 
   function scrollXAt(t: number, knots: [number, number][]): number {
@@ -2634,12 +2828,7 @@
     ctx.clip();
     if (inMusic && phase.overlayAlpha > 0) {
       if (style === "sheet") {
-        if (!inkImage || !lineImage) {
-          ctx.restore();
-          publishTimeoutBox(null);
-          return;
-        }
-        drawSheet(ctx, width, height, now, current.sheet, inkImage, lineImage, view);
+        drawSheet(ctx, width, height, now, current.sheet, view);
       } else {
         ctx.translate(view.x, view.y);
         drawFalling(ctx, view.width, view.height, now, current);
@@ -2692,8 +2881,6 @@
     height: number,
     now: number,
     sheet: PreviewBundle["sheet"],
-    ink: HTMLImageElement,
-    line: HTMLImageElement,
     view: ViewRect = { x: 0, y: 0, width, height },
   ) {
     const region = effectiveBand();
@@ -2717,9 +2904,10 @@
     const stripH = sheet.strip_height;
     if (stripW <= 0 || stripH <= 0) return;
     ensureBandCanvases(bw, bh);
-    if (!bandCanvas || !bandCtx || !tintCanvas || !tintCtx) return;
+    if (!bandCanvas || !bandCtx || !tintCanvas || !tintCtx || !stripCanvas || !stripCtx) return;
     const bctx = bandCtx;
     const tctx = tintCtx;
+    const sctx = stripCtx;
     bctx.setTransform(1, 0, 0, 1, 0, 0);
     bctx.globalAlpha = 1;
     bctx.globalCompositeOperation = "source-over";
@@ -2774,7 +2962,8 @@
       const highlight = highlights[index];
       if (highlight.audio_start <= now && now < highlight.audio_end) {
         const bounds = highlightBounds[index];
-        if (!bounds || !highlightMasks[index]) continue;
+        if (!bounds) continue;
+        if (!ensureHighlightMask(index)) continue;
         const dx = (bounds.minX - scrollLeft) * scale;
         const dy = bounds.minY * scale;
         const dw = bounds.width * scale;
@@ -2813,15 +3002,42 @@
       }
     }
 
-    const drawMask = (image: HTMLImageElement, color: string) => {
+    const tileW = sheetTileWidth(sheet);
+    const tileCount = Math.max(1, Math.ceil(stripW / tileW));
+    const drawMask = (kind: "ink" | "line", color: string) => {
       if (srcX1 <= srcX0) return;
-      const dx = (srcX0 - scrollLeft) * scale;
-      const dw = (srcX1 - srcX0) * scale;
-      const source = stripMipLevel(image, maskLevel);
-      const sourceW = sourceWidth(source);
-      const sourceH = sourceHeight(source);
-      const sx = (srcX0 * sourceW) / stripW;
-      const sw = ((srcX1 - srcX0) * sourceW) / stripW;
+      // Stitch only the tiles intersecting the visible strip window into
+      // the scaled mask canvas; missing tiles load asynchronously and
+      // repaint when ready.
+      sctx.setTransform(1, 0, 0, 1, 0, 0);
+      sctx.globalAlpha = 1;
+      sctx.globalCompositeOperation = "source-over";
+      sctx.clearRect(0, 0, bw, bh);
+      sctx.imageSmoothingEnabled = true;
+      sctx.imageSmoothingQuality = "high";
+      const firstTile = Math.max(0, Math.floor(srcX0 / tileW));
+      const lastTile = Math.min(tileCount - 1, Math.floor((srcX1 - 1) / tileW));
+      let painted = false;
+      for (let tile = firstTile; tile <= lastTile; tile++) {
+        const tileStart = tile * tileW;
+        const tileEnd = Math.min(stripW, tileStart + tileW);
+        const gx0 = Math.max(srcX0, tileStart);
+        const gx1 = Math.min(srcX1, tileEnd);
+        if (gx1 <= gx0) continue;
+        const image = ensureMaskTile(kind, tile, sheet);
+        if (!image) continue;
+        const source = stripMipLevel(image, maskLevel);
+        const sourceW = sourceWidth(source);
+        const sourceH = sourceHeight(source);
+        const fullW = Math.max(1, tileEnd - tileStart);
+        const sx = ((gx0 - tileStart) * sourceW) / fullW;
+        const sw = ((gx1 - gx0) * sourceW) / fullW;
+        const dx = (gx0 - scrollLeft) * scale;
+        const dw = (gx1 - gx0) * scale;
+        sctx.drawImage(source, sx, 0, sw, sourceH, dx, 0, dw, bh);
+        painted = true;
+      }
+      if (!painted) return;
       tctx.setTransform(1, 0, 0, 1, 0, 0);
       tctx.globalAlpha = 1;
       tctx.globalCompositeOperation = "source-over";
@@ -2831,7 +3047,7 @@
       tctx.globalCompositeOperation = "destination-in";
       tctx.imageSmoothingEnabled = true;
       tctx.imageSmoothingQuality = "high";
-      tctx.drawImage(source, sx, 0, sw, sourceH, dx, 0, dw, bh);
+      tctx.drawImage(stripCanvas as HTMLCanvasElement, 0, 0);
       if (active.length > 0) {
         // Sounding heads take their track color outright: clear the
         // ordinary ink underneath before painting the tinted coverage.
@@ -2846,8 +3062,8 @@
       tctx.globalCompositeOperation = "source-over";
       bctx.drawImage(tintCanvas as HTMLCanvasElement, 0, 0);
     };
-    drawMask(ink, theme.ink_color);
-    drawMask(line, lineOverride ? lineColor : theme.ink_color);
+    drawMask("ink", theme.ink_color);
+    drawMask("line", lineOverride ? lineColor : theme.ink_color);
 
     // Sounding heads: earliest highlight wins when two claim one pixel.
     bctx.imageSmoothingEnabled = true;

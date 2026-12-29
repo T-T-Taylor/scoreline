@@ -4,7 +4,9 @@
 //! The server does the expensive shared work once per (score, recording)
 //! pair — OMR (already cached by content), chroma extraction, DTW
 //! alignment, and sheet-strip layout — and stores a JSON bundle plus two
-//! theme-neutral alpha masks ("ink" and "staff lines"). The browser then
+//! theme-neutral alpha masks ("ink" and "staff lines"), cut into horizontal
+//! tiles so a full-book strip hundreds of thousands of pixels wide never
+//! has to be decoded as one giant browser image. The browser then
 //! recolors, scrolls, highlights, and composites against the `<video>`
 //! clock at 60 fps, and the final export applies the same settings on
 //! the server.
@@ -35,7 +37,13 @@ use scoreline_sheet::{SheetLayer, StripOptions, DEFAULT_BAND, PLAYHEAD_FRACTION}
 /// Bundle schema revision: bumped whenever the bundle's fields change
 /// meaning (new QA fields, geometry semantics) so cached bundles from
 /// an older build are rebuilt instead of served.
-pub const BUNDLE_VERSION: u32 = 60;
+pub const BUNDLE_VERSION: u32 = 61;
+
+/// Width in strip pixels of each preview mask tile PNG. Long full-book
+/// strips can be 300k+ pixels wide; slicing them into 4096 px tiles keeps
+/// every browser image inside GPU texture limits and lets the editor fetch
+/// only the tiles around the playhead.
+pub const MASK_TILE_WIDTH: u32 = 4096;
 
 /// One aligned note in audio time — everything the falling-notes layout
 /// needs and the sheet view's timing checks use.
@@ -73,9 +81,15 @@ pub struct PreviewHighlight {
 pub struct SheetPreview {
     pub strip_width: u32,
     pub strip_height: u32,
-    /// Alpha mask PNG of all non-staff-line ink (`alpha = ink coverage`).
+    /// Width in strip pixels of each mask tile PNG. `ink_mask_url` and
+    /// `line_mask_url` are the base URLs; append `tile=<n>` for the
+    /// horizontal slice `[n * mask_tile_width, (n + 1) * mask_tile_width)`.
+    pub mask_tile_width: u32,
+    /// Base URL for the alpha-mask PNG tiles of all non-staff-line ink
+    /// (`alpha = ink coverage`).
     pub ink_mask_url: String,
-    /// Alpha mask PNG of staff-line rows (`alpha = ink coverage`).
+    /// Base URL for the alpha-mask PNG tiles of staff-line rows
+    /// (`alpha = ink coverage`).
     pub line_mask_url: String,
     /// Audio time → strip x knots for the scroll map (`[time, x]`).
     pub scroll_knots: Vec<[f64; 2]>,
@@ -143,10 +157,10 @@ pub struct PreviewBundle {
 /// Everything one bundle build produced.
 pub struct BuiltPreview {
     pub bundle: PreviewBundle,
-    /// PNG alpha mask for non-line ink.
-    pub ink_png: Vec<u8>,
-    /// PNG alpha mask for staff-line rows.
-    pub line_png: Vec<u8>,
+    /// PNG alpha-mask tiles for non-line ink, left to right.
+    pub ink_tiles: Vec<Vec<u8>>,
+    /// PNG alpha-mask tiles for staff-line rows, left to right.
+    pub line_tiles: Vec<Vec<u8>>,
 }
 
 /// Which stage of a bundle build is running — the UI renders one line
@@ -500,7 +514,7 @@ pub fn build_preview_bundle(
         .context("building the sheet layer")?;
 
     let sheet = layer.strip();
-    let (ink_png, line_png) = build_masks(sheet)?;
+    let (ink_tiles, line_tiles) = build_masks(sheet)?;
 
     let mut scroll_knots: Vec<[f64; 2]> = layer
         .scroll_knots()
@@ -552,6 +566,7 @@ pub fn build_preview_bundle(
         sheet: SheetPreview {
             strip_width: sheet.width,
             strip_height: sheet.height,
+            mask_tile_width: MASK_TILE_WIDTH,
             ink_mask_url,
             line_mask_url,
             scroll_knots,
@@ -732,19 +747,20 @@ pub fn build_preview_bundle(
     }
     Ok(BuiltPreview {
         bundle,
-        ink_png,
-        line_png,
+        ink_tiles,
+        line_tiles,
     })
 }
 
 /// Splits the strip's ink coverage into two alpha masks: staff-line rows
 /// (same ±1 px row band as `SheetLayer`) and everything else. Both keep
 /// the antialiased coverage as alpha so the browser can tint them with
-/// theme colors.
-fn build_masks(sheet: &scoreline_sheet::SheetStrip) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
-    let width = sheet.width;
-    let height = sheet.height;
-    let mut line_rows = vec![false; height as usize];
+/// theme colors. The masks are emitted as horizontal tiles so a full-book
+/// strip never becomes one multi-hundred-megapixel PNG.
+fn build_masks(
+    sheet: &scoreline_sheet::SheetStrip,
+) -> anyhow::Result<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+    let mut line_rows = vec![false; sheet.height as usize];
     for rows in &sheet.staff_rows {
         for &row in rows {
             let centre = row.round() as i64;
@@ -756,33 +772,68 @@ fn build_masks(sheet: &scoreline_sheet::SheetStrip) -> anyhow::Result<(Vec<u8>, 
             }
         }
     }
+    build_mask_tiles(
+        &sheet.rgba,
+        sheet.width,
+        sheet.height,
+        &line_rows,
+        MASK_TILE_WIDTH,
+    )
+}
 
-    let pixel_count = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| anyhow!("strip dimensions overflow"))?;
-    let mut ink = vec![0u8; pixel_count * 4];
-    let mut lines = vec![0u8; pixel_count * 4];
-    for (y, is_line) in line_rows.iter().copied().enumerate() {
-        for x in 0..width as usize {
-            let source = (y * width as usize + x) * 4;
-            let coverage = 1.0
-                - f32::from(
-                    sheet.rgba[source]
-                        .min(sheet.rgba[source + 1])
-                        .min(sheet.rgba[source + 2]),
-                ) / 255.0;
-            let alpha = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
-            if alpha == 0 {
-                continue;
-            }
-            let target = if is_line { &mut lines } else { &mut ink };
-            target[source + 3] = alpha;
-        }
+fn build_mask_tiles(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    line_rows: &[bool],
+    tile_width: u32,
+) -> anyhow::Result<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+    if width == 0 || height == 0 {
+        bail!("sheet strip is empty ({width}x{height})");
     }
-    Ok((
-        encode_mask_png(width, height, ink)?,
-        encode_mask_png(width, height, lines)?,
-    ))
+    let tile_width = tile_width.max(1);
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| anyhow!("strip dimensions overflow"))?;
+    if rgba.len() != expected {
+        bail!(
+            "strip buffer has {} bytes, expected {expected} for {width}x{height}",
+            rgba.len()
+        );
+    }
+    let mut ink_tiles = Vec::new();
+    let mut line_tiles = Vec::new();
+    let mut x0 = 0u32;
+    while x0 < width {
+        let x1 = (x0 + tile_width).min(width);
+        let tile_w = x1 - x0;
+        let tile_pixels = (tile_w as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| anyhow!("strip tile dimensions overflow"))?;
+        let mut ink = vec![0u8; tile_pixels * 4];
+        let mut lines = vec![0u8; tile_pixels * 4];
+        for y in 0..height as usize {
+            let is_line = line_rows.get(y).copied().unwrap_or(false);
+            let row_base = y * width as usize;
+            for x in x0..x1 {
+                let source = (row_base + x as usize) * 4;
+                let coverage = 1.0
+                    - f32::from(rgba[source].min(rgba[source + 1]).min(rgba[source + 2])) / 255.0;
+                let alpha = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
+                if alpha == 0 {
+                    continue;
+                }
+                let local = ((x - x0) as usize + y * tile_w as usize) * 4;
+                let target = if is_line { &mut lines } else { &mut ink };
+                target[local + 3] = alpha;
+            }
+        }
+        ink_tiles.push(encode_mask_png(tile_w, height, ink)?);
+        line_tiles.push(encode_mask_png(tile_w, height, lines)?);
+        x0 = x1;
+    }
+    Ok((ink_tiles, line_tiles))
 }
 
 /// Encodes an RGBA buffer (black RGB, coverage in alpha) as a PNG.
@@ -838,5 +889,54 @@ mod tests {
             preview_cache_key("s2", "assets/a.pdf", 10, "r1", "assets/b.mp4", 20)
         );
         assert_eq!(key.len(), 16);
+    }
+
+    #[test]
+    fn mask_tiles_split_strip_without_losing_pixels() {
+        // 10x3 strip, 4 px tiles => widths 4, 4, 2. Row 1 is a staff-line
+        // row; other rows are ink. x=2 on row 1 is a staff line; x=3 on
+        // row 0 is ink; x=9 on row 2 is ink in the short last tile.
+        let width = 10u32;
+        let height = 3u32;
+        let mut rgba = vec![255u8; (width * height * 4) as usize];
+        let mut black = |x: u32, y: u32| {
+            let at = ((y * width + x) * 4) as usize;
+            rgba[at] = 0;
+            rgba[at + 1] = 0;
+            rgba[at + 2] = 0;
+        };
+        black(3, 0);
+        black(2, 1);
+        black(9, 2);
+        let line_rows = [false, true, false];
+        let (ink, line) = build_mask_tiles(&rgba, width, height, &line_rows, 4).expect("tiles");
+        assert_eq!(ink.len(), 3);
+        assert_eq!(line.len(), 3);
+        let decode =
+            |bytes: &[u8]| -> RgbaImage { image::load_from_memory(bytes).expect("png").to_rgba8() };
+        let ink0 = decode(&ink[0]);
+        let ink1 = decode(&ink[1]);
+        let ink2 = decode(&ink[2]);
+        let line0 = decode(&line[0]);
+        let line1 = decode(&line[1]);
+        let line2 = decode(&line[2]);
+        assert_eq!(ink0.dimensions(), (4, 3));
+        assert_eq!(ink1.dimensions(), (4, 3));
+        assert_eq!(ink2.dimensions(), (2, 3));
+        // Ink pixel x=3 at row 0 lands in tile 0 at local x=3; it is not
+        // in the line mask.
+        assert_eq!(ink0.get_pixel(3, 0)[3], 255);
+        assert_eq!(line0.get_pixel(3, 0)[3], 0);
+        // Staff-line pixel x=2 at row 1 lands in tile 0 local x=2.
+        assert_eq!(line0.get_pixel(2, 1)[3], 255);
+        assert_eq!(ink0.get_pixel(2, 1)[3], 0);
+        // Last tile (x 8..10) at local x=1 row 2.
+        assert_eq!(ink2.get_pixel(1, 2)[3], 255);
+        assert_eq!(ink2.get_pixel(0, 0)[3], 0);
+        // Nothing on row 2 in tile 1 or on line mask tile 1/2 but the
+        // line pixel is only in tile 0.
+        assert_eq!(line1.get_pixel(0, 0)[3], 0);
+        assert_eq!(line2.get_pixel(1, 2)[3], 0);
+        assert_eq!(ink1.get_pixel(0, 0)[3], 0);
     }
 }
