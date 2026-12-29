@@ -488,16 +488,17 @@ path assumptions).
   Four variants (`RenderConfig.falling_style`: `classic`, `neon`,
   `minimal`, `rousseau`) restyle the keybed, notes and guides, and
   `Theme.show_line` toggles the strike line (and the sheet playhead)
-  independently. `rousseau` is a monochrome concert overlay modeled on
-  Rousseau's piano visualizations, with the recording (or chosen background
-  layer) left visible on a transparent stage and in the footer below the
-  keys: a tall glossy keybed, frosted pill-shaped bars, and a white-hot
-  bloom with curling smoke and drifting sparks where notes meet the keys.
-  It derives its own taller keybed geometry from the frame (roughly seven
-  times taller than a white key is wide, within size bounds) and, under
-  the default `glow` effect, lights notes with that built-in white-hot
-  look; `fire`, `sparkle` and `rainbow` recolor the glow, while track and
-  hand colors stay monochrome by design.
+  independently. `rousseau` is a concert overlay modeled on Rousseau's
+  piano visualizations, with the recording (or chosen background layer)
+  left visible on a transparent stage and in the footer below the keys:
+  a tall glossy keybed, rounded falling bars, and a colored bloom with
+  curling smoke and drifting sparks where notes meet the keys. It derives
+  its own taller keybed geometry from the frame (roughly seven times
+  taller than a white key is wide, within size bounds). Under the default
+  `glow` effect its bars, pressed keys, bloom, smoke and sparks use the
+  selected track colors — or the right/left hand colors when
+  `falling_hand_colors` is on — with white-hot cores; `fire`, `sparkle`
+  and `rainbow` recolor the glow.
   Falling notes can optionally color by hand instead of by source track:
   with `Theme.falling_hand_colors` on, notes and lit keys use
   `right_hand_color` for staff 1 / track 0 (the upper staff) and

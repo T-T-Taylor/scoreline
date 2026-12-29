@@ -989,17 +989,18 @@ fn rousseau_rounded(
 }
 
 /// Rousseau-style falling notes: a transparent concert overlay with a dim
-/// console of glossy ivory keys, frosted pill-shaped bars, and a white-hot
-/// bloom with curling sparks where notes meet the keybed. The recording
-/// (or chosen background layer) stays visible behind the notes and in the
-/// footer below the keybed.
+/// console of glossy keys, rounded pill-shaped bars, and a bloom with
+/// curling sparks where notes meet the keybed. The recording (or chosen
+/// background layer) stays visible behind the notes and in the footer
+/// below the keybed.
 ///
 /// Notes keep the standard strike-line timing and geometry, but rest a
 /// small gap above the keybed's thin strike line; the bloom bridges that
-/// gap while a note sounds. `Theme.highlight_effect` defaults to the
-/// built-in white-hot look and can still swap the glow to fire, sparkle or
-/// rainbow. Track/hand colors are intentionally ignored here: this style
-/// is the monochrome Rousseau look.
+/// gap while a note sounds. Bars, pressed keys and the bloom use the
+/// selected track colors — or the right/left hand colors when
+/// `Theme.falling_hand_colors` is on — with white-hot cores under the
+/// default `glow` effect; `fire`, `sparkle` and `rainbow` still recolor
+/// the glow.
 fn rousseau_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
     let region = ctx.region();
     if region.width <= 0.0 || region.height <= 0.0 {
@@ -1009,7 +1010,6 @@ fn rousseau_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
     let opacity = ctx.config.opacity.clamp(0.0, 1.0);
     let bar_alpha = (opacity * 1.22).clamp(0.0, 1.0);
     let theme = &ctx.config.theme;
-    let effect = theme.highlight_effect;
     let now = ctx.now;
 
     // Rousseau's piano is a tall console with a clear footer below the
@@ -1040,14 +1040,9 @@ fn rousseau_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
     let note_floor = (key_top - frame_h - note_gap).max(region.y + 1.0);
     let note_w = white_w * 0.64;
 
-    // Fixed monochrome palette: cool lavender frost on black.
-    const LAVENDER: Color = Color::rgb(0.90, 0.91, 1.0);
+    // Fixed unlit keybed; note bars, lit keys and glow follow the selected
+    // track or right/left hand colors.
     const KEY_BASE: Color = Color::rgb(0.455, 0.445, 0.505);
-    const KEY_LIT: Color = Color::rgb(0.93, 0.95, 1.0);
-    const GLOW_COOL: Color = Color::rgb(0.86, 0.89, 1.0);
-    const BLOOM_COOL: Color = Color::rgb(0.95, 0.97, 1.0);
-    const SPARK_COOL: Color = Color::rgb(0.97, 0.98, 1.0);
-    const HALO_VIOLET: Color = Color::rgb(0.36, 0.40, 1.0);
 
     let mut quads: Vec<NoteQuad> =
         Vec::with_capacity(820 + ctx.timeline.notes.len() * 2);
@@ -1168,21 +1163,15 @@ fn rousseau_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
             );
         }
 
-        // Lit keys: violet halo underneath, then a cool luminous cap with
-        // a white-hot crown at the top.
+        // Lit keys: colored halo underneath, then a luminous cap in the
+        // selected track/hand color with a bright crown at the top.
         let mut lit_keys: Vec<(u8, KeyBox, Color)> = Vec::new();
         for pitch in MIN_PITCH..=MAX_PITCH {
             let Some(note) = lit[usize::from(pitch - MIN_PITCH)] else {
                 continue;
             };
             let key = key_box(pitch, key_region, key_top, white_w);
-            let seed =
-                effect_seed(f64::from(pitch), f64::from(note.track) * 13.0 + 5.0);
-            let color = if effect == HighlightEffect::Glow {
-                KEY_LIT
-            } else {
-                highlight_tint(effect, KEY_LIT, theme.active_color, now, seed, false)
-            };
+            let color = key_effect_color(theme, note.track, pitch, now);
             let pad = white_w * 0.20;
             rousseau_rounded(
                 &mut quads,
@@ -1191,10 +1180,7 @@ fn rousseau_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                 key_top - pad * 0.35,
                 key.width + pad * 2.0,
                 key.height + pad * 0.35,
-                Color {
-                    a: 0.38,
-                    ..if effect == HighlightEffect::Glow { HALO_VIOLET } else { color }
-                },
+                Color { a: 0.38, ..color },
                 QuadKind::KeyLit,
                 0.12,
                 0.45,
@@ -1219,10 +1205,7 @@ fn rousseau_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                 key_top + 0.3,
                 w,
                 (key.height - 0.6).max(0.0),
-                Color {
-                    a: 0.97,
-                    ..if effect == HighlightEffect::Glow { KEY_LIT } else { *color }
-                },
+                Color { a: 0.97, ..*color },
                 QuadKind::KeyLit,
                 if white { 0.05 } else { 0.12 },
                 0.025,
@@ -1236,11 +1219,7 @@ fn rousseau_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                 key_top + kb_h * 0.05,
                 key.width.max(white_w) * 1.9,
                 kb_h * 0.40,
-                if effect == HighlightEffect::Glow {
-                    Color::rgb(0.94, 0.96, 1.0)
-                } else {
-                    color.lerp(Color::WHITE, 0.35)
-                },
+                color.lerp(Color::WHITE, 0.45),
                 0.95,
                 QuadKind::KeyLit,
             );
@@ -1276,6 +1255,7 @@ fn rousseau_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
         let bar_h = bottom - top;
         let cx = x + note_w * 0.5;
         let seed = note_effect_seed(note);
+        let base = theme.falling_color(note.track);
         if !(note.audio_start <= now && now < note.audio_end) {
             rousseau_glow(
                 &mut quads,
@@ -1284,7 +1264,7 @@ fn rousseau_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                 top + bar_h * 0.5,
                 note_w * 2.1,
                 bar_h + note_w * 1.4,
-                Color::new(0.68, 0.71, 0.90, 1.0),
+                base,
                 opacity * 0.07,
                 QuadKind::NoteGlow,
             );
@@ -1295,7 +1275,7 @@ fn rousseau_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                 top,
                 note_w,
                 bar_h,
-                Color { a: bar_alpha, ..LAVENDER },
+                Color { a: bar_alpha, ..base },
                 QuadKind::NoteBody,
                 0.30,
                 0.02,
@@ -1304,21 +1284,8 @@ fn rousseau_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
             continue;
         }
 
-        let (body_base, glow_color) = match effect {
-            HighlightEffect::Glow => (Color::WHITE, GLOW_COOL),
-            HighlightEffect::Fire => (
-                highlight_tint(effect, LAVENDER, theme.active_color, now, seed, false),
-                FIRE_FLAME.lerp(FIRE_GOLD, 0.35 * flicker(now, seed + 1.3)),
-            ),
-            HighlightEffect::Sparkle => (
-                highlight_tint(effect, LAVENDER, theme.active_color, now, seed, false),
-                LAVENDER.lerp(theme.active_color, 0.35).lerp(SPARKLE_WARM, 0.5),
-            ),
-            HighlightEffect::Rainbow => (
-                highlight_tint(effect, LAVENDER, theme.active_color, now, seed, false),
-                rainbow_color(now + 0.12, seed),
-            ),
-        };
+        let body_base = note_effect_color(theme, base, note, now);
+        let glow_color = note_effect_glow(theme, note, now);
         rousseau_rounded(
             &mut quads,
             region,
@@ -1356,20 +1323,13 @@ fn rousseau_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
         }
         let glow_color = item.glow_color;
         let hot = Color::WHITE;
-        let bloom_color = if effect == HighlightEffect::Glow {
-            BLOOM_COOL
-        } else {
-            glow_color
-        };
-        let spark_color = if effect == HighlightEffect::Glow {
-            SPARK_COOL
-        } else {
-            GLOW_COOL
-        };
+        let bloom_color = glow_color.lerp(Color::WHITE, 0.28);
+        let spark_color = glow_color.lerp(Color::WHITE, 0.60);
+        let wisp_color = glow_color.lerp(Color::WHITE, 0.20);
 
         // Wide bloom around the contact point, stacked white-hot cores up
         // the lower bar, and a bright spot right where the bar dissolves.
-        // First a broad cool haze so the sparks sit in smoke-like bloom.
+        // First a broad colored haze so the sparks sit in smoke-like bloom.
         rousseau_glow(
             &mut quads,
             region,
@@ -1377,7 +1337,7 @@ fn rousseau_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
             note_floor - nw * 0.9,
             nw * 11.5,
             nw * 8.6,
-            Color::new(0.60, 0.63, 0.80, 1.0),
+            glow_color,
             glow_alpha * 0.32,
             QuadKind::NoteGlow,
         );
@@ -1486,7 +1446,7 @@ fn rousseau_quads(ctx: &StyleContext) -> Vec<NoteQuad> {
                 note_floor - nw * 0.5 - rise,
                 w,
                 h,
-                Color::new(0.62, 0.65, 0.80, 1.0),
+                wisp_color,
                 glow_alpha * 0.13 * env,
                 QuadKind::NoteGlow,
             );
@@ -2107,36 +2067,53 @@ mod tests {
         let key_bottom = key_top + kb_h;
         assert!(key_bottom < CANVAS.1 - 10.0, "clear footer below the keys");
 
-        // Notes rest just above the keybed and use frosted rounded bars.
+        // Notes rest just above the keybed as rounded bars in the selected
+        // track color, blended toward the active color while sounding.
+        let mint = config.theme.track_color(0);
+        let sounding_tint = mint.lerp(config.theme.active_color, ACTIVE_GLOW);
         let bodies = notes(&quads);
         assert_eq!(bodies.len(), 2);
         for body in &bodies {
             assert_eq!(body.look.shape, QuadShape::Rounded);
             assert!((body.look.corner - 0.30).abs() < 1e-4);
-            assert!(body.look.gradient > 0.3, "bar frosts from gray to light");
+            assert!(body.look.gradient > 0.3, "bar frosts from dark to light");
             assert!(bottom(body) <= key_top - 2.0, "note stops above the strike line");
-            assert!(body.color.r > 0.95, "Glow uses the built-in white-hot body");
+            assert!((body.color.r - sounding_tint.r).abs() < 1e-4, "track color r: {body:?}");
+            assert!((body.color.g - sounding_tint.g).abs() < 1e-4, "track color g: {body:?}");
+            assert!((body.color.b - sounding_tint.b).abs() < 1e-4, "track color b: {body:?}");
             assert!((body.color.a - 0.854).abs() < 1e-3, "0.7 opacity × 1.22 bar boost");
         }
 
         // Pressed keys stay inside the keybed (never spill into the footer)
-        // and get violet/white-hot overlay treatment.
+        // and light up in the selected color with a bright crown.
         let lit_round: Vec<&NoteQuad> = quads
             .iter()
             .filter(|q| q.kind == QuadKind::KeyLit && q.look.shape == QuadShape::Rounded)
             .collect();
-        assert!(lit_round.iter().any(|q| q.color.a > 0.9), "lit key caps drawn");
-        for cap in lit_round.iter().filter(|q| q.color.a > 0.9) {
+        let caps: Vec<&&NoteQuad> = lit_round.iter().filter(|q| q.color.a > 0.9).collect();
+        assert_eq!(caps.len(), 2, "lit key caps drawn");
+        for cap in &caps {
             assert!(bottom(cap) <= key_bottom + 0.02, "lit cap inside keybed: {cap:?}");
+            assert!((cap.color.r - mint.r).abs() < 1e-4, "lit key uses track color: {cap:?}");
+            assert!((cap.color.g - mint.g).abs() < 1e-4, "lit key uses track color: {cap:?}");
+            assert!((cap.color.b - mint.b).abs() < 1e-4, "lit key uses track color: {cap:?}");
         }
         let glows: Vec<&NoteQuad> = keys(&quads, QuadKind::NoteGlow);
-        assert!(glows.len() >= 12, "bloom cores for both sounding notes");
+        assert!(glows.len() >= 12, "bloom layers for both sounding notes");
         assert!(
             glows.iter().any(|q| q.look.shape == QuadShape::Glow
                 && q.color.r > 0.98
                 && q.color.g > 0.98
                 && q.color.a > 0.5),
-            "white-hot bloom present"
+            "white-hot bloom cores present"
+        );
+        assert!(
+            glows.iter().any(|q| q.look.shape == QuadShape::Glow
+                && (q.color.r - mint.r).abs() < 1e-4
+                && (q.color.g - mint.g).abs() < 1e-4
+                && (q.color.b - mint.b).abs() < 1e-4
+                && q.color.a > 0.2),
+            "bloom haze carries the selected track color"
         );
         let sparks = keys(&quads, QuadKind::Spark);
         assert!(sparks.len() > 100, "drifting sparks: {}", sparks.len());
@@ -2150,13 +2127,15 @@ mod tests {
         let later = falling_quads(&ctx(&timeline, &config, 1.26));
         assert_ne!(quads, later, "sparks and bloom animate");
 
-        // Future notes stay frosted lavender and carry no bloom or sparks.
+        // Future notes fall in the selected track color and carry no bloom
+        // or sparks yet.
         let future = falling_quads(&ctx(&timeline, &config, 0.5));
         let future_bodies = notes(&future);
         assert_eq!(future_bodies.len(), 2);
         for body in &future_bodies {
-            assert!((body.color.r - 0.90).abs() < 1e-3);
-            assert!(body.color.b > 0.95);
+            assert!((body.color.r - mint.r).abs() < 1e-4, "future bar r: {body:?}");
+            assert!((body.color.g - mint.g).abs() < 1e-4, "future bar g: {body:?}");
+            assert!((body.color.b - mint.b).abs() < 1e-4, "future bar b: {body:?}");
         }
         assert!(future.iter().all(|q| q.kind != QuadKind::Spark && q.kind != QuadKind::KeyLit));
 
@@ -2192,6 +2171,94 @@ mod tests {
         };
         let rainbow_quads = falling_quads(&ctx(&timeline, &rainbow, 1.2));
         assert_ne!(notes(&rainbow_quads)[0].color, quads_body_color(&quads));
+    }
+
+    #[test]
+    fn rousseau_style_follows_track_and_hand_colors() {
+        let timeline = timeline(vec![
+            aligned_note(60, 1.0, 1.5, 0),
+            aligned_note(48, 1.0, 1.5, 1),
+        ]);
+        let red = Color::rgb(0.95, 0.25, 0.15);
+        let blue = Color::rgb(0.15, 0.35, 0.95);
+        let green = Color::rgb(0.10, 0.85, 0.35);
+        let purple = Color::rgb(0.65, 0.20, 0.90);
+        let close = |a: Color, b: Color| {
+            (a.r - b.r).abs() < 1e-4
+                && (a.g - b.g).abs() < 1e-4
+                && (a.b - b.b).abs() < 1e-4
+        };
+        let config = RenderConfig {
+            falling_style: FallingStyle::Rousseau,
+            theme: scoreline_core::Theme {
+                note_colors: vec![red, blue],
+                right_hand_color: green,
+                left_hand_color: purple,
+                falling_hand_colors: false,
+                ..scoreline_core::Theme::default()
+            },
+            ..RenderConfig::default()
+        };
+
+        // Hand colors off: each track falls and lights in its track color.
+        let future = falling_quads(&ctx(&timeline, &config, 0.5));
+        let future_bodies = notes(&future);
+        assert_eq!(future_bodies.len(), 2);
+        assert!(close(future_bodies[0].color, red), "track 1 future bar: {:?}", future_bodies[0]);
+        assert!(close(future_bodies[1].color, blue), "track 2 future bar: {:?}", future_bodies[1]);
+
+        let sounding = falling_quads(&ctx(&timeline, &config, 1.2));
+        let bodies = notes(&sounding);
+        assert!(close(bodies[0].color, red.lerp(Color::WHITE, ACTIVE_GLOW)));
+        assert!(close(bodies[1].color, blue.lerp(Color::WHITE, ACTIVE_GLOW)));
+        let caps: Vec<&NoteQuad> = sounding
+            .iter()
+            .filter(|q| {
+                q.kind == QuadKind::KeyLit
+                    && q.look.shape == QuadShape::Rounded
+                    && q.color.a > 0.9
+            })
+            .collect();
+        // Caps are emitted low pitch to high: track 2 (pitch 48), then track 1 (60).
+        assert_eq!(caps.len(), 2);
+        assert!(close(caps[0].color, blue), "track 2 lit key: {:?}", caps[0]);
+        assert!(close(caps[1].color, red), "track 1 lit key: {:?}", caps[1]);
+        let glows = keys(&sounding, QuadKind::NoteGlow);
+        assert!(glows.iter().any(|q| close(q.color, red)), "red bloom haze present");
+        assert!(glows.iter().any(|q| close(q.color, blue)), "blue bloom haze present");
+
+        // Hand colors on: staff 1 / track 0 is the right hand (green);
+        // lower staves are the left hand (purple). Track colors no longer apply.
+        let hands = RenderConfig {
+            theme: scoreline_core::Theme {
+                falling_hand_colors: true,
+                ..config.theme.clone()
+            },
+            ..config.clone()
+        };
+        let future = falling_quads(&ctx(&timeline, &hands, 0.5));
+        let future_bodies = notes(&future);
+        assert!(close(future_bodies[0].color, green), "right-hand future bar: {:?}", future_bodies[0]);
+        assert!(close(future_bodies[1].color, purple), "left-hand future bar: {:?}", future_bodies[1]);
+
+        let sounding = falling_quads(&ctx(&timeline, &hands, 1.2));
+        let bodies = notes(&sounding);
+        assert!(close(bodies[0].color, green.lerp(Color::WHITE, ACTIVE_GLOW)));
+        assert!(close(bodies[1].color, purple.lerp(Color::WHITE, ACTIVE_GLOW)));
+        let caps: Vec<&NoteQuad> = sounding
+            .iter()
+            .filter(|q| {
+                q.kind == QuadKind::KeyLit
+                    && q.look.shape == QuadShape::Rounded
+                    && q.color.a > 0.9
+            })
+            .collect();
+        assert_eq!(caps.len(), 2);
+        assert!(close(caps[0].color, purple), "left-hand lit key: {:?}", caps[0]);
+        assert!(close(caps[1].color, green), "right-hand lit key: {:?}", caps[1]);
+        let glows = keys(&sounding, QuadKind::NoteGlow);
+        assert!(glows.iter().any(|q| close(q.color, green)), "right-hand bloom haze present");
+        assert!(glows.iter().any(|q| close(q.color, purple)), "left-hand bloom haze present");
     }
 
     fn quads_body_color(quads: &[NoteQuad]) -> Color {

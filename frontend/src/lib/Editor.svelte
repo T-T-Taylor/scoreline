@@ -179,7 +179,7 @@
       value: "rousseau",
       label: "Rousseau",
       title:
-        "Concert look over your video: transparent stage, tall glossy keybed, frosted bars, white-hot bloom and rising sparks",
+        "Concert look over your video: transparent stage, tall glossy keybed, rounded bars, colored bloom and sparks",
     },
   ];
   type Tool = "assets" | "style" | "frame" | "colors" | "background" | "teaser" | "export";
@@ -202,6 +202,10 @@
   const DEFAULT_BAND: Band = { x: 0, y: 2 / 3, width: 1, height: 1 / 3 };
   const DEFAULT_BAND_OPACITY = 0.7;
   const DEFAULT_EDGE_FADE = 0.3;
+  // Version marker for the browser-local migration that moves Rousseau
+  // projects off the old rainbow key effect onto the selectable track/hand
+  // colors. Bump only when another one-time Rousseau color migration is due.
+  const ROUSSEAU_COLOR_VERSION = 2;
   const OUTPUT_PRESETS: { value: OutputPreset; label: string }[] = [
     { value: "original", label: "Original (source size)" },
     { value: "16:9", label: "16:9 — 1920×1080 (landscape)" },
@@ -351,6 +355,19 @@
       }
       if (typeof raw.smoke === "number" && Number.isFinite(raw.smoke)) {
         next.smoke = clamp(raw.smoke, 0, 1);
+      }
+      // Before this version Rousseau ignored track/hand colors, so a saved
+      // rainbow effect was the only way to get color at the keys. Move that
+      // old state onto Glow (selected colors) once; an explicit later
+      // choice of Rainbow is kept because the version marker is saved.
+      const rousseauColorVersion =
+        typeof saved.rousseauColorVersion === "number" ? saved.rousseauColorVersion : 0;
+      if (
+        fallingStyle === "rousseau" &&
+        next.highlight_effect === "rainbow" &&
+        rousseauColorVersion < ROUSSEAU_COLOR_VERSION
+      ) {
+        next.highlight_effect = "glow";
       }
       theme = next;
     }
@@ -551,6 +568,7 @@
     writeEditorSettings(projectId, {
       style,
       fallingStyle,
+      rousseauColorVersion: ROUSSEAU_COLOR_VERSION,
       backgroundAssetId,
       timeoutEnabled,
       timeoutSec,
@@ -3012,14 +3030,9 @@
   }
 
   // ---- Rousseau-style falling notes (mirrors rousseau_quads in Rust) ----
-  const ROUSSEAU_LAVENDER: Rgba = { r: 0.9, g: 0.91, b: 1.0, a: 1 };
+  // Fixed unlit keybed; note bars, lit keys and glow follow the selected
+  // track or right/left hand colors.
   const ROUSSEAU_KEY_BASE: Rgba = { r: 0.455, g: 0.445, b: 0.505, a: 1 };
-  const ROUSSEAU_KEY_LIT: Rgba = { r: 0.93, g: 0.95, b: 1.0, a: 1 };
-  const ROUSSEAU_GLOW_COOL: Rgba = { r: 0.86, g: 0.89, b: 1.0, a: 1 };
-  const ROUSSEAU_BLOOM_COOL: Rgba = { r: 0.95, g: 0.97, b: 1.0, a: 1 };
-  const ROUSSEAU_SPARK_COOL: Rgba = { r: 0.97, g: 0.98, b: 1.0, a: 1 };
-  const ROUSSEAU_HALO_VIOLET: Rgba = { r: 0.36, g: 0.4, b: 1.0, a: 1 };
-  const ROUSSEAU_WISP: Rgba = { r: 0.62, g: 0.65, b: 0.8, a: 1 };
   const ROUSSEAU_WHITE: Rgba = { r: 1, g: 1, b: 1, a: 1 };
   const rousseauSprites = new Map<string, HTMLCanvasElement>();
 
@@ -3129,18 +3142,9 @@
     ctx.restore();
   }
 
-  function rousseauKeyTint(
-    effect: HighlightEffect,
-    base: Rgba,
-    seed: number,
-    nowSec: number,
-    active: Rgba,
-  ): Rgba {
-    return effect === "glow" ? base : highlightTint(effect, base, active, nowSec, seed, false);
-  }
-
   function rousseauGlowColor(
     effect: HighlightEffect,
+    base: Rgba,
     seed: number,
     nowSec: number,
     active: Rgba,
@@ -3149,22 +3153,12 @@
       case "fire":
         return lerpRgba(FIRE_FLAME, FIRE_GOLD, 0.35 * flicker(nowSec, seed + 1.3));
       case "sparkle":
-        return lerpRgba(lerpRgba(ROUSSEAU_LAVENDER, active, 0.35), SPARKLE_WARM, 0.5);
+        return lerpRgba(lerpRgba(base, active, 0.35), SPARKLE_WARM, 0.5);
       case "rainbow":
         return rainbowColor(nowSec + 0.12, seed);
       default:
-        return ROUSSEAU_GLOW_COOL;
+        return base;
     }
-  }
-
-  function rousseauBodyColor(
-    effect: HighlightEffect,
-    seed: number,
-    nowSec: number,
-    active: Rgba,
-  ): Rgba {
-    if (effect === "glow") return ROUSSEAU_WHITE;
-    return highlightTint(effect, ROUSSEAU_LAVENDER, active, nowSec, seed, false);
   }
 
   function drawRousseau(
@@ -3278,15 +3272,20 @@
         );
       }
 
-      // Violet halos under the pressed keys.
+      // Colored halos under the pressed keys, in the selected track or
+      // right/left hand color.
       const litKeys: { pitch: number; key: { x: number; width: number; height: number }; color: Rgba }[] = [];
       for (let pitch = MIN_PITCH; pitch <= MAX_PITCH; pitch++) {
         const note = lit[pitch - MIN_PITCH];
         if (!note) continue;
         const key = keyBox(pitch, whiteW, kbH);
         const seed = effectSeed(pitch, note.track * 13.0 + 5.0);
-        const color = rousseauKeyTint(effect, ROUSSEAU_KEY_LIT, seed, nowSec, activeRgba);
-        const haloColor = effect === "glow" ? ROUSSEAU_HALO_VIOLET : color;
+        const base = parseHexColor(fallingColorHex(note.track));
+        const color =
+          effect === "glow"
+            ? base
+            : highlightTint(effect, base, activeRgba, nowSec, seed, false);
+        const haloColor = color;
         const pad = whiteW * 0.2;
         ctx.save();
         ctx.shadowColor = cssRgba(haloColor, 0.55);
@@ -3305,7 +3304,7 @@
         litKeys.push({ pitch, key, color });
       }
 
-      // Lit key caps, then a white-hot crown at the top.
+      // Lit key caps, then a bright crown at the top.
       for (const { pitch, key, color } of litKeys) {
         const white = isWhiteKey(pitch);
         const x = white ? whiteKeysBelow(pitch) * whiteW + gap * 0.5 : key.x;
@@ -3323,8 +3322,7 @@
           0.97,
         );
         const cx = key.x + key.width * 0.5;
-        const crown =
-          effect === "glow" ? { r: 0.94, g: 0.96, b: 1.0, a: 1 } : lerpRgba(color, ROUSSEAU_WHITE, 0.35);
+        const crown = lerpRgba(color, ROUSSEAU_WHITE, 0.45);
         rousseauGlow(ctx, cx, keyTop + kbH * 0.05, Math.max(key.width, whiteW) * 1.9, kbH * 0.4, crown, 0.95);
       }
     }
@@ -3353,6 +3351,7 @@
       const barH = bottom - top;
       const cx = x + noteW * 0.5;
       const seed = effectSeed(note.audio_start, note.pitch + note.track * 13.0 + 1.0);
+      const base = parseHexColor(fallingColorHex(note.track));
       const sounding = note.audio_start <= now && now < note.audio_end;
 
       if (!sounding) {
@@ -3362,7 +3361,7 @@
           top + barH * 0.5,
           noteW * 2.1,
           barH + noteW * 1.4,
-          { r: 0.68, g: 0.71, b: 0.9, a: 1 },
+          base,
           overlayOpacity * 0.07,
         );
         rousseauGradientRect(
@@ -3372,15 +3371,18 @@
           noteW,
           barH,
           0.3,
-          rousseauScale(ROUSSEAU_LAVENDER, 1 - 0.36),
-          ROUSSEAU_LAVENDER,
+          rousseauScale(base, 1 - 0.36),
+          base,
           barAlpha,
         );
         continue;
       }
 
-      const bodyBase = rousseauBodyColor(effect, seed, now, activeRgba);
-      const glowColor = rousseauGlowColor(effect, seed, nowSec, activeRgba);
+      const bodyBase =
+        effect === "glow"
+          ? lerpRgba(base, activeRgba, ACTIVE_GLOW)
+          : highlightTint(effect, base, activeRgba, now, seed, false);
+      const glowColor = rousseauGlowColor(effect, base, seed, nowSec, activeRgba);
       rousseauGradientRect(
         ctx,
         x,
@@ -3409,8 +3411,9 @@
       const { cx, noteW: nw, seed, release, glowColor } = item;
       const glowAlpha = overlayOpacity * release;
       if (glowAlpha <= 0.002) continue;
-      const bloomColor = effect === "glow" ? ROUSSEAU_BLOOM_COOL : glowColor;
-      const sparkColor = effect === "glow" ? ROUSSEAU_SPARK_COOL : ROUSSEAU_GLOW_COOL;
+      const bloomColor = lerpRgba(glowColor, ROUSSEAU_WHITE, 0.28);
+      const sparkColor = lerpRgba(glowColor, ROUSSEAU_WHITE, 0.6);
+      const wispColor = lerpRgba(glowColor, ROUSSEAU_WHITE, 0.2);
       const hot = ROUSSEAU_WHITE;
 
       rousseauGlow(
@@ -3419,7 +3422,7 @@
         noteFloor - nw * 0.9,
         nw * 11.5,
         nw * 8.6,
-        { r: 0.6, g: 0.63, b: 0.8, a: 1 },
+        glowColor,
         glowAlpha * 0.32,
       );
       rousseauGlow(ctx, cx, noteFloor - nw * 0.35, nw * 7.6, nw * 7.2, bloomColor, glowAlpha * 0.72);
@@ -3463,7 +3466,7 @@
         const rise = u * nw * (2.5 + rousseauRand(seed, i, 14.0) * 4.5);
         const w = nw * (1.4 + rousseauRand(seed, i, 15.0) * 1.4) * (0.8 + 0.5 * u);
         const h = nw * (2.4 + rousseauRand(seed, i, 16.0) * 3.0);
-        rousseauGlow(ctx, cx + sway, noteFloor - nw * 0.5 - rise, w, h, ROUSSEAU_WISP, glowAlpha * 0.13 * env);
+        rousseauGlow(ctx, cx + sway, noteFloor - nw * 0.5 - rise, w, h, wispColor, glowAlpha * 0.13 * env);
       }
 
       for (let i = 0; i < 80; i++) {
@@ -5007,11 +5010,7 @@
                       (theme.highlight_effect = (event.currentTarget as HTMLSelectElement)
                         .value as HighlightEffect)}
                   >
-                    <option value="glow">
-                      {style === "falling" && fallingStyle === "rousseau"
-                        ? "Glow (white-hot bloom + sparks)"
-                        : "Glow (selected colors)"}
-                    </option>
+                    <option value="glow">Glow (selected colors)</option>
                     <option value="fire">Fire</option>
                     <option value="sparkle">Sparkle</option>
                     <option value="rainbow">Rainbow</option>
@@ -5019,9 +5018,10 @@
                 </label>
                 {#if style === "falling" && fallingStyle === "rousseau"}
                   <p class="hint">
-                    Rousseau uses its own white-hot bloom, curling smoke and rising sparks.
-                    Fire, Sparkle and Rainbow still recolor that glow; track and hand colors
-                    stay monochrome in this style.
+                    Glow uses your track colors for bars, pressed keys, bloom, smoke and
+                    sparks — or the right/left hand colors when “Different colors for right
+                    and left hands” is on in Style → Falling notes. Fire, Sparkle and Rainbow
+                    still recolor that glow.
                   </p>
                 {:else}
                   <p class="hint">

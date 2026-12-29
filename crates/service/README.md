@@ -250,16 +250,17 @@ The effect helpers live in `scoreline-core` and are mirrored by the
 browser preview, so preview and export animate identically.
 
 `falling_style` accepts `classic` (default), `neon`, `minimal`, or
-`rousseau`. The `rousseau` style is a monochrome concert overlay modeled
-on Rousseau's piano visualizations: a transparent stage that keeps the
+`rousseau`. The `rousseau` style is a concert overlay modeled on
+Rousseau's piano visualizations: a transparent stage that keeps the
 recording (or chosen background layer) visible behind the notes and in
-the clear footer below the keys, a tall glossy keybed, frosted pill-shaped
-falling bars, and a white-hot bloom with curling smoke and drifting sparks
-where notes meet the keys. With the default `glow` effect it uses that
-built-in white-hot light-up; `fire`, `sparkle`, and `rainbow` recolor the
-glow and bars. Track and hand colors are intentionally ignored in this
-style. Like the other falling variants it is stored as a string on the
-render row, so no database migration is needed.
+the clear footer below the keys, a tall glossy keybed, rounded falling
+bars, and a colored bloom with curling smoke and drifting sparks where
+notes meet the keys. With the default `glow` effect, bars, pressed keys,
+bloom, smoke and sparks use the selected track colors — or the right/left
+hand colors when `falling_hand_colors` is on — with white-hot cores;
+`fire`, `sparkle`, and `rainbow` recolor the glow. Like the other falling
+variants it is stored as a string on the render row, so no database
+migration is needed.
 
 Every project/asset/render query is scoped by the authenticated tenant —
 foreign rows read as 404, never as a leak. Uploads stream to a temp file
