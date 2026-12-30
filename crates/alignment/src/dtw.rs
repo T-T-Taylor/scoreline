@@ -5817,15 +5817,18 @@ fn merge_omitted_notes(
     let hop = pruned.timeline.score_hop_time;
     if hop > 0.0 && !score_to_audio.is_empty() {
         for &(start, end) in runs {
-            let (s_prev, _t_prev, s_next, t_next, _sweep, _sweep_start) = sweep_of(start, end)?;
+            let (s_prev, _t_prev, s_next, _t_next, sweep, sweep_start) = sweep_of(start, end)?;
             let offset = pruned.timeline.score_time_offset;
             let first = ((((s_prev - offset).max(0.0)) / hop).floor() as usize + 1)
                 .min(score_to_audio.len());
             let last = ((((s_next - offset).max(0.0)) / hop).floor() as usize)
                 .max(first)
                 .min(score_to_audio.len());
-            for value in &mut score_to_audio[first..last] {
-                *value = t_next;
+            let score_span = s_next - s_prev;
+            for (frame, value) in score_to_audio[first..last].iter_mut().enumerate() {
+                let printed_score = (first + frame) as f64 * hop + offset;
+                let position = ((printed_score - s_prev) / score_span).clamp(0.0, 1.0);
+                *value = sweep_start + sweep * position;
             }
         }
         let mut last = 0.0_f64;
@@ -7785,6 +7788,29 @@ mod tests {
             omitted.audio_start,
             before.audio_start,
             after.audio_start
+        );
+        // The scroll map crosses the omitted measures in the same short
+        // sweep as their notes, then reaches the next performed onset;
+        // it must not hold every omitted frame at the next onset (that
+        // maps the omission box edge behind the sweep anchors and reads
+        // as a backward scroll rewind).
+        let map_at = |score: f64| result.timeline.audio_at_score(score).unwrap();
+        let sweep_start = after.audio_start - 0.12;
+        assert!(
+            map_at(4.0) >= sweep_start - 1e-6 && map_at(4.0) < map_at(6.0),
+            "omitted-measure map must advance through the sweep: 4.0->{:.3}, 6.0->{:.3}",
+            map_at(4.0),
+            map_at(6.0)
+        );
+        assert!(
+            (map_at(6.0) - (sweep_start + 0.12 * 2.5 / 4.5)).abs() < 0.02,
+            "mid-omission map should follow the sweep clock, got {:.3}",
+            map_at(6.0)
+        );
+        assert!(
+            (map_at(8.0) - after.audio_start).abs() < 0.15,
+            "next performed measure must map to its sounding onset, got {:.3}",
+            map_at(8.0)
         );
     }
 }
