@@ -99,9 +99,9 @@ pub const MIN_RELIABLE_TEMPO_RATIO: f64 = 0.25;
 pub const MAX_RELIABLE_TEMPO_RATIO: f64 = 4.0;
 
 pub use dtw::{
-    align, align_with_movements, align_with_movements_in_window, audio_attacks,
-    audio_attacks_with_onsets, chroma_flux, find_recording_window, find_score_excerpt,
-    AlignmentError, AlignmentOptions, AlignmentQuality, AlignmentResult, RecordingWindow,
-    ScoreExcerpt,
+    align, align_with_movements, align_with_movements_in_window,
+    align_with_movements_recovering_omissions, audio_attacks, audio_attacks_with_onsets,
+    chroma_flux, find_recording_window, find_score_excerpt, AlignmentError, AlignmentOptions,
+    AlignmentQuality, AlignmentResult, RecordingWindow, ScoreExcerpt,
 };
 pub use score_chroma::{box_smooth, note_chroma_pattern, synthesized_score_chroma};

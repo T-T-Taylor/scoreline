@@ -321,8 +321,18 @@ pub fn prepare_alignment_with_options(
         return Err(ExportError::NoNotes);
     }
     let movements = score.movement_starts();
-    let aligned =
-        scoreline_alignment::align_with_movements(&notes, chroma, Default::default(), &movements)?;
+    let measure_spans: Vec<(f64, f64)> = score
+        .measures
+        .iter()
+        .map(|measure| (measure.start_time, measure.start_time + measure.duration))
+        .collect();
+    let aligned = scoreline_alignment::align_with_movements_recovering_omissions(
+        &notes,
+        chroma,
+        Default::default(),
+        &movements,
+        &measure_spans,
+    )?;
     let quality = aligned.quality(chroma);
     let full_failure = check_alignment_quality(&quality).err();
     let full_details = match &full_failure {

@@ -371,6 +371,16 @@ pub fn align_with_movements(
     options: AlignmentOptions,
     movement_starts: &[f64],
 ) -> Result<AlignmentResult, AlignmentError> {
+    align_with_movements_impl(notes, audio, options, movement_starts, false)
+}
+
+fn align_with_movements_impl(
+    notes: &[NoteEvent],
+    audio: &ChromaFeatures,
+    options: AlignmentOptions,
+    movement_starts: &[f64],
+    recovery_mode: bool,
+) -> Result<AlignmentResult, AlignmentError> {
     if notes.is_empty() {
         return Err(AlignmentError::NoNotes);
     }
@@ -508,6 +518,7 @@ pub fn align_with_movements(
         movement_starts,
         peak_block,
         guided_band,
+        recovery_mode,
     )
     .unwrap_or_else(|| {
         let warp = align_frames_to_score(
@@ -519,6 +530,7 @@ pub fn align_with_movements(
             &score_onsets,
             peak_block,
             guided_band,
+            recovery_mode,
         )
         .unwrap_or_else(|| run_dtw(frames, &score, options.band_half_width));
         WarpFit {
@@ -1758,7 +1770,7 @@ const COARSE_HOLD_PENALTY: f32 = 0.02;
 const COARSE_SILENT_FRACTION: f32 = 0.0008;
 /// Per-pitch-class presence at or above this reads as "fully present" in
 /// the coarse presence cost.
-const COARSE_PRESENCE_SATURATION: f32 = 0.25;
+const COARSE_PRESENCE_SATURATION: f32 = 0.15;
 /// An attack-free stretch longer than this separates movements in the
 /// recording. Within-movement rests stay below it in the medley; every
 /// inter-movement pause is longer.
@@ -1784,6 +1796,16 @@ const GUIDED_HOLD_PENALTY: f32 = 0.2;
 /// detailed attack flags, so a path never pays it for leaving a printed
 /// onset on a genuine strike.
 const ONSET_MISMATCH_PENALTY: f32 = 30.0;
+/// Cost of collapsing a completely empty score frame (a rest, or a
+/// printed measure removed because the recording omits it) onto the
+/// current audio frame. Only omission-recovery alignment enables this
+/// step; normal alignment keeps the 2:1 slope bound and never skips
+/// printed score time.
+const SKIP_EMPTY_FRAME_PENALTY: f32 = 0.1;
+/// Cost of skipping a non-empty score frame. Effectively forbidden —
+/// only a completely empty score stretch may be collapsed — so a
+/// performed note can never be skipped to dodge a content mismatch.
+const SKIP_CONTENT_FRAME_PENALTY: f32 = 1000.0;
 
 /// Coarse path through block-level chroma: `(audio block, score block)`
 /// cells from `(0, 0)` to the end corner.
@@ -2216,6 +2238,7 @@ fn run_dtw_guided(
     attack_flags: &[bool],
     targets: &[f64],
     band_half_width: usize,
+    allow_empty_skip: bool,
 ) -> Option<Warp> {
     let n = audio.len();
     let m = score.len();
@@ -2235,6 +2258,8 @@ fn run_dtw_guided(
     // printed).
     let onset_mismatch_penalty = ONSET_MISMATCH_PENALTY;
     let hold_penalty = GUIDED_HOLD_PENALTY;
+    let skip_empty_penalty = SKIP_EMPTY_FRAME_PENALTY;
+    let skip_content_penalty = SKIP_CONTENT_FRAME_PENALTY;
     let score_onset_at = |j: usize| -> bool { score_onsets.get(j).copied().unwrap_or(false) };
     let attack_at = |i: usize| -> bool { attack_flags.get(i).copied().unwrap_or(false) };
     let band = band_half_width.max(1);
@@ -2259,6 +2284,7 @@ fn run_dtw_guided(
     const SCORE2: u8 = 2;
     const HOLD: u8 = 3;
     const START: u8 = 4;
+    const SKIP: u8 = 5;
     let mut from = vec![255_u8; n * window];
     let mut row_m2 = vec![f32::INFINITY; window];
     let mut row_m1 = vec![f32::INFINITY; window];
@@ -2331,6 +2357,22 @@ fn run_dtw_guided(
                     }
                 }
             }
+            if allow_empty_skip && j > lo && rel > 0 {
+                let v = row_cur[rel - 1];
+                if v.is_finite() {
+                    let empty = score[j].iter().all(|value| *value == 0.0);
+                    let skip_cost = if empty {
+                        skip_empty_penalty
+                    } else {
+                        skip_content_penalty
+                    };
+                    let cand = v + skip_cost;
+                    if cand < best {
+                        best = cand;
+                        dir = SKIP;
+                    }
+                }
+            }
             if best.is_finite() {
                 row_cur[rel] = best;
                 from[i * window + rel] = dir;
@@ -2397,6 +2439,12 @@ fn run_dtw_guided(
                 i -= 2;
                 j -= 1;
             }
+            SKIP => {
+                if j == 0 {
+                    return None;
+                }
+                j -= 1;
+            }
             _ => return None,
         }
         if path.len() > n + m + 2 {
@@ -2421,6 +2469,7 @@ fn align_frames_to_score(
     score_onsets: &[bool],
     peak_block: f32,
     base_band: usize,
+    allow_empty_skip: bool,
 ) -> Option<Warp> {
     let coarse = coarse_path(
         audio,
@@ -2440,6 +2489,7 @@ fn align_frames_to_score(
             detail_attack_flags,
             &targets,
             band,
+            allow_empty_skip,
         ) {
             return Some(warp);
         }
@@ -2465,6 +2515,7 @@ fn try_segmented_warp(
     movement_starts: &[f64],
     peak_block: f32,
     base_band: usize,
+    allow_empty_skip: bool,
 ) -> Option<WarpFit> {
     let n = audio.len();
     let m = score.len();
@@ -2757,6 +2808,7 @@ fn try_segmented_warp(
             &local_onsets,
             peak_block,
             base_band,
+            allow_empty_skip,
         )?;
         cost_sum += local_warp.mean_cost * local_warp.warp.len() as f64;
         path_len += local_warp.warp.len();
@@ -5337,6 +5389,489 @@ fn build_note_map(warp: &[(usize, usize)], score_frames: usize, hop: f64) -> Not
     }
 }
 
+/// Alignment that also recognises printed measures the recording omits.
+///
+/// The ordinary alignment assumes every printed note is performed. When a
+/// recording skips printed measures — a cut verse, a shortened arrangement,
+/// a section the performer drops — the omitted notes have no attack to land
+/// on. The warp can slide the following performed notes early, or let an
+/// omitted measure's notes substitute for the next section's opening chord;
+/// the playhead then runs ahead of the music even though the rest of the
+/// piece is aligned.
+///
+/// This entry point first runs the normal alignment and checks each printed
+/// measure for performed-onset support. If whole internal measures have
+/// essentially no attack support, it removes their notes and re-aligns:
+/// empty score frames may now collapse onto one audio frame, so the
+/// performed notes on both sides stay on their real attacks. The omitted
+/// notes are then merged back at the jump point — a short sweep immediately
+/// before the next performed onset — keeping the timeline 1:1 with the
+/// printed score while the score holds on the last performed chord through
+/// the omission.
+pub fn align_with_movements_recovering_omissions(
+    notes: &[NoteEvent],
+    audio: &ChromaFeatures,
+    options: AlignmentOptions,
+    movement_starts: &[f64],
+    measure_spans: &[(f64, f64)],
+) -> Result<AlignmentResult, AlignmentError> {
+    let initial = align_with_movements_impl(notes, audio, options, movement_starts, false)?;
+    let initial_quality = initial.quality(audio);
+    if measure_spans.is_empty() || notes.len() < 12 {
+        return Ok(initial);
+    }
+    let runs = detect_omitted_measure_runs(measure_spans, &initial.timeline);
+    if runs.is_empty() {
+        return Ok(initial);
+    }
+    let pruned: Vec<NoteEvent> = notes
+        .iter()
+        .filter(|note| {
+            !runs.iter().any(|&(start, end)| {
+                note.start_time >= start - 1e-6 && note.start_time < end - 1e-6
+            })
+        })
+        .cloned()
+        .collect();
+    if pruned.len() == notes.len() || pruned.len() < 4 {
+        return Ok(initial);
+    }
+    let mut pruned_aligned =
+        align_with_movements_impl(&pruned, audio, options, movement_starts, true)?;
+    snap_groups_before_omissions(&mut pruned_aligned, audio, &runs);
+    let pruned_quality = pruned_aligned.quality(audio);
+    if !pruned_quality.failures().is_empty() {
+        return Ok(initial);
+    }
+    let onset_rate = |quality: &AlignmentQuality| quality.onset_alignment_rate.unwrap_or(0.0);
+    let pitch_rate = |quality: &AlignmentQuality| quality.pitch_top3_rate.unwrap_or(0.0);
+    // Raw path confidence includes the per-frame empty-skip cost the
+    // pruned path pays, so it can read lower than a stretched unpruned
+    // path even when every performed note now sits on its real attack.
+    // The per-note, onset, and pitch checks below are the meaningful
+    // no-regression guard; the confidence floor is the reliability gate
+    // already enforced by `pruned_quality.failures()`.
+    let quality_holds = pruned_quality.confidence >= initial_quality.confidence - 0.25
+        && pruned_quality.mean_note_confidence >= initial_quality.mean_note_confidence - 0.05
+        && pruned_quality.median_note_confidence >= initial_quality.median_note_confidence - 0.03
+        && onset_rate(&pruned_quality) >= onset_rate(&initial_quality) - 0.03
+        && pitch_rate(&pruned_quality) >= pitch_rate(&initial_quality) - 0.03;
+    if !quality_holds {
+        return Ok(initial);
+    }
+    match merge_omitted_notes(audio, &initial, &pruned_aligned, &runs) {
+        Some(merged) => Ok(merged),
+        None => Ok(initial),
+    }
+}
+
+/// Finds contiguous internal runs of printed measures whose notes do not
+/// land on the recording's attacks. Deliberately strict: a run must be
+/// bracketed by supported measures and each unsupported measure needs at
+/// least three distinct score onsets, under 30% of them near a detected
+/// attack, and weak note confidence. Anything less is left to the normal
+/// alignment/excerpt machinery.
+fn detect_omitted_measure_runs(
+    measures: &[(f64, f64)],
+    timeline: &AlignedTimeline,
+) -> Vec<(f64, f64)> {
+    const MIN_GROUPS: usize = 3;
+    const MAX_HIT_FRACTION: f64 = 0.30;
+    const MAX_MEAN_CONFIDENCE: f64 = 0.70;
+    const ATTACK_TOLERANCE_SECONDS: f64 = 0.08;
+    let attacks = &timeline.audio_attack_times;
+    if attacks.len() < 2 || measures.len() < 3 {
+        return Vec::new();
+    }
+    let mut sorted: Vec<&AlignedNoteEvent> = timeline.notes.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.score_start
+            .partial_cmp(&b.score_start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    // One entry per printed onset group: (score_start, earliest audio start,
+    // strongest member confidence).
+    let mut groups: Vec<(f64, f64, f64)> = Vec::new();
+    for note in sorted {
+        let key = (note.score_start * 1e4).round();
+        match groups.last_mut() {
+            Some((start, audio_start, confidence)) if (*start * 1e4).round() == key => {
+                *audio_start = audio_start.min(note.audio_start);
+                *confidence = confidence.max(f64::from(note.confidence));
+            }
+            _ => groups.push((
+                note.score_start,
+                note.audio_start,
+                f64::from(note.confidence),
+            )),
+        }
+    }
+    let near_attack = |time: f64| -> bool {
+        let index = attacks.partition_point(|&attack| attack < time);
+        let after = attacks
+            .get(index)
+            .is_some_and(|&attack| attack - time <= ATTACK_TOLERANCE_SECONDS);
+        let before = index
+            .checked_sub(1)
+            .and_then(|previous| attacks.get(previous))
+            .is_some_and(|&attack| time - attack <= ATTACK_TOLERANCE_SECONDS);
+        after || before
+    };
+    let mut unsupported = vec![false; measures.len()];
+    for (index, &(start, end)) in measures.iter().enumerate() {
+        if end <= start + 1e-6 {
+            continue;
+        }
+        let mut count = 0_usize;
+        let mut hits = 0_usize;
+        let mut confidence_sum = 0.0_f64;
+        for &(score_start, audio_start, confidence) in &groups {
+            if score_start >= start - 1e-6 && score_start < end - 1e-6 {
+                count += 1;
+                confidence_sum += confidence;
+                if near_attack(audio_start) {
+                    hits += 1;
+                }
+            }
+        }
+        if count >= MIN_GROUPS {
+            let hit_fraction = hits as f64 / count as f64;
+            let mean_confidence = confidence_sum / count as f64;
+            unsupported[index] =
+                hit_fraction < MAX_HIT_FRACTION && mean_confidence < MAX_MEAN_CONFIDENCE;
+        }
+    }
+    let mut runs = Vec::new();
+    let mut index = 0_usize;
+    while index < unsupported.len() {
+        if !unsupported[index] {
+            index += 1;
+            continue;
+        }
+        let first = index;
+        while index < unsupported.len() && unsupported[index] {
+            index += 1;
+        }
+        let last = index - 1;
+        // Only internal omissions: a leading/trailing cut is the excerpt /
+        // recording-window machinery's job, not a hole in the middle.
+        if first == 0 || last + 1 >= measures.len() {
+            continue;
+        }
+        let run_start = measures[first].0;
+        let run_end = measures[last].1;
+        if run_end > run_start + 1e-6 {
+            runs.push((run_start, run_end));
+        }
+    }
+    runs
+}
+
+/// The last performed chord before an omitted stretch can still be parked on
+/// an earlier decay/attack of the same pitch classes by the raw warp (the
+/// empty stretch after it collapses cheaply, so the warp has no reason to
+/// move it). Once the omitted measures are known, give that boundary group
+/// one focused rescue: if an attack between its current position and the
+/// next performed onset voices its chord clearly better, move it there.
+fn snap_groups_before_omissions(
+    aligned: &mut AlignmentResult,
+    audio: &ChromaFeatures,
+    runs: &[(f64, f64)],
+) {
+    const ABSENT_FLOOR: f64 = 0.08;
+    const REQUIRED_FIT: f64 = 0.40;
+    const REQUIRED_GAIN: f64 = 0.08;
+    let total = audio.frames.len();
+    let hop = audio.hop_time;
+    if total == 0 || hop <= 0.0 || aligned.timeline.audio_attack_times.len() < 2 {
+        return;
+    }
+    // Distinct performed score onsets and their earliest current audio start.
+    let mut groups: Vec<(f64, f64)> = Vec::new();
+    {
+        let mut sorted: Vec<&AlignedNoteEvent> = aligned.timeline.notes.iter().collect();
+        sorted.sort_by(|a, b| {
+            a.score_start
+                .partial_cmp(&b.score_start)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for note in sorted {
+            match groups.last_mut() {
+                Some((start, audio_start))
+                    if (*start * 1e4).round() == (note.score_start * 1e4).round() =>
+                {
+                    *audio_start = audio_start.min(note.audio_start);
+                }
+                _ => groups.push((note.score_start, note.audio_start)),
+            }
+        }
+    }
+    let presence_fit = |pcs: &[usize], time: f64| -> Option<f64> {
+        let frame = ((time / hop).round().max(0.0) as usize).min(total - 1);
+        let lo = frame.saturating_sub(2);
+        let hi = (frame + 8).min(total - 1);
+        let mut sum = 0.0;
+        for &pc in pcs {
+            let presence = audio.frames[lo..=hi]
+                .iter()
+                .map(|f| f64::from(f[pc]))
+                .fold(0.0_f64, f64::max);
+            if presence < ABSENT_FLOOR {
+                return None;
+            }
+            sum += presence;
+        }
+        Some(sum / pcs.len().max(1) as f64)
+    };
+    let mut moves: Vec<(f64, f64)> = Vec::new();
+    for &(run_start, run_end) in runs {
+        let Some(&(s_prev, current)) = groups
+            .iter()
+            .filter(|&&(score, _)| score < run_start - 1e-6)
+            .last()
+        else {
+            continue;
+        };
+        let Some(&(_s_next, t_next)) = groups.iter().find(|&&(score, _)| score >= run_end - 1e-6)
+        else {
+            continue;
+        };
+        if t_next <= current + 0.12 {
+            continue;
+        }
+        let mut pcs: Vec<usize> = aligned
+            .timeline
+            .notes
+            .iter()
+            .filter(|note| (note.score_start - s_prev).abs() <= 1e-6)
+            .map(|note| usize::from(note.pitch % 12))
+            .collect();
+        pcs.sort_unstable();
+        pcs.dedup();
+        if pcs.is_empty() {
+            continue;
+        }
+        let current_fit = presence_fit(&pcs, current);
+        let mut best: Option<(f64, f64)> = None;
+        for &attack in &aligned.timeline.audio_attack_times {
+            if attack <= current + 0.08 || attack >= t_next - 0.02 {
+                continue;
+            }
+            let Some(fit) = presence_fit(&pcs, attack) else {
+                continue;
+            };
+            if fit < REQUIRED_FIT
+                || current_fit.is_some_and(|current_fit| fit < current_fit + REQUIRED_GAIN)
+            {
+                continue;
+            }
+            if best.is_none_or(|(best_time, best_fit)| {
+                fit > best_fit + 0.05 || ((fit - best_fit).abs() <= 0.05 && attack > best_time)
+            }) {
+                best = Some((attack, fit));
+            }
+        }
+        if let Some((attack, _fit)) = best {
+            moves.push((s_prev, attack));
+        }
+    }
+    let hop = aligned.timeline.score_hop_time;
+    let offset = aligned.timeline.score_time_offset;
+    let map_len = aligned.timeline.score_to_audio.len();
+    for (s_prev, attack) in moves {
+        for note in &mut aligned.timeline.notes {
+            if (note.score_start - s_prev).abs() <= 1e-6 {
+                let shift = attack - note.audio_start;
+                note.audio_start = attack;
+                note.audio_end = (note.audio_end + shift).max(attack + 0.05);
+            }
+        }
+        if hop > 0.0 && map_len > 0 {
+            let frame = (((s_prev - offset).max(0.0)) / hop).round() as usize;
+            if let Some(value) = aligned
+                .timeline
+                .score_to_audio
+                .get_mut(frame.min(map_len - 1))
+            {
+                *value = attack;
+            }
+            let mut last = 0.0_f64;
+            for value in &mut aligned.timeline.score_to_audio {
+                if *value < last {
+                    *value = last;
+                }
+                last = *value;
+            }
+        }
+    }
+}
+
+/// Rebuilds the full 1:1 note timeline after omitted measures were removed
+/// for re-alignment. Omitted notes collapse into a short sweep immediately
+/// before the next performed onset; notes from the preceding performed
+/// material are extended to hold until that sweep so the last real chord
+/// stays lit through the omission.
+fn merge_omitted_notes(
+    audio: &ChromaFeatures,
+    initial: &AlignmentResult,
+    pruned: &AlignmentResult,
+    runs: &[(f64, f64)],
+) -> Option<AlignmentResult> {
+    let mut anchors: Vec<(f64, f64)> = Vec::new();
+    {
+        let mut sorted: Vec<&AlignedNoteEvent> = pruned.timeline.notes.iter().collect();
+        sorted.sort_by(|a, b| {
+            a.score_start
+                .partial_cmp(&b.score_start)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for note in sorted {
+            match anchors.last_mut() {
+                Some((start, audio_start))
+                    if (*start * 1e4).round() == (note.score_start * 1e4).round() =>
+                {
+                    *audio_start = audio_start.min(note.audio_start);
+                }
+                _ => anchors.push((note.score_start, note.audio_start)),
+            }
+        }
+    }
+    let mut kept_by_key: std::collections::HashMap<(u64, u8, u16), AlignedNoteEvent> =
+        std::collections::HashMap::with_capacity(pruned.timeline.notes.len());
+    for note in &pruned.timeline.notes {
+        kept_by_key.insert(
+            (note.score_start.to_bits(), note.pitch, note.track),
+            note.clone(),
+        );
+    }
+    let run_for = |score_start: f64| -> Option<usize> {
+        runs.iter()
+            .position(|&(start, end)| score_start >= start - 1e-6 && score_start < end - 1e-6)
+    };
+    let sweep_of = |start: f64, end: f64| -> Option<(f64, f64, f64, f64, f64, f64)> {
+        let (s_prev, t_prev) = anchors
+            .iter()
+            .copied()
+            .filter(|&(score, _)| score < start - 1e-6)
+            .last()?;
+        let (s_next, t_next) = anchors
+            .iter()
+            .copied()
+            .find(|&(score, _)| score >= end - 1e-6)?;
+        if s_next <= s_prev + 1e-6 || t_next <= t_prev + 1e-6 {
+            return None;
+        }
+        let span = t_next - t_prev;
+        let sweep = (span * 0.1).clamp(0.02, 0.12).min(span);
+        Some((s_prev, t_prev, s_next, t_next, sweep, t_next - sweep))
+    };
+
+    let mut merged_notes: Vec<AlignedNoteEvent> = Vec::with_capacity(initial.timeline.notes.len());
+    for note in &initial.timeline.notes {
+        if let Some(run_index) = run_for(note.score_start) {
+            let (start, end) = runs[run_index];
+            let (s_prev, _t_prev, s_next, t_next, sweep, sweep_start) = sweep_of(start, end)?;
+            let score_span = s_next - s_prev;
+            let position = ((note.score_start - s_prev) / score_span).clamp(0.0, 1.0);
+            let end_position = ((note.score_end - s_prev) / score_span).clamp(0.0, 1.0);
+            let audio_start = (sweep_start + sweep * position).min(t_next - 1e-4);
+            let audio_end = (sweep_start + sweep * end_position)
+                .max(audio_start + 0.002)
+                .min(t_next);
+            let midpoint = (audio_start + audio_end) * 0.5;
+            let confidence = omission_confidence(audio, note.pitch, midpoint);
+            merged_notes.push(AlignedNoteEvent {
+                pitch: note.pitch,
+                audio_start,
+                audio_end,
+                score_start: note.score_start,
+                score_end: note.score_end,
+                velocity: note.velocity,
+                track: note.track,
+                confidence,
+            });
+        } else {
+            let kept = kept_by_key.get(&(note.score_start.to_bits(), note.pitch, note.track))?;
+            merged_notes.push(kept.clone());
+        }
+    }
+    // Hold the last performed material across each omission until the sweep
+    // starts; only notes whose score extent reaches past the previous anchor
+    // are affected, so ordinary note windows stay untouched.
+    for &(start, end) in runs {
+        let (s_prev, _t_prev, s_next, t_next, _sweep, sweep_start) = sweep_of(start, end)?;
+        for note in &mut merged_notes {
+            if note.score_start < s_next - 1e-6
+                && note.score_start >= s_prev - 1e-6
+                && note.score_end > s_prev + 1e-6
+                && note.audio_start < sweep_start
+            {
+                note.audio_end = note.audio_end.max(sweep_start).min(t_next);
+            }
+        }
+    }
+
+    // Playhead map: hold the score position on the last performed material
+    // through the omission, then jump to the next performed onset.
+    let mut score_to_audio = pruned.timeline.score_to_audio.clone();
+    let hop = pruned.timeline.score_hop_time;
+    if hop > 0.0 && !score_to_audio.is_empty() {
+        for &(start, end) in runs {
+            let (s_prev, _t_prev, s_next, t_next, _sweep, _sweep_start) = sweep_of(start, end)?;
+            let offset = pruned.timeline.score_time_offset;
+            let first = ((((s_prev - offset).max(0.0)) / hop).floor() as usize + 1)
+                .min(score_to_audio.len());
+            let last = ((((s_next - offset).max(0.0)) / hop).floor() as usize)
+                .max(first)
+                .min(score_to_audio.len());
+            for value in &mut score_to_audio[first..last] {
+                *value = t_next;
+            }
+        }
+        let mut last = 0.0_f64;
+        for value in &mut score_to_audio {
+            if *value < last {
+                *value = last;
+            }
+            last = *value;
+        }
+    }
+    let timeline = AlignedTimeline::new(
+        merged_notes,
+        initial.timeline.audio_duration,
+        initial.timeline.sample_rate,
+        pruned.timeline.warp_path.clone(),
+    )
+    .with_score_map(score_to_audio, hop)
+    .with_audio_attacks(pruned.timeline.audio_attack_times.clone())
+    .with_music_span(pruned.timeline.music_start, pruned.timeline.music_end);
+    let mut timeline = timeline;
+    timeline.score_time_offset = pruned.timeline.score_time_offset;
+    Some(AlignmentResult {
+        timeline,
+        mean_path_cost: pruned.mean_path_cost,
+    })
+}
+
+/// Per-note confidence at a merged omission's sweep position: the note's
+/// own harmonic chroma pattern against the audio around its midpoint.
+fn omission_confidence(audio: &ChromaFeatures, pitch: u8, time: f64) -> f32 {
+    let total = audio.frames.len();
+    if total == 0 || audio.hop_time <= 0.0 {
+        return 0.0;
+    }
+    let mid = ((time / audio.hop_time)
+        .round()
+        .clamp(0.0, (total - 1) as f64)) as usize;
+    let pattern = note_chroma_pattern(pitch);
+    let mut best = 0.0_f64;
+    for offset in 0..=6_usize {
+        let frame = (mid + offset).saturating_sub(3).min(total - 1);
+        best = best.max(1.0 - cosine_cost(&audio.frames[frame], &pattern));
+    }
+    best.clamp(0.0, 1.0) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7171,5 +7706,85 @@ mod tests {
         assert_eq!(map.audio_frames[1], 11.0);
         assert_eq!(map.audio_frames[2], 15.0);
         assert_eq!(map.audio_time_at(1), 5.5);
+    }
+    #[test]
+    fn omitted_internal_measures_are_recovered_and_kept_through_the_hold() {
+        // Eight 2 s measures of quarter-note melody; the recording plays
+        // measures 1, 2, 5, 6, 7, 8 and omits printed measures 3 and 4
+        // (score 4.0..8.0 s). The ordinary alignment has to stretch four
+        // printed seconds across no audio; recovery must prune the omitted
+        // measures, re-align the performed material, then merge the omitted
+        // notes back in a short sweep before the next performed onset.
+        let mut score = Vec::new();
+        let pitches = [60u8, 62, 64, 65, 67, 69, 71, 72];
+        for k in 0..32 {
+            let start = 0.5 * k as f64;
+            score.push(note(pitches[k % pitches.len()], start, start + 0.5));
+        }
+        let mut performance: Vec<NoteEvent> = score
+            .iter()
+            .filter(|n| !(4.0..8.0).contains(&n.start_time))
+            .map(|n| {
+                let shift = if n.start_time >= 8.0 { 2.2 } else { 0.0 };
+                note(n.pitch, n.start_time - shift, n.end_time - shift)
+            })
+            .collect();
+        // Hold the last chord before the omission through the gap, as the
+        // Winter Carols recording does with its final chord and fermata.
+        if let Some(last) = performance
+            .iter_mut()
+            .find(|n| (n.start_time - 3.5).abs() < 1e-9)
+        {
+            last.end_time = 5.8;
+        }
+        let chroma = chroma_of(&render_harmonic(&performance, RATE));
+        let measures: Vec<(f64, f64)> = (0..8)
+            .map(|m| (m as f64 * 2.0, m as f64 * 2.0 + 2.0))
+            .collect();
+        let result = align_with_movements_recovering_omissions(
+            &score,
+            &chroma,
+            AlignmentOptions::default(),
+            &[],
+            &measures,
+        )
+        .unwrap();
+        let quality = result.quality(&chroma);
+        assert!(
+            quality.failures().is_empty(),
+            "recovered alignment must pass the guard: {}",
+            quality.summary()
+        );
+        assert_eq!(result.timeline.notes.len(), score.len());
+        let mut by_score = std::collections::BTreeMap::new();
+        for placed in &result.timeline.notes {
+            by_score.insert((placed.score_start * 1000.0).round() as i64, placed);
+        }
+        let before = by_score.get(&3500).expect("last note before the omission");
+        let after = by_score.get(&8000).expect("first note after the omission");
+        assert!(
+            (before.audio_start - 3.5).abs() < 0.15,
+            "last performed note before the gap stayed at {:.3}, expected ~3.5",
+            before.audio_start
+        );
+        assert!(
+            (after.audio_start - 5.8).abs() < 0.15,
+            "first performed note after the gap moved to {:.3}, expected ~5.8",
+            after.audio_start
+        );
+        assert!(
+            before.audio_end >= after.audio_start - 0.15,
+            "the last performed note must hold through the omission"
+        );
+        let omitted = by_score
+            .get(&6000)
+            .expect("omitted measure note stays in timeline");
+        assert!(
+            omitted.audio_start > before.audio_start && omitted.audio_start < after.audio_start,
+            "omitted notes sweep between the performed neighbours: {:.3} not in ({:.3}, {:.3})",
+            omitted.audio_start,
+            before.audio_start,
+            after.audio_start
+        );
     }
 }
