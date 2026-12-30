@@ -837,6 +837,7 @@ fn parse_raw_page_with_printed_meters(
     } else {
         repair_timing(&mut raw, &raw_measures, &walked_measures)
     };
+    repair_collapsed_printed_columns(&mut raw, &raw_measures);
 
     Ok(RawPage {
         raw,
@@ -962,7 +963,10 @@ fn expand_written_page_with(written: &WrittenPage, played: &[usize]) -> ParsedSc
     let mut notes_by_measure: std::collections::HashMap<u32, Vec<usize>> =
         std::collections::HashMap::new();
     for (index, meta) in written.sheet.iter().enumerate() {
-        notes_by_measure.entry(meta.measure).or_default().push(index);
+        notes_by_measure
+            .entry(meta.measure)
+            .or_default()
+            .push(index);
     }
     let mut pairs: Vec<(NoteEvent, SheetNoteMeta)> = Vec::new();
     let mut measures: Vec<MeasureSpan> = Vec::with_capacity(played.len());
@@ -1582,6 +1586,129 @@ fn repair_column_order(
     }
 }
 
+/// Repairs an OMR voice-merge defect inside a full-length measure:
+/// two printed columns on one staff are walked at the same onset even
+/// though the earlier column has room to sound before the later one.
+///
+/// Audiveris sometimes folds a short inner-voice note into the
+/// preceding voice as if it began on the next beat. In the Sweeter the
+/// Bells bar the eighth F4 printed between beat 2's F5 and beat 3's
+/// F5+C6 was walked at beat 3 alongside the chord; the recording
+/// strikes it half a beat earlier, on its own. The note's printed
+/// column (x 106) precedes the chord's (x 137), and a later column
+/// (beat 4) proves the clock advances past the chord. Moving the
+/// earlier column back by its own duration puts the eighth on the
+/// "and" of beat 2 without touching the bar's length or any later
+/// clock.
+///
+/// Conservative trigger: every sounding note in the measure carries
+/// `default-x`, columns are clustered at the existing chord tolerance,
+/// the collided columns are consecutive printed columns with the same
+/// onset, the later column is followed by a strictly later onset, and
+/// the moved column's duration fits after the previous column's onset.
+fn repair_collapsed_printed_columns(raw: &mut [RawNote], raw_measures: &[RawMeasure]) {
+    const EPS: f64 = 1e-6;
+    let measure_ids: Vec<u32> = raw_measures.iter().map(|m| m.measure).collect();
+    for (index, &measure_id) in measure_ids.iter().enumerate() {
+        let measure = &raw_measures[index];
+        if measure.end_q <= measure.start_q + EPS {
+            continue;
+        }
+        // Do not move notes that straddle a barline through a tie.
+        if raw.iter().any(|note| {
+            note.measure == measure_id
+                && (note.start_q < measure.start_q - EPS
+                    || note.start_q + note.dur_q > measure.end_q + EPS)
+        }) {
+            continue;
+        }
+        let indices: Vec<usize> = raw
+            .iter()
+            .enumerate()
+            .filter(|(_, note)| note.measure == measure_id)
+            .map(|(i, _)| i)
+            .collect();
+        if indices.is_empty()
+            || indices
+                .iter()
+                .any(|&i| raw[i].printed_x.is_none() || raw[i].dur_q <= 0.0)
+        {
+            continue;
+        }
+        // Group per staff into printed columns (chord mates share x).
+        let mut by_staff: std::collections::BTreeMap<u8, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for &i in &indices {
+            by_staff.entry(raw[i].staff).or_default().push(i);
+        }
+        for staff_indices in by_staff.values_mut() {
+            staff_indices.sort_by(|&a, &b| {
+                raw[a]
+                    .printed_x
+                    .partial_cmp(&raw[b].printed_x)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| {
+                        raw[a]
+                            .start_q
+                            .partial_cmp(&raw[b].start_q)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            });
+            // Columns: (min_x, min_start, max_dur, note indices).
+            let mut columns: Vec<(f32, f64, f64, Vec<usize>)> = Vec::new();
+            for &i in staff_indices.iter() {
+                let x = raw[i].printed_x.expect("checked above");
+                if let Some((min_x, min_start, max_dur, notes)) = columns.last_mut() {
+                    if x - *min_x <= PRINTED_COLUMN_GAP_TENTHS {
+                        *min_start = min_start.min(raw[i].start_q);
+                        *max_dur = max_dur.max(raw[i].dur_q);
+                        notes.push(i);
+                        continue;
+                    }
+                }
+                columns.push((x, raw[i].start_q, raw[i].dur_q, vec![i]));
+            }
+            for ci in 1..columns.len().saturating_sub(1) {
+                let (_, start, dur, ref notes) = columns[ci];
+                let (_, next_start, _, _) = columns[ci + 1];
+                let (_, prev_start, _, _) = columns[ci - 1];
+                if (start - next_start).abs() > EPS || start <= prev_start + EPS {
+                    continue;
+                }
+                let has_later = columns[ci + 2..]
+                    .iter()
+                    .any(|&(_, later_start, _, _)| later_start > next_start + EPS);
+                if !has_later {
+                    continue;
+                }
+                let candidate = next_start - dur;
+                if candidate <= prev_start + EPS || candidate <= measure.start_q + EPS {
+                    continue;
+                }
+                if candidate >= start - EPS {
+                    continue;
+                }
+                for &i in notes {
+                    raw[i].start_q = candidate;
+                    raw[i].position_q = ((candidate - measure.start_q) as f32).max(0.0);
+                    raw[i].measure_len_q = ((measure.end_q - measure.start_q) as f32).max(0.0);
+                    if std::env::var_os("SCORELINE_REPAIR_DEBUG").is_some() {
+                        eprintln!(
+                            "[column] m{} pitch {} moved from {:.3}q to {:.3}q (printed x {:.1})",
+                            measure_id,
+                            raw[i].pitch,
+                            start,
+                            candidate,
+                            raw[i].printed_x.unwrap_or(0.0)
+                        );
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
 /// Pads internal measures whose walked extent is short of their known
 /// meter (the declared `<time>` carried until the next change). OMR
 /// often drops a beamed figure at the end of a bar — leaving a 9/8 bar
@@ -1839,7 +1966,10 @@ mod tests {
         let e4 = note_xml("E", 4, 4, "");
         let f4 = note_xml("F", 4, 4, "");
         let xml = score(&[
-            ("1", &format!("<attributes><divisions>4</divisions></attributes>{c4}")),
+            (
+                "1",
+                &format!("<attributes><divisions>4</divisions></attributes>{c4}"),
+            ),
             (
                 "2",
                 &format!(
@@ -2132,11 +2262,11 @@ mod tests {
         // not overwrite the first (which dropped C4 from the score and
         // left it to be recovered at a wrong column/time).
         let open_c = note_xml("C", 4, 4, "<tie type=\"start\"/>");
-        let open_e = note_xml("E", 4, 4, "<tie type=\"start\"/>")
-            .replace("<note>", "<note><chord/>");
+        let open_e =
+            note_xml("E", 4, 4, "<tie type=\"start\"/>").replace("<note>", "<note><chord/>");
         let stop_c = note_xml("C", 4, 4, "<tie type=\"stop\"/>");
-        let stop_e = note_xml("E", 4, 4, "<tie type=\"stop\"/>")
-            .replace("<note>", "<note><chord/>");
+        let stop_e =
+            note_xml("E", 4, 4, "<tie type=\"stop\"/>").replace("<note>", "<note><chord/>");
         let d4 = note_xml("D", 4, 4, "");
         let xml = score(&[
             (
@@ -2814,13 +2944,7 @@ mod tests {
         assert_eq!(d3.end_time, 2.0);
     }
 
-    fn positioned_note(
-        step: &str,
-        octave: i32,
-        duration: u32,
-        x: f32,
-        extra: &str,
-    ) -> String {
+    fn positioned_note(step: &str, octave: i32, duration: u32, x: f32, extra: &str) -> String {
         format!(
             "<note default-x=\"{x}\">{extra}<pitch><step>{step}</step>\
              <octave>{octave}</octave></pitch><duration>{duration}</duration></note>"
@@ -2891,8 +3015,15 @@ mod tests {
             .expect("fermata E3");
         assert!((e3.start_time - 7.0).abs() < 1e-9);
         assert!((e3.end_time - 8.0).abs() < 1e-9);
-        let last = parsed.notes.iter().find(|n| n.pitch == 74).expect("closing D5");
-        assert_eq!(last.start_time, 8.0, "later bars shift with the repaired clock");
+        let last = parsed
+            .notes
+            .iter()
+            .find(|n| n.pitch == 74)
+            .expect("closing D5");
+        assert_eq!(
+            last.start_time, 8.0,
+            "later bars shift with the repaired clock"
+        );
         assert_eq!(last.end_time, 10.0);
     }
 
@@ -2920,8 +3051,77 @@ mod tests {
         assert_eq!(parsed.measures[4].start_time, 7.5);
         let a5 = parsed.notes.iter().find(|n| n.pitch == 81).expect("A5");
         assert_eq!(a5.start_time, 7.0, "side-by-side voice stays on beat 3");
-        let d5 = parsed.notes.iter().find(|n| n.pitch == 74).expect("closing D5");
+        let d5 = parsed
+            .notes
+            .iter()
+            .find(|n| n.pitch == 74)
+            .expect("closing D5");
         assert_eq!(d5.start_time, 7.5);
+    }
+
+    #[test]
+    fn a_collapsed_inner_eighth_moves_back_before_the_next_beat() {
+        // The Sweeter the Bells bar: voice 2's eighth F4 (printed
+        // between beat 2's F5 at x 75 and beat 3's F5+C6 at x 137) was
+        // folded into voice 1 and walked at beat 3 alongside the chord.
+        // The full bar walks 4/4, so the underfull-column repair does
+        // not fire; the printed column must move back by its own
+        // duration, leaving the chord and every later clock unchanged.
+        let tail = format!(
+            "{c5a}{g5a}{f5}{f4}             <backup><duration>5</duration></backup>\
+             <forward><duration>4</duration></forward>\
+             {f5b}{c6}{c5b}{a5}             <backup><duration>8</duration></backup>\
+             {c3}{a3}\
+             <note default-x=\"75\"><rest/><duration>2</duration></note>\
+             <note default-x=\"136\"><rest/><duration>4</duration></note>",
+            c5a = positioned_note("C", 5, 2, 14.0, ""),
+            g5a = positioned_note("G", 5, 2, 14.0, "<chord/>"),
+            f5 = positioned_note("F", 5, 2, 75.0, ""),
+            f4 = positioned_note("F", 4, 1, 106.0, ""),
+            f5b = positioned_note("F", 5, 2, 137.0, ""),
+            c6 = positioned_note("C", 6, 2, 137.0, "<chord/>"),
+            c5b = positioned_note("C", 5, 2, 186.0, ""),
+            a5 = positioned_note("A", 5, 2, 186.0, "<chord/>"),
+            c3 = positioned_note("C", 3, 1, 14.0, ""),
+            a3 = positioned_note("A", 3, 1, 44.0, ""),
+        );
+        let xml = positioned_score(&tail);
+        let parsed = parse_musicxml(&xml).expect("parses");
+        assert_eq!(parsed.measures.len(), 5);
+        assert_eq!(parsed.measures[3].start_time, 6.0);
+        assert_eq!(parsed.measures[3].length_q, 4.0);
+        assert_eq!(parsed.measures[3].duration, 2.0);
+        assert_eq!(parsed.measures[4].start_time, 8.0);
+        let f4 = parsed
+            .notes
+            .iter()
+            .find(|note| note.pitch == 65)
+            .expect("F4 eighth");
+        assert!(
+            (f4.start_time - 6.75).abs() < 1e-9 && (f4.end_time - 7.0).abs() < 1e-9,
+            "F4 must sit on the and of beat 2, got {:.3}-{:.3}",
+            f4.start_time,
+            f4.end_time
+        );
+        let f5b = parsed
+            .notes
+            .iter()
+            .find(|note| note.pitch == 77 && note.start_time > 6.5)
+            .expect("beat 3 F5");
+        assert!((f5b.start_time - 7.0).abs() < 1e-9);
+        assert!((f5b.end_time - 7.5).abs() < 1e-9);
+        let a5 = parsed
+            .notes
+            .iter()
+            .find(|note| note.pitch == 81)
+            .expect("A5");
+        assert!((a5.start_time - 7.5).abs() < 1e-9);
+        let closing = parsed
+            .notes
+            .iter()
+            .find(|note| note.pitch == 74)
+            .expect("closing D5");
+        assert_eq!(closing.start_time, 8.0, "later bars keep their clock");
     }
 
     #[test]
