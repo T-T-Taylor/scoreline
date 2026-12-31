@@ -4575,15 +4575,19 @@ fn assign_onsets_to_attacks(
         // alone (a repeated pitch under a sustained harmony still
         // belongs there); moving the onset away from the warp needs
         // onset evidence that this pitch actually rises at the attack.
-        if deviation <= 0.06 {
-            return presence;
-        }
         let mut distinct: Vec<usize> = members
             .iter()
             .map(|&m| usize::from(aligned[m].pitch % 12))
             .collect();
         distinct.sort_unstable();
         distinct.dedup();
+        // A single repeated pitch under a sustained harmony may still
+        // belong at the raw warp's attack on presence alone; a chord
+        // sitting on a held harmony needs some of its pitches to
+        // actually rise there, or an earlier real chord attack wins.
+        if deviation <= 0.06 && distinct.len() < 2 {
+            return presence;
+        }
         let shape = if distinct.len() >= 2 {
             0.75 + 0.25 * evidence
         } else {
@@ -7311,6 +7315,70 @@ mod tests {
                 "the second group must not reuse attack 0.50: {knots:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_chord_parked_on_a_sustained_attack_moves_to_its_earlier_real_strike() {
+        // The 12:14 boundary: the raw warp parks a chord on a later
+        // attack where its pitches are only still sounding from the
+        // earlier strike (the bass re-articulates one chord tone, so
+        // the attack detector fires there too). A chord must not be
+        // carried by presence alone at a sustain; the earlier attack
+        // where its pitches actually rise is the onset, leaving the
+        // later attack free for the following group.
+        const HOP: f64 = 0.01;
+        let total = 180_usize;
+        let mut frames = vec![[0.0_f32; 12]; total];
+        for f in 20..55 {
+            frames[f][0] = 1.0; // C
+        }
+        // Target chord G+Bb+D strikes at 0.60 and is held through
+        // 1.10; the attack at 0.90 is a sustained re-articulation of
+        // the same harmony (no rise for the chord's pitches).
+        for f in 60..110 {
+            frames[f][7] = 1.0;
+            frames[f][10] = 1.0;
+            frames[f][2] = 1.0;
+        }
+        for f in 120..150 {
+            frames[f][4] = 1.0; // E
+        }
+        for f in 140..165 {
+            frames[f][5] = 1.0; // F
+        }
+        let note = |pitch: u8, score: f64, audio: f64, confidence: f32| AlignedNoteEvent {
+            pitch,
+            audio_start: audio,
+            audio_end: audio + 0.25,
+            score_start: score,
+            score_end: score + 0.25,
+            velocity: 90,
+            track: 0,
+            confidence,
+        };
+        // Raw warp put the G+Bb+D chord at 0.90 (one attack late),
+        // while the other groups sit on their own attacks.
+        let aligned = vec![
+            note(60, 0.10, 0.20, 1.0),
+            note(67, 0.50, 0.90, 0.4),
+            note(70, 0.50, 0.90, 0.2),
+            note(62, 0.50, 0.90, 1.0),
+            note(64, 0.90, 1.20, 1.0),
+            note(65, 1.20, 1.40, 1.0),
+        ];
+        let attacks = [0.20, 0.60, 0.90, 1.20, 1.40];
+        let knots = assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &attacks);
+        let chord_knots: Vec<f64> = knots
+            .iter()
+            .filter(|(score, _)| (score - 0.50).abs() < 1e-9)
+            .map(|(_, delta)| delta + 0.90)
+            .collect();
+        assert_eq!(chord_knots.len(), 1, "chord members share one onset knot: {knots:?}");
+        assert!(
+            (chord_knots[0] - 0.60).abs() < 0.03,
+            "chord must move to its earlier real strike at 0.60, got {:.3} ({knots:?})",
+            chord_knots[0]
+        );
     }
 
     #[test]
