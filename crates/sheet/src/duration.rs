@@ -185,6 +185,12 @@ struct RecoveredHead {
     /// Earlier same-pitch notes whose inflated/merged tie window this
     /// recovered attack splits when the print shows no tie curve.
     split_held: Vec<usize>,
+    /// Projected score starts of this recovered head's tied
+    /// continuation heads (also dropped by the OMR). They are merged
+    /// into this note's held window rather than recovered as fresh
+    /// attacks; their latest start sets the boundary for this note's
+    /// end, so the tie sounds for its whole printed duration.
+    tie_stops: Vec<f64>,
 }
 
 /// Turns unmatched detected noteheads in played measures into real
@@ -229,7 +235,24 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
         })
     };
     let mut recovered: Vec<RecoveredHead> = Vec::new();
-    for (head_index, head) in strip.heads.iter().enumerate() {
+    // Walk the detected heads left to right: a printed tie's
+    // continuation sits to the right of its start, so the start must
+    // already be in `recovered` when the continuation is judged.
+    let mut head_order: Vec<usize> = (0..strip.heads.len()).collect();
+    head_order.sort_by(|&a, &b| {
+        strip.heads[a]
+            .cx
+            .partial_cmp(&strip.heads[b].cx)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                strip.heads[a]
+                    .cy
+                    .partial_cmp(&strip.heads[b].cy)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    for head_index in head_order {
+        let head = &strip.heads[head_index];
         if head.matched || !crate::layer::head_can_light(head) {
             continue;
         }
@@ -396,6 +419,45 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
             })
             .collect();
         let has_column_mate = !chord_mates.is_empty();
+        // A printed tie arc is decisive even at the held note's
+        // release boundary: the fraction clock can place the tie-stop
+        // head a hair inside the boundary margin where the dropped-run
+        // exemption would otherwise recover it as a fresh attack.
+        let tied_into_existing = score.notes.iter().enumerate().any(|(index, note)| {
+            if note.pitch != pitch as u8 || note.track != track {
+                return false;
+            }
+            let Some(Some(spot)) = strip.notes.get(index) else {
+                return false;
+            };
+            spot.x < head.cx - 1.0
+                && note.start_time < start_time - 1e-4
+                && start_time < note.end_time + boundary_margin
+                && printed_tie_bridge(strip, spot, head, space, rows)
+        });
+        if tied_into_existing {
+            continue;
+        }
+        // A printed tie can join two heads the OMR dropped in the same
+        // measure. The first is recovered as a fresh attack; when the
+        // tie arc actually bridges the gap to a later same-pitch head,
+        // that later head is its continuation (a hold, not a new
+        // attack) and must not become a second score note. Skipping it
+        // leaves the held note ending at the next real attack in the
+        // measure (or the measure end), so its highlight stays lit
+        // through the whole tied hold instead of re-lighting the stop.
+        if let Some(tie_start) = recovered.iter_mut().find(|entry| {
+            entry.measure == box_.measure
+                && entry.note.pitch == pitch as u8
+                && entry.note.track == track
+                && entry.spot.x < head.cx - 1.0
+                && entry.note.start_time < start_time - 1e-4
+                && start_time < entry.note.end_time - boundary_margin
+                && printed_tie_bridge(strip, &entry.spot, head, entry.space, rows)
+        }) {
+            tie_start.tie_stops.push(start_time);
+            continue;
+        }
         let held_notes: Vec<(usize, f64, f64)> = score
             .notes
             .iter()
@@ -554,6 +616,7 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
             spot,
             space,
             split_held,
+            tie_stops: Vec::new(),
         });
     }
     if recovered.is_empty() {
@@ -566,7 +629,7 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
     let keep_run: Vec<bool> = (0..recovered.len())
         .map(|index| {
             let entry = &recovered[index];
-            if !entry.split_held.is_empty() {
+            if !entry.split_held.is_empty() || !entry.tie_stops.is_empty() {
                 return true;
             }
             recovered.iter().enumerate().any(|(other_index, other)| {
@@ -627,16 +690,24 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
         meta,
         spot,
         space,
+        tie_stops,
         ..
     } in recovered
     {
         let span = score.measures.iter().find(|s| s.measure == measure_id).copied();
         let mut end_time = span.map_or(note.end_time, |s| s.start_time + s.duration);
+        // A merged tie's continuation column is not an attack; the
+        // held note ends at the next real printed event after the
+        // last tied head (or at the measure end).
+        let end_after = tie_stops
+            .iter()
+            .copied()
+            .fold(note.start_time, f64::max);
         if let Some(starts) = starts_by_measure.get(&measure_id) {
             if let Some(next) = starts
                 .iter()
                 .copied()
-                .filter(|&start| start > note.start_time + 0.03)
+                .filter(|&start| start > end_after + 0.03)
                 .fold(None, |best: Option<f64>, start| {
                     Some(best.map_or(start, |best| best.min(start)))
                 })
@@ -1428,6 +1499,101 @@ mod tests {
         assert_eq!(strip.notes.len(), 1, "no spots invented for continuations");
         assert_eq!(strip.unmatched_heads, 2);
         assert!(strip.heads.iter().all(|head| !head.matched));
+    }
+
+    #[test]
+    fn a_tie_stop_at_the_release_boundary_is_not_recovered_as_a_new_attack() {
+        // The fraction clock can put a printed tie-stop head a hair
+        // before its held note's end (inside the release-boundary
+        // margin). A real tie curve still marks it as a continuation,
+        // not a fresh attack at the boundary (the 12:42 column).
+        let mut strip = recovery_strip(vec![recovery_head(106.0, 45.0)]);
+        let width = strip.width as usize;
+        for x in 46..=122_usize {
+            for y in [43_usize, 44] {
+                let index = (y * width + x) * 4;
+                strip.rgba[index] = 20;
+                strip.rgba[index + 1] = 20;
+                strip.rgba[index + 2] = 20;
+                strip.rgba[index + 3] = 255;
+            }
+        }
+        let mut score = measure_score();
+        score.notes[0].end_time = 1.9;
+        recover_omitted_heads(&mut score, &mut strip);
+        assert_eq!(score.notes.len(), 1, "tie stop stays merged");
+        assert_eq!(strip.notes.len(), 1, "no spot invented for the tie stop");
+        assert_eq!(strip.unmatched_heads, 1);
+        assert!(!strip.heads[0].matched);
+    }
+
+    #[test]
+    fn a_tie_between_recovered_heads_extends_the_held_note_instead_of_adding_the_stop() {
+        // The 12:14 measure: the OMR dropped a beamed bass run, and
+        // its last two same-pitch heads are joined by a printed tie
+        // (a C3 eighth tied to a C3 quarter). Recovering both as fresh
+        // attacks re-lights the tie's stop head as if the held note
+        // were struck again, and steals the next measure's onset.
+        // With the printed tie arc bridging them, only the tie's start
+        // is recovered; the stop stays unclaimed for the layer's
+        // tie-continuation claim, and the held note's window runs
+        // through the whole tied duration.
+        let mut head_a = recovery_head(106.0, 45.0);
+        head_a.cx = 106.0;
+        let mut strip = recovery_strip(vec![head_a, recovery_head(128.0, 45.0)]);
+        let width = strip.width as usize;
+        for x in 46..=124_usize {
+            for y in [43_usize, 44] {
+                let index = (y * width + x) * 4;
+                strip.rgba[index] = 20;
+                strip.rgba[index + 1] = 20;
+                strip.rgba[index + 2] = 20;
+                strip.rgba[index + 3] = 255;
+            }
+        }
+        let mut score = measure_score();
+        recover_omitted_heads(&mut score, &mut strip);
+        assert_eq!(score.notes.len(), 2, "only the tie's start becomes a note");
+        assert_eq!(score.sheet.len(), 2);
+        assert_eq!(strip.notes.len(), 2, "spots stay 1:1 with the score");
+        assert_eq!(strip.unmatched_heads, 1, "the tie stop stays for the layer claim");
+        assert!(strip.heads[0].matched, "tie start head is recovered");
+        assert!(!strip.heads[1].matched, "tie stop head is not lit as a fresh attack");
+        let held = &score.notes[1];
+        assert_eq!(held.pitch, 65, "recovered head sits on F4");
+        assert!(
+            (held.start_time - 1.843).abs() < 0.02,
+            "tie start at its printed column: {}",
+            held.start_time
+        );
+        assert!(
+            (held.end_time - 3.0).abs() < 1e-9,
+            "tie start holds through the tie stop to the measure end: {}",
+            held.end_time
+        );
+    }
+
+    #[test]
+    fn a_repeated_pitch_recovered_pair_without_a_tie_arc_stays_two_attacks() {
+        // Same shape without a printed tie curve: two same-pitch
+        // dropped heads are ordinary repeated attacks and both must
+        // be recovered.
+        let mut strip = recovery_strip(vec![
+            recovery_head(106.0, 45.0),
+            recovery_head(128.0, 45.0),
+        ]);
+        let mut score = measure_score();
+        recover_omitted_heads(&mut score, &mut strip);
+        assert_eq!(score.notes.len(), 3, "both repeated heads become notes");
+        assert_eq!(strip.notes.len(), 3);
+        assert!(strip.heads.iter().all(|head| head.matched));
+        assert_eq!(score.notes[1].pitch, 65);
+        assert_eq!(score.notes[2].pitch, 65);
+        assert!(
+            (score.notes[1].end_time - score.notes[2].start_time).abs() < 1e-9,
+            "the first attack ends at the second's onset"
+        );
+        assert!((score.notes[2].end_time - 3.0).abs() < 1e-9);
     }
 
     #[test]
