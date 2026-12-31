@@ -125,6 +125,68 @@ fn white_midi(step: u8, octave: i8) -> i32 {
     (i32::from(octave) + 1) * 12 + WHITE_SEMITONES[usize::from(step.min(6))]
 }
 
+/// Does a printed tie curve bridge the gap between an earlier note's
+/// head and a later same-pitch head? A real tie is a thin arc crossing
+/// the whole gap; a stem flag — the common OMR false-tie trigger, a
+/// curved stroke pointing toward the next head — covers only the left
+/// part and never reaches the later head's edge. Requiring ink across
+/// the middle of the gap distinguishes the printed tie from the flag.
+fn printed_tie_bridge(
+    strip: &SheetStrip,
+    from: &NoteSpot,
+    to: &crate::ink::Head,
+    space: f32,
+    rows: &[f32],
+) -> bool {
+    if from.pixels.is_empty() || to.pixels.is_empty() {
+        return false;
+    }
+    let Some(from_max_x) = from.pixels.iter().map(|p| p.0).max() else {
+        return false;
+    };
+    let Some(to_min_x) = to.pixels.iter().map(|p| p.0).min() else {
+        return false;
+    };
+    let gap_len = to_min_x - from_max_x - 1;
+    if gap_len < 4 {
+        return false;
+    }
+    let margin = (((gap_len as f32) * 0.15).ceil() as i32)
+        .max(2)
+        .min(gap_len / 3);
+    let x0 = from_max_x + 1 + margin;
+    let x1 = to_min_x - 1 - margin;
+    if x1 < x0 {
+        return false;
+    }
+    let center = (from.y + to.cy) * 0.5;
+    let reach = space * 4.0;
+    let y0 = ((center - reach).floor() as i64).max(0);
+    let y1 = ((center + reach).ceil() as i64).min(i64::from(strip.height) - 1);
+    let on_staff_line = |y: i64| rows.iter().any(|&row| (y as f32 - row).abs() <= 2.5);
+    let mut columns = 0_i32;
+    let mut covered = 0_i32;
+    for x in x0..=x1 {
+        columns += 1;
+        if (y0..=y1).any(|y| !on_staff_line(y) && is_dark(strip, i64::from(x), y)) {
+            covered += 1;
+        }
+    }
+    columns > 0 && covered * 100 >= columns * 85
+}
+
+struct RecoveredHead {
+    head_index: usize,
+    measure: u32,
+    note: NoteEvent,
+    meta: SheetNoteMeta,
+    spot: NoteSpot,
+    space: f32,
+    /// Earlier same-pitch notes whose inflated/merged tie window this
+    /// recovered attack splits when the print shows no tie curve.
+    split_held: Vec<usize>,
+}
+
 /// Turns unmatched detected noteheads in played measures into real
 /// score notes before alignment. Only heads that pass the same
 /// notehead-shape gate the highlighter uses are recovered; heads near
@@ -166,7 +228,7 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
             !spot.pixels.is_empty() && spot.x >= box_.x0 && spot.x < box_.x1
         })
     };
-    let mut recovered: Vec<(usize, u32, NoteEvent, SheetNoteMeta, NoteSpot, f32)> = Vec::new();
+    let mut recovered: Vec<RecoveredHead> = Vec::new();
     for (head_index, head) in strip.heads.iter().enumerate() {
         if head.matched || !crate::layer::head_can_light(head) {
             continue;
@@ -312,7 +374,29 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
         let seconds_per_px = (box_.score_end - box_.score_start) / f64::from(width);
         let boundary_margin = f64::from(space * 0.5) * seconds_per_px;
         let track = ref_note.track;
-        let held_through = score
+        // Existing notes sharing this head's printed column: abutting
+        // heads in a chord can sit a second apart (~1.2 staff spaces),
+        // and their onset is the column's true printed onset. The
+        // box-fraction clock drifts slightly inside the measure, so a
+        // recovered chord member snaps to its mates.
+        let chord_column_tolerance = f64::from(space * 2.5 * seconds_per_px as f32).max(0.12);
+        let chord_mates: Vec<usize> = score
+            .notes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, note)| {
+                let spot = strip.notes.get(index)?.as_ref()?;
+                if box_at_x(spot.x) != Some(box_index) {
+                    return None;
+                }
+                if (spot.x - head.cx).abs() > space * 1.6 {
+                    return None;
+                }
+                ((note.start_time - start_time).abs() <= chord_column_tolerance).then_some(index)
+            })
+            .collect();
+        let has_column_mate = !chord_mates.is_empty();
+        let held_notes: Vec<(usize, f64, f64)> = score
             .notes
             .iter()
             .enumerate()
@@ -325,11 +409,16 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
                     && spot.x < head.cx - 1.0
                     && note.start_time < start_time - 1e-4
                     && start_time < note.end_time - boundary_margin)
-                    .then_some(note.end_time)
+                    .then_some((index, note.start_time, note.end_time))
             })
+            .collect();
+        let held_through = held_notes
+            .iter()
+            .map(|&(_, _, end_time)| end_time)
             .fold(None, |best: Option<f64>, end| {
                 Some(best.map_or(end, |best| best.max(end)))
             });
+        let mut split_held: Vec<usize> = Vec::new();
         let start_time = match held_through {
             Some(end_time) if starts_dropped_run => {
                 // The printed column is the release boundary, not a tie
@@ -339,7 +428,55 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
                 // sounds).
                 start_time.max(end_time)
             }
-            Some(_) => continue,
+            Some(_) => {
+                // Same pitch still sounding under its merged window:
+                // only a real printed tie curve makes this a tie-stop
+                // continuation. A stem flag can look like a tie to the
+                // OMR parser (the 11:33 chord's F5): the print shows no
+                // bridge, so the chord re-attacks the pitch and the
+                // continuation head must sound — split the held note at
+                // the chord's onset and recover the chord member.
+                let tied = held_notes.iter().any(|&(index, _, _)| {
+                    strip
+                        .notes
+                        .get(index)
+                        .and_then(|spot| spot.as_ref())
+                        .is_some_and(|spot| printed_tie_bridge(strip, spot, head, space, rows))
+                });
+                // Only the flag-misread-as-tie shape: the candidate is
+                // an open head (the following half/whole note the flag
+                // was read as tied into) carrying a chord-mate column.
+                // Filled same-pitch heads under a long window are the
+                // ordinary tied-chord shape and keep their merge.
+                if tied
+                    || !has_column_mate
+                    || head.kind != crate::ink::HeadKind::Hollow
+                {
+                    continue;
+                }
+                let chord_onset = chord_mates
+                    .iter()
+                    .map(|&index| score.notes[index].start_time)
+                    .filter(|&onset| {
+                        held_notes
+                            .iter()
+                            .any(|&(_, start, end)| onset > start + 1e-4 && onset < end - 1e-4)
+                    })
+                    .min_by(|a, b| {
+                        (a - start_time)
+                            .abs()
+                            .partial_cmp(&(b - start_time).abs())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                let onset = chord_onset.unwrap_or(start_time);
+                split_held = held_notes
+                    .iter()
+                    .filter_map(|&(index, start, end)| {
+                        (onset > start + 1e-4 && onset < end - 1e-4).then_some(index)
+                    })
+                    .collect();
+                onset
+            }
             None => start_time,
         };
         let measure_frac = if span.duration > 0.0 {
@@ -409,7 +546,15 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
             origin: NoteSpotOrigin::HeadInk,
             track,
         };
-        recovered.push((head_index, box_.measure, note, meta, spot, space));
+        recovered.push(RecoveredHead {
+            head_index,
+            measure: box_.measure,
+            note,
+            meta,
+            spot,
+            space,
+            split_held,
+        });
     }
     if recovered.is_empty() {
         return;
@@ -420,12 +565,15 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
     // squeaks past the head gate must not invent a note in the score.
     let keep_run: Vec<bool> = (0..recovered.len())
         .map(|index| {
-            let (_, measure, _, meta, spot, space) = &recovered[index];
-            recovered.iter().enumerate().any(|(other_index, (_, other_measure, _, other_meta, other_spot, _))| {
+            let entry = &recovered[index];
+            if !entry.split_held.is_empty() {
+                return true;
+            }
+            recovered.iter().enumerate().any(|(other_index, other)| {
                 other_index != index
-                    && other_measure == measure
-                    && other_meta.staff == meta.staff
-                    && (other_spot.x - spot.x).abs() <= space * 4.5
+                    && other.measure == entry.measure
+                    && other.meta.staff == entry.meta.staff
+                    && (other.spot.x - entry.spot.x).abs() <= entry.space * 4.5
             })
         })
         .collect();
@@ -438,6 +586,19 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
     let recovered = kept;
     if recovered.is_empty() {
         return;
+    }
+    // Split false-tie held windows before inserting the recovered notes
+    // (the held indexes refer to the pre-insertion list).
+    for entry in &recovered {
+        for &held_index in &entry.split_held {
+            if let Some(held) = score.notes.get_mut(held_index) {
+                if entry.note.start_time > held.start_time + 1e-4
+                    && entry.note.start_time < held.end_time
+                {
+                    held.end_time = entry.note.start_time;
+                }
+            }
+        }
     }
     // End each recovered note at the next printed event in its measure.
     let mut starts_by_measure: HashMap<u32, Vec<f64>> = HashMap::new();
@@ -453,13 +614,22 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
                 .push(note.start_time);
         }
     }
-    for (_, measure_id, note, _, _, _) in &recovered {
+    for entry in &recovered {
         starts_by_measure
-            .entry(*measure_id)
+            .entry(entry.measure)
             .or_default()
-            .push(note.start_time);
+            .push(entry.note.start_time);
     }
-    for (head_index, measure_id, mut note, meta, spot, space) in recovered {
+    for RecoveredHead {
+        head_index,
+        measure: measure_id,
+        mut note,
+        meta,
+        spot,
+        space,
+        ..
+    } in recovered
+    {
         let span = score.measures.iter().find(|s| s.measure == measure_id).copied();
         let mut end_time = span.map_or(note.end_time, |s| s.start_time + s.duration);
         if let Some(starts) = starts_by_measure.get(&measure_id) {
@@ -1230,14 +1400,27 @@ mod tests {
     fn a_tie_continuation_head_is_not_recovered_as_a_new_attack() {
         // Two printed tie-stop heads on the same pitch row while the
         // held note (pitch 65, 0..2.5s) still sounds are continuations
-        // of that note, not a dropped beamed run: recovery must leave
-        // them for the tie-continuation claim instead of inventing
-        // fresh attacks at the later columns.
+        // of that note, not a dropped beamed run: once a printed tie
+        // arc actually bridges the heads, recovery must leave them for
+        // the tie-continuation claim instead of inventing fresh
+        // attacks at the later columns.
         let heads: Vec<_> = [106.0_f32, 128.0]
             .into_iter()
             .map(|x| recovery_head(x, 45.0))
             .collect();
         let mut strip = recovery_strip(heads);
+        // The printed tie curve spanning from the held head to the
+        // tie stops, clear of the staff lines at rows 40 and 50.
+        let width = strip.width as usize;
+        for x in 46..=122_usize {
+            for y in [43_usize, 44] {
+                let index = (y * width + x) * 4;
+                strip.rgba[index] = 20;
+                strip.rgba[index + 1] = 20;
+                strip.rgba[index + 2] = 20;
+                strip.rgba[index + 3] = 255;
+            }
+        }
         let mut score = measure_score();
         score.notes[0].end_time = 2.5;
         recover_omitted_heads(&mut score, &mut strip);
@@ -1245,6 +1428,73 @@ mod tests {
         assert_eq!(strip.notes.len(), 1, "no spots invented for continuations");
         assert_eq!(strip.unmatched_heads, 2);
         assert!(strip.heads.iter().all(|head| !head.matched));
+    }
+
+    #[test]
+    fn a_false_tie_chord_member_is_recovered_and_splits_the_held_note() {
+        // The 11:33 chord: the OMR parser read the preceding eighth
+        // note's stem flag as a tie and merged its F5 window through
+        // the following half-note chord, leaving the chord's F5 head
+        // dark while the earlier F5 lit. With no printed tie curve
+        // bridging the heads, recovery must treat the chord head as a
+        // new attack at the chord's onset and shorten the held note.
+        let mut head = recovery_head(100.0, 45.0);
+        head.kind = crate::ink::HeadKind::Hollow;
+        let mut strip = recovery_strip(vec![head]);
+        // An existing chord mate on the same printed column. Its staff
+        // row is far enough above the recovered head that orphan
+        // adoption's radius does not cover it.
+        let mate_spot = NoteSpot {
+            x: 100.0,
+            y: 15.0,
+            half_w: 6.0,
+            half_h: 4.0,
+            pixels: vec![(99, 14), (100, 14)],
+            origin: NoteSpotOrigin::HeadInk,
+            track: 0,
+        };
+        strip.notes.push(Some(mate_spot));
+        strip.note_space.push(Some(10.0));
+        let mut score = measure_score();
+        score.notes[0].end_time = 2.5;
+        score.notes.push(NoteEvent {
+            pitch: 76,
+            start_time: 1.5,
+            end_time: 3.0,
+            velocity: 100,
+            track: 0,
+            instrument: None,
+        });
+        let mut mate_meta = score.sheet[0].clone();
+        mate_meta.step = 2; // E5
+        mate_meta.octave = 5;
+        mate_meta.position_q = 1.5;
+        score.sheet.push(mate_meta);
+        recover_omitted_heads(&mut score, &mut strip);
+        assert_eq!(score.notes.len(), 3, "the chord's F5 becomes a note");
+        assert_eq!(score.sheet.len(), 3);
+        assert_eq!(strip.notes.len(), 3, "spots stay 1:1 with the score");
+        assert_eq!(strip.note_space.len(), 3);
+        assert!(strip.heads.iter().all(|head| head.matched));
+        let held = &score.notes[0];
+        assert_eq!(held.pitch, 65);
+        assert!(
+            (held.end_time - 1.5).abs() < 1e-9,
+            "held note ends at the chord onset: {}",
+            held.end_time
+        );
+        let recovered = score
+            .notes
+            .iter()
+            .find(|note| note.start_time > 1.0 && note.pitch == 65)
+            .expect("recovered chord F4");
+        assert_eq!(recovered.pitch, 65, "chord head reads F4");
+        assert!(
+            (recovered.start_time - 1.5).abs() < 1e-9,
+            "recovered at the chord's printed onset: {}",
+            recovered.start_time
+        );
+        assert!(recovered.end_time > recovered.start_time + 1.0);
     }
 
     #[test]
