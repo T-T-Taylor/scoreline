@@ -4570,10 +4570,14 @@ fn head_ink_shape_stats(pixels: &[(i32, i32)], space: f32) -> HeadShape {
     // bandwidth that the solid branch already absorbs). Thick rings
     // are exactly the heads whose counters never seal detection (a
     // ring bisected by a staff line, fused with a stem), so chord
-    // completion needs this third band to light them.
+    // completion needs this third band to light them. Whole notes in
+    // Maestro are the extreme case: the glyph's fat side walls and
+    // narrow tall counter (plus a fused ledger line) measured fill
+    // ≈ 0.62, centre_fill ≈ 0.25, so the band reaches a little past
+    // the half-note rings' bulk to keep those printed heads lightable.
     let passed = (fill >= 0.42 && centre_fill >= 0.5)
         || (fill <= 0.62 && centre_fill <= 0.2)
-        || ((0.38..=0.62).contains(&fill) && (0.2..=0.45).contains(&centre_fill));
+        || ((0.38..=0.70).contains(&fill) && (0.2..=0.45).contains(&centre_fill));
     HeadShape {
         width_sp: width,
         height_sp: height,
@@ -6055,6 +6059,45 @@ mod tests {
             !head_ink_shape(&stem_only, space),
             "a bare stem is not a head"
         );
+    }
+
+    #[test]
+    fn completion_accepts_a_fat_whole_note_ring() {
+        // Maestro whole notes print a fat-walled oval with a tall,
+        // narrow counter; with the glyph's ledger line fused in, the
+        // ink window measures fill ~0.62 and centre_fill ~0.25 —
+        // past the thin-ring ceiling, just under the old thick-ring
+        // fill cap. The glyph path must take this shape as a head,
+        // or the whole note never enters the ghost pass and stays
+        // dark beside the sounding melody (the 702.25 s report).
+        let space = 25.0_f32;
+        let mut pixels = Vec::new();
+        for y in 0..23 {
+            for x in 0..33 {
+                let in_hole = (10..23).contains(&x) && (1..22).contains(&y);
+                if !in_hole {
+                    pixels.push((x, y));
+                }
+            }
+        }
+        let width = 33.0;
+        let height = 23.0;
+        let fill = pixels.len() as f32 / (width * height);
+        let cx0 = 33 / 4;
+        let cx1 = 32 - 33 / 4;
+        let cy0 = 23 / 4;
+        let cy1 = 22 - 23 / 4;
+        let centre_area = (cx1 - cx0 + 1) * (cy1 - cy0 + 1);
+        let centre_ink = pixels
+            .iter()
+            .filter(|&&(x, y)| x >= cx0 && x <= cx1 && y >= cy0 && y <= cy1)
+            .count();
+        let centre_fill = centre_ink as f32 / centre_area as f32;
+        assert!(
+            fill > 0.62 && fill <= 0.70 && (0.2..=0.45).contains(&centre_fill),
+            "fixture must sit past the old thick-ring cap: fill={fill:.3} centre_fill={centre_fill:.3}"
+        );
+        assert!(head_ink_shape(&pixels, space), "a fat whole-note ring is a head");
     }
 
     #[test]
