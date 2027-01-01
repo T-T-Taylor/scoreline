@@ -949,7 +949,8 @@ fn parse_raw_page_with_printed_meters(
     // the OMR walk left short, never splitting tied notes themselves.
     let mut raw_measures = raw_measures;
     let mut walked_measures = walked_measures;
-    if let Some(bar_q) = majority_bar_q(&walked_measures) {
+    let majority_bar = majority_bar_q(&walked_measures);
+    if let Some(bar_q) = majority_bar {
         repair_column_order(&mut raw, &mut raw_measures, &mut walked_measures, bar_q);
     }
     pad_underfull_meter_measures(&mut raw, &mut raw_measures, &mut walked_measures);
@@ -960,7 +961,7 @@ fn parse_raw_page_with_printed_meters(
     } else {
         repair_timing(&mut raw, &raw_measures, &walked_measures)
     };
-    repair_collapsed_printed_columns(&mut raw, &raw_measures);
+    repair_collapsed_printed_columns(&mut raw, &raw_measures, majority_bar);
     // Drop OMR notes that are actually printed time-signature glyphs
     // (a meter change read as a half/whole note). The padded measure
     // clock stays; the sheet layer recovers the real printed heads.
@@ -1755,12 +1756,27 @@ fn repair_column_order(
 /// "and" of beat 2 without touching the bar's length or any later
 /// clock.
 ///
+/// The symmetric case is an inner voice whose rest was dropped before
+/// its final printed column: the later column was walked at the earlier
+/// column's onset and left a gap before the barline. In a full-length
+/// bar, when the last two printed columns collide, the later column's
+/// duration fits ending exactly on the barline, and moving it there is
+/// strictly later than its walked onset, the column moves to that final
+/// slot (restoring the missing rest before it). Underfull bars keep
+/// side-by-side engraving offsets simultaneous.
+///
 /// Conservative trigger: every sounding note in the measure carries
 /// `default-x`, columns are clustered at the existing chord tolerance,
 /// the collided columns are consecutive printed columns with the same
-/// onset, the later column is followed by a strictly later onset, and
-/// the moved column's duration fits after the previous column's onset.
-fn repair_collapsed_printed_columns(raw: &mut [RawNote], raw_measures: &[RawMeasure]) {
+/// onset, the later column is followed by a strictly later onset (or,
+/// for the final column, the bar is full-length and the column fits on
+/// the barline), and the moved column's duration fits after the
+/// previous column's onset.
+fn repair_collapsed_printed_columns(
+    raw: &mut [RawNote],
+    raw_measures: &[RawMeasure],
+    majority_bar: Option<f64>,
+) {
     const EPS: f64 = 1e-6;
     let measure_ids: Vec<u32> = raw_measures.iter().map(|m| m.measure).collect();
     for (index, &measure_id) in measure_ids.iter().enumerate() {
@@ -1858,6 +1874,42 @@ fn repair_collapsed_printed_columns(raw: &mut [RawNote], raw_measures: &[RawMeas
                     }
                 }
                 break;
+            }
+            // Final two printed columns share an onset in a full-length
+            // bar: OMR dropped an inner-voice rest before the closing
+            // column, leaving a trailing gap the size of its duration.
+            // Put the column on the barline when shifting it there is
+            // later and fits inside the bar.
+            if columns.len() >= 2 {
+                let (_, prev_start, _, _) = columns[columns.len() - 2];
+                let (last_x, last_start, last_dur, ref last_notes) = columns[columns.len() - 1];
+                let bar_q = measure.time_q.or(majority_bar).unwrap_or(0.0);
+                let full_bar = bar_q > EPS
+                    && measure.end_q - measure.start_q >= bar_q - EPS;
+                if full_bar
+                    && (last_start - prev_start).abs() <= EPS
+                    && last_dur > EPS
+                {
+                    let candidate = measure.end_q - last_dur;
+                    if candidate > last_start + EPS && candidate < measure.end_q - EPS {
+                        for &i in last_notes {
+                            raw[i].start_q = candidate;
+                            raw[i].position_q = ((candidate - measure.start_q) as f32).max(0.0);
+                            raw[i].measure_len_q =
+                                ((measure.end_q - measure.start_q) as f32).max(0.0);
+                            if std::env::var_os("SCORELINE_REPAIR_DEBUG").is_some() {
+                                eprintln!(
+                                    "[tail-column] m{} pitch {} moved from {:.3}q to {:.3}q (printed x {:.1})",
+                                    measure_id,
+                                    raw[i].pitch,
+                                    last_start,
+                                    candidate,
+                                    last_x
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3276,6 +3328,57 @@ mod tests {
             .find(|note| note.pitch == 74)
             .expect("closing D5");
         assert_eq!(closing.start_time, 8.0, "later bars keep their clock");
+    }
+
+    #[test]
+    fn a_trailing_inner_voice_column_moves_to_its_printed_final_slot() {
+        // The Winter Carols bar: voice 1 walks four quarters (the last
+        // one, F5 at x 276, fills beat 4 to the barline); voice 2's
+        // eighth G4 is printed at x 306 — the "and" of beat 4 — but
+        // the OMR dropped the eighth rest before it, walking G4 at
+        // beat 4 alongside F5 and leaving a half-beat gap before the
+        // barline. The printed closing column must move to beat 4.5,
+        // ending on the barline, so the recording's F5 and G4 align to
+        // their separate attacks instead of lighting together.
+        let tail = format!(
+            "{b4q}{eb5q}{bb4q}{f5q}             <backup><duration>8</duration></backup>             <forward><duration>4</duration></forward>             <note default-x=\"214\"><rest/><duration>1</duration></note>             {eb4e}{g4e}",
+            b4q = positioned_note("B", 4, 2, 92.0, ""),
+            eb5q = positioned_note("E", 5, 2, 153.0, "<alter>-1</alter>"),
+            bb4q = positioned_note("B", 4, 2, 214.0, "<alter>-1</alter>"),
+            f5q = positioned_note("F", 5, 2, 276.0, ""),
+            eb4e = positioned_note("E", 4, 1, 245.0, "<alter>-1</alter>"),
+            g4e = positioned_note("G", 4, 1, 306.0, ""),
+        );
+        let xml = positioned_score(&tail);
+        let parsed = parse_musicxml(&xml).expect("parses");
+        assert_eq!(parsed.measures.len(), 5);
+        let bar_start = parsed.measures[3].start_time;
+        assert_eq!(bar_start, 6.0);
+        assert_eq!(parsed.measures[4].start_time, 8.0, "later bar clock unchanged");
+        let f5 = parsed
+            .notes
+            .iter()
+            .find(|note| note.pitch == 77)
+            .expect("F5");
+        assert_eq!(f5.start_time, 7.5, "beat 4 F5 stays on its printed column");
+        assert_eq!(f5.end_time, 8.0);
+        let g4 = parsed
+            .notes
+            .iter()
+            .find(|note| note.pitch == 67)
+            .expect("G4");
+        assert!(
+            (g4.start_time - 7.75).abs() < 1e-9 && (g4.end_time - 8.0).abs() < 1e-9,
+            "G4 must sit on the and of beat 4, got {:.3}-{:.3}",
+            g4.start_time,
+            g4.end_time
+        );
+        let e4 = parsed
+            .notes
+            .iter()
+            .find(|note| note.pitch == 64)
+            .expect("E4");
+        assert_eq!(e4.start_time, 7.25, "E4 stays on beat 3.5");
     }
 
     #[test]
