@@ -128,6 +128,10 @@ pub enum CoreReject {
     ClefZone,
     /// Centroid outside every staff's ±3-space band.
     OffStaff,
+    /// Centroid between the staff's diatonic rows — a flag loop or
+    /// other enclosed gap, not a notehead (real heads sit on a line or
+    /// space, ledger rows included).
+    OffGrid,
     /// The head-scale ink window is markedly taller than wide.
     WindowTooTall,
     /// The ink window is too sparse to be a filled notehead — a flag
@@ -721,6 +725,10 @@ pub(crate) fn detect_heads_with_rejects(
             reject(CoreReject::OffStaff);
             continue;
         }
+        if !on_staff_grid(cy, space, staff_rows) {
+            reject(CoreReject::OffGrid);
+            continue;
+        }
         let pixels = head_window(&objects[object_index as usize], cx, cy, space);
         if window_too_tall(&pixels) {
             reject(CoreReject::WindowTooTall);
@@ -815,6 +823,7 @@ pub(crate) fn detect_heads_with_rejects(
                 space,
             )
             || !within_staff_band(cy, space, staff_rows)
+            || !on_staff_grid(cy, space, staff_rows)
         {
             continue;
         }
@@ -897,6 +906,48 @@ fn within_staff_band(cy: f32, space: f32, staff_rows: &[f32]) -> bool {
     let top = staff_rows.iter().cloned().fold(f32::MAX, f32::min);
     let bottom = staff_rows.iter().cloned().fold(f32::MIN, f32::max);
     cy >= top - space * 3.0 && cy <= bottom + space * 3.0
+}
+
+/// Whether a candidate head centre sits on the staff's diatonic grid:
+/// a line or a space, extending beyond the staff by ledger rows. Real
+/// noteheads (filled and hollow) sit on this half-space lattice; the
+/// enclosed loop of a down-stem eighth-note flag sits between rows
+/// (measured ~0.22–0.25 space off grid) and used to become a false
+/// hollow head that recovery lit as an extra note.
+const STAFF_GRID_TOLERANCE_SPACES: f32 = 0.12;
+
+fn on_staff_grid(cy: f32, space: f32, staff_rows: &[f32]) -> bool {
+    if staff_rows.is_empty() {
+        return true;
+    }
+    if space <= 0.0 {
+        return true;
+    }
+    let mut best: Option<f32> = None;
+    let mut consider = |top: f32, bottom: f32, staff_space: f32| {
+        if staff_space <= 0.0 {
+            return;
+        }
+        if cy < top - staff_space * 3.0 || cy > bottom + staff_space * 3.0 {
+            return;
+        }
+        let step = staff_space * 0.5;
+        let lattice = ((cy - top) / step).round();
+        let residual = (cy - (top + lattice * step)).abs() / staff_space;
+        best = Some(best.map_or(residual, |current: f32| current.min(residual)));
+    };
+    if staff_rows.len() >= 5 && staff_rows.len() % 5 == 0 {
+        for chunk in staff_rows.chunks_exact(5) {
+            let top = chunk.iter().cloned().fold(f32::MAX, f32::min);
+            let bottom = chunk.iter().cloned().fold(f32::MIN, f32::max);
+            consider(top, bottom, (bottom - top) / 4.0);
+        }
+    } else {
+        let top = staff_rows.iter().cloned().fold(f32::MAX, f32::min);
+        let bottom = staff_rows.iter().cloned().fold(f32::MIN, f32::max);
+        consider(top, bottom, space);
+    }
+    best.is_some_and(|residual| residual <= STAFF_GRID_TOLERANCE_SPACES)
 }
 
 /// Whether ink rises *out of* the hole — glyph stroke, not ring
@@ -2162,4 +2213,21 @@ mod tests {
         }
         assert!(filled_head_window_ok(&head), "a solid head passes");
     }
+    #[test]
+    fn staff_grid_rejects_a_flag_loop_between_diatonic_rows() {
+        let rows = [10.0_f32, 18.0, 26.0, 34.0, 42.0]; // space = 8
+        let space = 8.0_f32;
+        assert!(on_staff_grid(10.0, space, &rows), "staff line");
+        assert!(on_staff_grid(14.0, space, &rows), "space between lines");
+        assert!(on_staff_grid(6.0, space, &rows), "ledger space above");
+        assert!(on_staff_grid(46.0, space, &rows), "ledger row below");
+        assert!(on_staff_grid(14.8, space, &rows), "within engraving tolerance");
+        assert!(
+            !on_staff_grid(16.0, space, &rows),
+            "flag loop sits a quarter space off the note-row lattice"
+        );
+        assert!(!on_staff_grid(12.0, space, &rows));
+        assert!(on_staff_grid(16.0, space, &[]), "no staff geometry skips the gate");
+    }
+
 }

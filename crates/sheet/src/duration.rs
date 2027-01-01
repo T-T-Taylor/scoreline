@@ -138,41 +138,17 @@ fn printed_tie_bridge(
     space: f32,
     rows: &[f32],
 ) -> bool {
-    if from.pixels.is_empty() || to.pixels.is_empty() {
-        return false;
-    }
-    let Some(from_max_x) = from.pixels.iter().map(|p| p.0).max() else {
-        return false;
-    };
-    let Some(to_min_x) = to.pixels.iter().map(|p| p.0).min() else {
-        return false;
-    };
-    let gap_len = to_min_x - from_max_x - 1;
-    if gap_len < 4 {
-        return false;
-    }
-    let margin = (((gap_len as f32) * 0.15).ceil() as i32)
-        .max(2)
-        .min(gap_len / 3);
-    let x0 = from_max_x + 1 + margin;
-    let x1 = to_min_x - 1 - margin;
-    if x1 < x0 {
-        return false;
-    }
-    let center = (from.y + to.cy) * 0.5;
-    let reach = space * 4.0;
-    let y0 = ((center - reach).floor() as i64).max(0);
-    let y1 = ((center + reach).ceil() as i64).min(i64::from(strip.height) - 1);
-    let on_staff_line = |y: i64| rows.iter().any(|&row| (y as f32 - row).abs() <= 2.5);
-    let mut columns = 0_i32;
-    let mut covered = 0_i32;
-    for x in x0..=x1 {
-        columns += 1;
-        if (y0..=y1).any(|y| !on_staff_line(y) && is_dark(strip, i64::from(x), y)) {
-            covered += 1;
-        }
-    }
-    columns > 0 && covered * 100 >= columns * 85
+    crate::strip::tie_bridge_between(
+        &from.pixels,
+        from.y,
+        &to.pixels,
+        to.cy,
+        space,
+        rows,
+        i64::from(strip.width),
+        i64::from(strip.height),
+        |x, y| is_dark(strip, x, y),
+    )
 }
 
 struct RecoveredHead {

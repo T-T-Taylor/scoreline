@@ -526,9 +526,20 @@ fn fold_orphan_tie_recoveries(
             find_aligned(&aligned.timeline.notes, &stop_note),
         ) {
             let stop_aligned = aligned.timeline.notes[stop_ai].clone();
+            let onset_confidence = aligned.timeline.notes[onset_ai].confidence;
             let target = &mut aligned.timeline.notes[onset_ai];
             target.score_end = stop_aligned.score_end;
-            target.audio_start = stop_aligned.audio_start;
+            // When the recording strikes the onset separately — a tie
+            // that begins on the last eighth before a barline and holds
+            // across it, where the onset aligned with strong pitch
+            // confidence and the continuation stop is only the held
+            // tail — keep the onset's own strike and extend its light
+            // through the stop's held end. Only a phantom onset (weak
+            // confidence, ahead of the recording's single strike at the
+            // stop) moves onto the stop's attack.
+            if stop_aligned.confidence > onset_confidence + 0.15 {
+                target.audio_start = stop_aligned.audio_start;
+            }
             target.audio_end = stop_aligned.audio_end;
             target.confidence = target.confidence.max(stop_aligned.confidence);
             remove_aligned.push(stop_ai);
@@ -1614,6 +1625,116 @@ mod tests {
         assert_eq!(onset.audio_end, 210.999, "keeps the stop's held window");
         assert_eq!(onset.score_end, 63.25);
         assert_eq!(aligned.timeline.notes[1].audio_start, 210.999);
+    }
+
+    #[test]
+    fn recovered_tie_start_keeps_its_own_attack_when_the_recording_strikes_it() {
+        // A tie that begins on the last eighth of a measure and holds
+        // across the barline: the recording has a real attack at the
+        // onset (208.124 s) and another part sounding at the downbeat
+        // (208.631 s), while the held pitch continues through the stop.
+        // Folding must keep the onset's own strike, extend its light to
+        // the stop's held end, and drop the continuation note/head.
+        use scoreline_core::{AlignedNoteEvent, AlignedTimeline, SheetNoteMeta};
+        use scoreline_sheet::{NoteSpot, NoteSpotOrigin, SheetStrip};
+
+        let note = |pitch, start, end| NoteEvent {
+            pitch,
+            start_time: start,
+            end_time: end,
+            velocity: 100,
+            track: 0,
+            instrument: None,
+        };
+        let meta = |orphan_tie_stop| SheetNoteMeta {
+            page: 0,
+            measure: 0,
+            staff: 1,
+            step: 0,
+            alter: 0,
+            octave: 5,
+            bottom_line_diatonic: 30,
+            position_q: 0.0,
+            measure_len_q: 4.0,
+            orphan_tie_stop,
+        };
+        let spot = |x| NoteSpot {
+            x,
+            y: 40.0,
+            half_w: 6.0,
+            half_h: 4.0,
+            pixels: vec![(0, 0)],
+            origin: NoteSpotOrigin::HeadInk,
+            track: 0,
+        };
+        let aligned =
+            |pitch, score_start, score_end, audio_start, audio_end, confidence| AlignedNoteEvent {
+                pitch,
+                audio_start,
+                audio_end,
+                score_start,
+                score_end,
+                velocity: 100,
+                track: 0,
+                confidence,
+            };
+        let mut score = TranscribedScore {
+            notes: vec![
+                note(72, 60.376, 61.0),
+                note(72, 61.0, 63.25),
+            ],
+            sheet: vec![meta(false), meta(true)],
+            pages: Vec::new(),
+            measures: Vec::new(),
+            staves_per_system: 1,
+        };
+        let mut strip = SheetStrip {
+            rgba: Vec::new(),
+            width: 320,
+            height: 60,
+            measures: Vec::new(),
+            measure_runs: Vec::new(),
+            notes: vec![Some(spot(100.0)), Some(spot(200.0))],
+            skipped_notes: 0,
+            ink_snapped: 0,
+            inkless_notes: 0,
+            heads_matched: 1,
+            chord_completed: 0,
+            self_proved: 0,
+            rescued: 0,
+            unmatched_heads: 0,
+            rejected_cores: Vec::new(),
+            objects: Vec::new(),
+            heads: Vec::new(),
+            staff_rows: Vec::new(),
+            note_space: vec![Some(10.0), Some(10.0)],
+            sliced_bands: Vec::new(),
+            band_headers: Vec::new(),
+        };
+        let mut timeline = AlignedTimeline::new(
+            vec![
+                aligned(72, 60.376, 61.0, 208.124, 208.631, 0.8),
+                aligned(72, 61.0, 63.25, 208.631, 210.999, 0.5),
+            ],
+            523.0,
+            44_100,
+            Vec::new(),
+        );
+        timeline.audio_attack_times = vec![208.124, 208.631, 210.999];
+        let mut aligned = scoreline_alignment::AlignmentResult {
+            timeline,
+            mean_path_cost: 0.2,
+        };
+        fold_orphan_tie_recoveries(&mut score, &mut strip, &mut aligned);
+
+        assert_eq!(score.notes.len(), 1, "continuation note folded away");
+        assert_eq!(strip.notes.len(), 1, "spots stay 1:1 with score notes");
+        assert_eq!(score.notes[0].end_time, 63.25, "held tie end kept");
+        assert_eq!(strip.notes[0].as_ref().expect("onset spot").x, 100.0);
+        let onset = &aligned.timeline.notes[0];
+        assert_eq!(onset.audio_start, 208.124, "keeps the real onset attack");
+        assert_eq!(onset.audio_end, 210.999, "holds through the stop's end");
+        assert_eq!(onset.score_end, 63.25);
     }
 
     #[test]

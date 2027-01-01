@@ -38,7 +38,7 @@ use scoreline_sheet::{SheetLayer, StripOptions, DEFAULT_BAND, PLAYHEAD_FRACTION}
 /// Bundle schema revision: bumped whenever the bundle's fields change
 /// meaning (new QA fields, geometry semantics) so cached bundles from
 /// an older build are rebuilt instead of served.
-pub const BUNDLE_VERSION: u32 = 69;
+pub const BUNDLE_VERSION: u32 = 74;
 
 /// Width in strip pixels of each preview mask tile PNG. Long full-book
 /// strips can be 300k+ pixels wide; slicing them into 4096 px tiles keeps

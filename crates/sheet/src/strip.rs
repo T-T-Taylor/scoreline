@@ -2254,6 +2254,103 @@ pub fn build_strip_with(
         }
     }
 
+    // Reserve printed tie-continuation heads before note pairing. OMR
+    // merges tied segments into one score note carrying only the start
+    // head's x, so the tie-stop head prints as an unmatched extra. The
+    // beat-fraction prediction of a later note can land closer to that
+    // stop head than to its own displaced head (the 14:37 bass: the
+    // quarter note's prediction sat on the tie stop, stealing its light
+    // while the real quarter head stayed dark). A head joined by a
+    // printed tie arc to an earlier same-row head, lying inside that
+    // earlier score note's sounding window, is a continuation: claim it
+    // so the DP cannot match a fresh onset to it, and let the real
+    // next head take the note.
+    for (band, note_indices) in band_notes.iter().enumerate() {
+        if note_indices.is_empty() {
+            continue;
+        }
+        let space = placements[band].space;
+        let rows = &placement_staff_rows[band];
+        if rows.len() < 5 {
+            continue;
+        }
+        let step = (space * 0.5).max(1.0);
+        let mut groups: std::collections::BTreeMap<(usize, i32), Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (head_index, head) in heads_per_band[band].iter().enumerate() {
+            if head.matched {
+                continue;
+            }
+            let Some(staff) = rows.chunks_exact(5).position(|chunk| {
+                let top = chunk.iter().cloned().fold(f32::MAX, f32::min);
+                let bottom = chunk.iter().cloned().fold(f32::MIN, f32::max);
+                let staff_space = ((bottom - top) / 4.0).max(1.0);
+                head.cy >= top - staff_space * 3.0 && head.cy <= bottom + staff_space * 3.0
+            }) else {
+                continue;
+            };
+            let row = (head.cy / step).round() as i32;
+            groups.entry((staff, row)).or_default().push(head_index);
+        }
+        let width = i64::from(canvas.width());
+        let height = i64::from(canvas.height());
+        let mut continuation: Vec<usize> = Vec::new();
+        for group in groups.values_mut() {
+            group.sort_by(|&a, &b| {
+                heads_per_band[band][a]
+                    .cx
+                    .partial_cmp(&heads_per_band[band][b].cx)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for pair in group.windows(2) {
+                let (a_index, b_index) = (pair[0], pair[1]);
+                let a = &heads_per_band[band][a_index];
+                let b = &heads_per_band[band][b_index];
+                if (a.cy - b.cy).abs() > space * 0.25 {
+                    continue;
+                }
+                let Some((t_at_b, slack)) = score_time_at_x(&measures, b.cx, space) else {
+                    continue;
+                };
+                let covered = note_indices.iter().any(|&note_index| {
+                    let Some((px, py, _)) = predictions[note_index] else {
+                        return false;
+                    };
+                    let note = &score.notes[note_index];
+                    if (px - a.cx).abs() > space * MATCH_GATE_X_SPACES
+                        || (py - a.cy).abs() > space * MATCH_GATE_Y_SPACES
+                    {
+                        return false;
+                    }
+                    note.start_time <= t_at_b + slack && t_at_b <= note.end_time + slack
+                });
+                if !covered {
+                    continue;
+                }
+                let bridge = tie_bridge_between(
+                    &a.pixels,
+                    a.cy,
+                    &b.pixels,
+                    b.cy,
+                    space,
+                    rows,
+                    width,
+                    height,
+                    |x, y| {
+                        let pixel = canvas.get_pixel(x as u32, y as u32);
+                        (u16::from(pixel[0]) + u16::from(pixel[1]) + u16::from(pixel[2])) / 3 < 150
+                    },
+                );
+                if bridge && !continuation.contains(&b_index) {
+                    continuation.push(b_index);
+                }
+            }
+        }
+        for head_index in continuation {
+            heads_per_band[band][head_index].matched = true;
+        }
+    }
+
     for (band, note_indices) in band_notes.iter_mut().enumerate() {
         if note_indices.is_empty() {
             continue;
@@ -2262,7 +2359,11 @@ pub fn build_strip_with(
         // Both sides in scan order: heads by (x, y) — raster order is
         // not scan order, hollows trail filleds — and notes by their
         // predicted (x, y), which chord-mates share.
-        let mut band_heads = heads_per_band[band].clone();
+        let mut band_heads: Vec<Head> = heads_per_band[band]
+            .iter()
+            .filter(|head| !head.matched)
+            .cloned()
+            .collect();
         band_heads.sort_by(|a, b| {
             a.cx.partial_cmp(&b.cx)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -3967,6 +4068,86 @@ fn flag_head_matched(head: &Head, band_heads: &mut Vec<Head>) {
     }
 }
 
+/// Score-clock instant at a printed strip x within a measure box,
+/// plus a small engraving tolerance in seconds (three quarters of one
+/// staff space converted through the box's own px/second scale).
+fn score_time_at_x(boxes: &[MeasureBox], x: f32, space: f32) -> Option<(f64, f64)> {
+    let box_ = boxes
+        .iter()
+        .find(|box_| x >= box_.x0 && x < box_.x1)
+        .or_else(|| boxes.iter().rev().find(|box_| x >= box_.x0 && x <= box_.x1))?;
+    let width = (box_.x1 - box_.x0).max(1e-3);
+    let frac = f64::from(((x - box_.x0) / width).clamp(0.0, 1.0));
+    let t = box_.score_start + frac * (box_.score_end - box_.score_start);
+    let seconds_per_px = ((box_.score_end - box_.score_start) / f64::from(width)).abs();
+    let slack = (f64::from(space * 0.75) * seconds_per_px).max(0.015);
+    Some((t, slack))
+}
+
+/// Does printed ink bridge the gap between two same-pitch heads — the
+/// tie-curve test recovery and strip matching share? Each column
+/// between the heads' facing edges (with an end margin) must carry
+/// ink near the heads' row, ignoring staff lines. Stem flags curve
+/// toward the next head but only cover the left part of the gap, not
+/// every column across it.
+pub(crate) fn tie_bridge_between(
+    from_pixels: &[(i32, i32)],
+    from_y: f32,
+    to_pixels: &[(i32, i32)],
+    to_y: f32,
+    space: f32,
+    rows: &[f32],
+    width: i64,
+    height: i64,
+    is_dark: impl Fn(i64, i64) -> bool,
+) -> bool {
+    if from_pixels.is_empty() || to_pixels.is_empty() {
+        return false;
+    }
+    let Some(from_max_x) = from_pixels.iter().map(|p| p.0).max() else {
+        return false;
+    };
+    let Some(to_min_x) = to_pixels.iter().map(|p| p.0).min() else {
+        return false;
+    };
+    let gap_len = to_min_x - from_max_x - 1;
+    if gap_len < 4 {
+        return false;
+    }
+    let margin = (((gap_len as f32) * 0.15).ceil() as i32)
+        .max(2)
+        .min(gap_len / 3);
+    let x0 = from_max_x + 1 + margin;
+    let x1 = to_min_x - 1 - margin;
+    if x1 < x0 {
+        return false;
+    }
+    let center = (from_y + to_y) * 0.5;
+    // Ties hug their noteheads (measured ~0.8–1.5 spaces out, on the
+    // side opposite the stems). Reaching 4 spaces also swept in beamed
+    // groups' beams below/above the staff, making every beamed pair
+    // look tied and stealing the second note's head.
+    let reach = space * 1.7;
+    let y0 = ((center - reach).floor() as i64).max(0);
+    let y1 = ((center + reach).ceil() as i64).min(height - 1);
+    if y1 < y0 {
+        return false;
+    }
+    let on_staff_line = |y: i64| rows.iter().any(|&row| (y as f32 - row).abs() <= 2.5);
+    let mut columns = 0_i32;
+    let mut covered = 0_i32;
+    for x in x0..=x1 {
+        if x < 0 || i64::from(x) >= width {
+            continue;
+        }
+        columns += 1;
+        if (y0..=y1).any(|y| !on_staff_line(y) && is_dark(i64::from(x), y)) {
+            covered += 1;
+        }
+    }
+    columns > 0 && covered * 100 >= columns * 85
+}
+
 fn place_note(
     meta: &SheetNoteMeta,
     runs: &[MeasureRun],
@@ -5405,6 +5586,86 @@ mod tests {
         }
         assert_eq!(strip.heads_matched, 4);
         assert_eq!(strip.unmatched_heads, 0, "no orphan left behind");
+    }
+
+    #[test]
+    fn a_tie_continuation_head_does_not_steal_the_next_columns_spot() {
+        // Measure 1 prints three heads on one pitch row: a tie start
+        // (x=182), its continuation stop (x=207), and the next fresh
+        // attack (x=232). The OMR merged the tie into one long note
+        // (the first), so the second score note's beat-fraction
+        // prediction lands near the continuation stop. The printed
+        // tie arc marks the stop as a continuation: it must be reserved,
+        // and the fresh note must claim its own head at x=232 instead
+        // of re-lighting the held head.
+        let blobs = [(182.0, 35.0), (207.0, 35.0), (232.0, 35.0)];
+        let mut image = staff_page_with_heads(&blobs);
+        let mut canvas = RgbaImage::from_raw(image.width, image.height, image.rgba.clone())
+            .expect("fixture canvas");
+        // A thin tie arc across the gap, on the side opposite the stems
+        // and within ~1.5 staff spaces of the heads.
+        for x in 189..=200 {
+            for y in 24..=25 {
+                canvas.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+            }
+        }
+        image.rgba = canvas.into_raw();
+        let metas = vec![
+            meta(1, 0.0, 4.0, 3),
+            meta(1, 1.0, 4.0, 3),
+        ];
+        let mut score = head_score(&blobs, metas);
+        score.pages[0].image = Some(image);
+        score.notes[0].end_time = 6.0; // the merged tie spans the stop head
+        let strip = build_fixed(&score);
+
+        let held = strip.notes[0].as_ref().expect("tie start placed");
+        let fresh = strip.notes[1].as_ref().expect("next attack placed");
+        assert_eq!(held.origin, NoteSpotOrigin::HeadInk);
+        assert_eq!(fresh.origin, NoteSpotOrigin::HeadInk);
+        assert!(
+            (held.x - (182.0 + 48.0)).abs() < 2.0,
+            "held note on its start head: {}",
+            held.x
+        );
+        assert!(
+            (fresh.x - (232.0 + 48.0)).abs() < 2.0,
+            "fresh note on its own head, not the tie stop: {} vs {}",
+            fresh.x,
+            232.0 + 48.0
+        );
+        assert!(
+            strip
+                .notes
+                .iter()
+                .flatten()
+                .all(|spot| (spot.x - (207.0 + 48.0)).abs() > 4.0),
+            "no note may light the tie continuation head as a fresh attack"
+        );
+        assert_eq!(strip.heads_matched, 2);
+        assert_eq!(strip.unmatched_heads, 0);
+    }
+
+    #[test]
+    fn a_beam_outside_tie_reach_is_not_a_tie_bridge() {
+        let rows = [10.0_f32, 20.0, 30.0, 40.0, 50.0];
+        let left: Vec<(i32, i32)> = (0..10)
+            .flat_map(|x| (25..35).map(move |y| (x, y)))
+            .collect();
+        let right: Vec<(i32, i32)> = (40..50)
+            .flat_map(|x| (25..35).map(move |y| (x, y)))
+            .collect();
+        // A beamed group's beam runs across the whole gap ~3 spaces out.
+        let beam = |x: i64, y: i64| (20..=29).contains(&x) && (62..=66).contains(&y);
+        assert!(
+            !tie_bridge_between(&left, 30.0, &right, 30.0, 10.0, &rows, 100, 100, beam),
+            "a beam below the staff is not a tie"
+        );
+        // A real tie hugs the heads on the side opposite the stems.
+        let tie = |x: i64, y: i64| (15..=34).contains(&x) && (14..=15).contains(&y);
+        assert!(tie_bridge_between(
+            &left, 30.0, &right, 30.0, 10.0, &rows, 100, 100, tie
+        ));
     }
 
     #[test]
