@@ -56,6 +56,14 @@ const NOTATION_FONTS: [&str; 12] = [
     "Finale",
 ];
 
+/// Whether a PDF font carries song lyrics (FinaleLyrics, Lyrics, ...).
+/// Lyric lines set under the staves can clear the title height gate and
+/// sit in the page's top third on continuation pages; they are never
+/// movement titles.
+pub fn is_lyric_font(font: &str) -> bool {
+    font.to_ascii_lowercase().contains("lyric")
+}
+
 /// Whether a PDF font is a music-notation font.
 pub fn is_notation_font(font: &str) -> bool {
     let lower = font.to_ascii_lowercase();
@@ -177,7 +185,8 @@ pub fn page_titles(pdf_path: &Path, dpi: u32) -> Result<Vec<Option<String>>, Pdf
         // (left, right, top, bottom, symbol) in page-image pixels.
         let mut glyphs: Vec<(f32, f32, f32, f32, char)> = Vec::new();
         for ch in text.chars().iter() {
-            if is_notation_font(&ch.font_name()) {
+            let font = ch.font_name();
+            if is_notation_font(&font) || is_lyric_font(&font) {
                 continue;
             }
             let Ok(bounds) = ch.tight_bounds() else {
@@ -348,7 +357,7 @@ pub fn render_pages(
 
 #[cfg(test)]
 mod tests {
-    use super::{find_title, is_notation_font};
+    use super::{find_title, is_lyric_font, is_notation_font};
 
     #[test]
     fn notation_fonts_exclude_finale_text_faces() {
@@ -357,6 +366,14 @@ mod tests {
         assert!(!is_notation_font("AAAAAC+FinaleLyrics"));
         assert!(!is_notation_font("AAAAAD+FinaleText"));
         assert!(!is_notation_font("TimesNewRoman"));
+    }
+
+    #[test]
+    fn lyric_fonts_are_not_title_candidates() {
+        assert!(is_lyric_font("AAAAAC+FinaleLyrics"));
+        assert!(is_lyric_font("TimesNewRoman-Lyrics"));
+        assert!(!is_lyric_font("TimesNewRomanPSMT"));
+        assert!(!is_lyric_font("AAAAAB+Maestro"));
     }
 
     #[test]
