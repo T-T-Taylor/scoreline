@@ -226,14 +226,6 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
             })
             .map_or(0, |(&offset, _)| offset)
     });
-    // Boxes that already carry a proven note spot: a measured printed
-    // measure actually played. An empty box is a skipped measure and
-    // stays dark rather than gaining invented notes.
-    let played_box = |box_: &crate::strip::MeasureBox| {
-        strip.notes.iter().flatten().any(|spot| {
-            !spot.pixels.is_empty() && spot.x >= box_.x0 && spot.x < box_.x1
-        })
-    };
     let mut recovered: Vec<RecoveredHead> = Vec::new();
     // Walk the detected heads left to right: a printed tie's
     // continuation sits to the right of its start, so the start must
@@ -260,9 +252,6 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
             continue;
         };
         let box_ = strip.measures[box_index];
-        if !played_box(&box_) {
-            continue;
-        }
         // Near an existing spot: this is an untranscribed chord member
         // or fused head, already covered by orphan adoption.
         let near_existing = strip.notes.iter().flatten().any(|spot| {
@@ -622,21 +611,47 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
     if recovered.is_empty() {
         return;
     }
-    // Recover only dropped printed runs (a beamed figure), not lone
-    // stray detections: a head needs a same-staff neighbour in the same
-    // measure within a few notehead widths. A single fancy glyph that
-    // squeaks past the head gate must not invent a note in the score.
+    // Recover dropped printed heads beside other printed heads on the
+    // same staff in the same measure (a beamed figure, or a lone head
+    // that continues a measure's already-claimed notes). A single fancy
+    // glyph with no same-staff neighbour in the measure is still left
+    // to the ghost pass rather than inventing a note. The neighbour can
+    // be another recovered head or an existing claimed spot: a dropped
+    // bass note beside the run's surviving OMR notes is just as real as
+    // one beside recovered mates.
     let keep_run: Vec<bool> = (0..recovered.len())
         .map(|index| {
             let entry = &recovered[index];
             if !entry.split_held.is_empty() || !entry.tie_stops.is_empty() {
                 return true;
             }
-            recovered.iter().enumerate().any(|(other_index, other)| {
+            let reach = entry.space * 6.0;
+            let beside_recovered = recovered.iter().enumerate().any(|(other_index, other)| {
                 other_index != index
                     && other.measure == entry.measure
                     && other.meta.staff == entry.meta.staff
-                    && (other.spot.x - entry.spot.x).abs() <= entry.space * 4.5
+                    && (other.spot.x - entry.spot.x).abs() <= reach
+            });
+            if beside_recovered {
+                return true;
+            }
+            strip.notes.iter().enumerate().any(|(spot_index, spot)| {
+                let Some(spot) = spot else {
+                    return false;
+                };
+                let Some(meta) = score.sheet.get(spot_index) else {
+                    return false;
+                };
+                let Some(spot_box) = box_at_x(spot.x) else {
+                    return false;
+                };
+                spot_box == strip
+                    .measures
+                    .iter()
+                    .position(|b| b.measure == entry.measure)
+                    .unwrap_or(usize::MAX)
+                    && usize::from(meta.staff) == usize::from(entry.meta.staff)
+                    && (spot.x - entry.spot.x).abs() <= reach
             })
         })
         .collect();
@@ -1720,6 +1735,26 @@ mod tests {
         );
         assert_eq!(score.notes[2].pitch, 67, "second head steps down the staff");
         assert!(strip.heads.iter().all(|head| head.matched));
+    }
+
+    #[test]
+    fn a_dropped_head_beside_a_print_only_spot_in_the_measure_is_recovered() {
+        // The 12:10 measure: the OMR read the printed 4/4 glyph as its
+        // only note, and that phantom note is later dropped, leaving
+        // the measure's box with no proven spot at all. The printed
+        // heads must still recover when a head sits within reach of a
+        // claimed spot in the measure (the existing run's last note),
+        // even if the OMR spot itself proved no ink.
+        let mut strip = recovery_strip(vec![recovery_head(95.0, 45.0)]);
+        let spot = strip.notes[0].as_mut().expect("fixture spot");
+        spot.pixels.clear();
+        spot.origin = NoteSpotOrigin::Prediction;
+        let mut score = measure_score();
+        recover_omitted_heads(&mut score, &mut strip);
+        assert_eq!(score.notes.len(), 2, "the dropped head becomes a note");
+        assert_eq!(strip.notes.len(), 2, "spots stay 1:1 with the score");
+        assert_eq!(strip.notes[1].as_ref().map(|spot| spot.x), Some(95.0));
+        assert!(strip.heads[0].matched);
     }
 
     #[test]

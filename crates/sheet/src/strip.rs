@@ -3228,6 +3228,7 @@ pub fn build_strip_with(
             &mut notes,
             &mut heads,
             &mut objects,
+            &mut band_time_signature_boxes,
             strip_space,
         )
     } else {
@@ -3241,7 +3242,12 @@ pub fn build_strip_with(
     // by *missing* the ink (or gathering it a hair under the proof
     // floor) while the engraving sits a fraction of a space left of the
     // beat-fraction column the warp left them on.
-    let rescued = rescue_dark_predictions(&canvas, &mut notes, &predictions, score);
+    let meter_boxes: Vec<(f32, f32, f32, f32)> = band_time_signature_boxes
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    let rescued = rescue_dark_predictions(&canvas, &mut notes, &predictions, score, &meter_boxes);
 
     Ok(SheetStrip {
         rgba: canvas.into_raw(),
@@ -3381,6 +3387,7 @@ fn warp_uniform_measures(
     notes: &mut [Option<NoteSpot>],
     heads: &mut [Head],
     objects: &mut [InkObject],
+    meter_boxes: &mut [Vec<(f32, f32, f32, f32)>],
     space: f32,
 ) -> u32 {
     if measures.len() < 2 {
@@ -3776,6 +3783,12 @@ fn warp_uniform_measures(
         object.x1 = map.map(object.x1 as f32).round() as i32;
         remap_pixels(&mut object.pixels, &map, new_w);
     }
+    for boxes in meter_boxes.iter_mut() {
+        for (x0, _, x1, _) in boxes.iter_mut() {
+            *x0 = map.map(*x0);
+            *x1 = map.map(*x1);
+        }
+    }
 
     new_w
 }
@@ -3797,6 +3810,7 @@ fn rescue_dark_predictions(
     notes: &mut [Option<NoteSpot>],
     predictions: &[Option<(f32, f32, f32)>],
     score: &TranscribedScore,
+    meter_boxes: &[(f32, f32, f32, f32)],
 ) -> usize {
     // Ownership: every ink pixel an existing lit note recolors. The
     // rescue must not light a head another note already claimed — that
@@ -3835,6 +3849,12 @@ fn rescue_dark_predictions(
                 let gy = y + dy as f32 * space * RESCUE_STEP_SPACES;
                 let mut pixels = chord_force_ink_raw(canvas, gx, gy, space);
                 if pixels.is_empty() || !head_ink_shape(&pixels, space) {
+                    continue;
+                }
+                if pixels
+                    .iter()
+                    .any(|&(px, py)| in_any_box(meter_boxes, px as f32, py as f32))
+                {
                     continue;
                 }
                 if pixels.iter().any(|p| claimed.contains(p)) {
@@ -6490,6 +6510,60 @@ mod tests {
     }
 
     #[test]
+    fn post_warp_rescue_refuses_ink_inside_a_time_signature_box() {
+        // A note prediction parked on a printed meter glyph is cleared
+        // by the meter gate, then the post-warp rescue sweeps around it
+        // and used to re-light the meter ink as a ProvenInk spot. Rescue
+        // must leave any candidate ink inside a printed time signature
+        // box dark.
+        let mut canvas = RgbaImage::from_pixel(300, 120, Rgba([255, 255, 255, 255]));
+        fill_ellipse(&mut canvas, 100.0, 50.0, 10.0, 7.0);
+        let score = score_with_page(
+            staff_page(),
+            vec![SheetNoteMeta {
+                page: 0,
+                measure: 0,
+                staff: 1,
+                step: 4,
+                alter: 0,
+                octave: 4,
+                bottom_line_diatonic: 30,
+                position_q: 0.0,
+                measure_len_q: 4.0,
+                orphan_tie_stop: false,
+            }],
+            1,
+        );
+        let blank_spot = || NoteSpot {
+            x: 100.0,
+            y: 50.0,
+            half_w: 14.0,
+            half_h: 10.0,
+            pixels: Vec::new(),
+            origin: NoteSpotOrigin::Prediction,
+            track: 0,
+        };
+        let predictions = vec![Some((100.0_f32, 50.0_f32, 20.0_f32))];
+        let meter_box = [(60.0_f32, 20.0_f32, 140.0_f32, 80.0_f32)];
+        let mut notes = vec![Some(blank_spot())];
+        assert_eq!(
+            rescue_dark_predictions(&canvas, &mut notes, &predictions, &score, &meter_box),
+            0,
+            "meter ink must not be rescued"
+        );
+        assert_eq!(
+            notes[0].as_ref().map(|spot| spot.origin),
+            Some(NoteSpotOrigin::Prediction)
+        );
+        let mut notes = vec![Some(blank_spot())];
+        assert_eq!(
+            rescue_dark_predictions(&canvas, &mut notes, &predictions, &score, &[]),
+            1,
+            "a real notehead outside any meter box still rescues"
+        );
+    }
+
+    #[test]
     fn stitching_keeps_a_time_signature_glyph_on_the_band_that_changes_meter() {
         // Band 1's lead-in ends in a tall, narrow glyph: a time
         // signature (the meter changes here). The cut moves to the
@@ -6846,6 +6920,7 @@ mod tests {
         let mut notes: Vec<Option<NoteSpot>> = Vec::new();
         let mut heads: Vec<Head> = Vec::new();
         let mut objects: Vec<InkObject> = Vec::new();
+        let mut meter_boxes: Vec<Vec<(f32, f32, f32, f32)>> = Vec::new();
         let space = 20.0_f32;
         let width = warp_uniform_measures(
             &mut canvas,
@@ -6854,6 +6929,7 @@ mod tests {
             &mut notes,
             &mut heads,
             &mut objects,
+            &mut meter_boxes,
             space,
         );
         assert!(width > 0);

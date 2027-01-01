@@ -40,6 +40,8 @@ use roxmltree::Node;
 
 use scoreline_core::{MeasureSpan, NoteEvent, SheetNoteMeta};
 
+use crate::meter::PrintedMeter;
+
 /// What can go wrong while parsing transcribed MusicXML.
 #[derive(Debug, thiserror::Error)]
 pub enum MusicXmlError {
@@ -482,7 +484,7 @@ fn read_clefs(attributes: Node<'_, '_>, walk: &mut PartWalk) {
 /// performance PDFs. Later parts still get notes and tracks; their
 /// metas keep the part's own measure indexes.
 fn parse_raw_page(xml: &str) -> Result<RawPage, MusicXmlError> {
-    parse_raw_page_with_printed_meters(xml, &[])
+    parse_raw_page_with_printed_meters(xml, &[], None)
 }
 
 /// Parses one page, optionally overriding misread `<time>` declarations
@@ -493,7 +495,8 @@ fn parse_raw_page(xml: &str) -> Result<RawPage, MusicXmlError> {
 /// shift the pairing.
 fn parse_raw_page_with_printed_meters(
     xml: &str,
-    printed_meters_by_system: &[Vec<f64>],
+    printed_meters_by_system: &[Vec<PrintedMeter>],
+    page_width: Option<f32>,
 ) -> Result<RawPage, MusicXmlError> {
     // oemer (and MusicXML generally) emits a `<!DOCTYPE …>` declaration;
     // roxmltree rejects DTDs unless explicitly allowed. Allowing it is
@@ -526,53 +529,173 @@ fn parse_raw_page_with_printed_meters(
         return Err(MusicXmlError::NoParts);
     }
 
-    // Pair each system's printed meters with the measures whose
-    // MusicXML `<time>` the transcriber read there. The counts must
-    // match: a courtesy meter at a system break prints without an XML
-    // `<time>` in that system, and guessing around it is worse than
-    // leaving the transcript alone.
-    let mut meter_overrides: Vec<Option<(f64, bool)>> = vec![
-        None;
-        parts[0]
-            .children()
-            .filter(|node| node.tag_name().name() == "measure")
-            .count()
-    ];
-    if !printed_meters_by_system.is_empty() {
-        let mut system = 0_usize;
-        let mut by_system: Vec<Vec<(usize, f64)>> = vec![Vec::new()];
-        for (measure_index, measure) in parts[0]
-            .children()
-            .filter(|node| node.tag_name().name() == "measure")
-            .enumerate()
-        {
+    // Pair each system's printed meters with the written measures.
+    // Prefer the printed glyph's own page x: measure widths + page
+    // margins locate the measure the meter starts. That also recovers
+    // a meter change OMR missed entirely (it may read a printed time
+    // signature as a note, leaving no <time> to zip against).
+    let measure_nodes: Vec<Node> = parts[0]
+        .children()
+        .filter(|node| node.tag_name().name() == "measure")
+        .collect();
+    let mut meter_overrides: Vec<Option<(f64, bool)>> = vec![None; measure_nodes.len()];
+    // Printed meter boxes in measure-local tenths: a note whose
+    // MusicXML printed_x sits inside one is a misread meter glyph,
+    // not music.
+    let mut meter_zones: Vec<(usize, f64, f64)> = Vec::new();
+    if !printed_meters_by_system.is_empty() && !measure_nodes.is_empty() {
+        let mut system_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut range_start = 0_usize;
+        for (index, measure) in measure_nodes.iter().enumerate() {
             let new_system = measure.children().any(|child| {
-                child.tag_name().name() == "print" && child.attribute("new-system") == Some("yes")
+                child.tag_name().name() == "print"
+                    && child.attribute("new-system") == Some("yes")
             });
-            if new_system && measure_index > 0 {
-                system += 1;
-                by_system.push(Vec::new());
-            }
-            let declared_time_q = measure
-                .children()
-                .filter(|child| child.tag_name().name() == "attributes")
-                .flat_map(|attributes| attributes.children())
-                .filter(|child| child.tag_name().name() == "time")
-                .find_map(time_signature_quarters);
-            if let Some(bar_q) = declared_time_q {
-                by_system[system].push((measure_index, bar_q));
+            if new_system && index > 0 {
+                system_ranges.push((range_start, index));
+                range_start = index;
             }
         }
-        for (system, xml_measures) in by_system.iter().enumerate() {
+        system_ranges.push((range_start, measure_nodes.len()));
+        let declared_time: Vec<Option<f64>> = measure_nodes
+            .iter()
+            .map(|measure| {
+                measure
+                    .children()
+                    .filter(|child| child.tag_name().name() == "attributes")
+                    .flat_map(|attributes| attributes.children())
+                    .filter(|child| child.tag_name().name() == "time")
+                    .find_map(time_signature_quarters)
+            })
+            .collect();
+        let measure_widths: Vec<Option<f64>> = measure_nodes
+            .iter()
+            .map(|measure| {
+                measure
+                    .attribute("width")
+                    .and_then(|width| width.trim().parse::<f64>().ok())
+                    .filter(|width| *width > 0.0)
+            })
+            .collect();
+        let margin_on = |measure: Node<'_, '_>, name: &str| -> Option<f64> {
+            let print = measure
+                .children()
+                .find(|child| child.tag_name().name() == "print")?;
+            let layout = print
+                .children()
+                .find(|child| child.tag_name().name() == "system-layout")?;
+            let margins = layout
+                .children()
+                .find(|child| child.tag_name().name() == "system-margins")?;
+            child_text(margins, name).and_then(|text| text.trim().parse::<f64>().ok())
+        };
+        // Systems may use different page margins (the first system
+        // often carries an indented left margin). Read the margins
+        // from the <print> on each system's opening measure.
+        let system_margins: Vec<(f64, f64)> = system_ranges
+            .iter()
+            .map(|&(start, _)| {
+                let measure = measure_nodes[start];
+                (
+                    margin_on(measure, "left-margin").unwrap_or(72.0).max(0.0),
+                    margin_on(measure, "right-margin").unwrap_or(72.0).max(0.0),
+                )
+            })
+            .collect();
+        for (system, &(start, end)) in system_ranges.iter().enumerate() {
             let Some(printed) = printed_meters_by_system.get(system) else {
                 continue;
             };
-            if printed.is_empty() || printed.len() != xml_measures.len() {
+            if printed.is_empty() {
                 continue;
             }
-            for (&(measure_index, declared_q), &printed_q) in xml_measures.iter().zip(printed) {
-                if let Some(slot) = meter_overrides.get_mut(measure_index) {
-                    *slot = Some((printed_q, (printed_q - declared_q).abs() > 1e-6));
+            let (left_margin, right_margin) = system_margins[system];
+            let widths: Option<Vec<f64>> = measure_widths[start..end]
+                .iter()
+                .copied()
+                .collect();
+            let positioned = page_width
+                .filter(|width| *width > 0.0)
+                .zip(widths)
+                .filter(|_| {
+                    printed
+                        .iter()
+                        .all(|meter| meter.x0.is_finite() && meter.x1.is_finite())
+                });
+            if let Some((page_width, widths)) = positioned {
+                let total_width: f64 = widths.iter().sum();
+                let total_tenths = left_margin + total_width + right_margin;
+                let px_per_tenth = if total_tenths > 0.0 {
+                    f64::from(page_width) / total_tenths
+                } else {
+                    0.0
+                };
+                if px_per_tenth > 0.0 && total_width > 0.0 {
+                    for meter in printed {
+                        let x0_tenths = f64::from(meter.x0) / px_per_tenth - left_margin;
+                        let x1_tenths = f64::from(meter.x1) / px_per_tenth - left_margin;
+                        // A courtesy meter printed at the trailing edge
+                        // of a system restates the next system's meter;
+                        // it is not a change inside this system.
+                        if x1_tenths >= total_width - 6.0 {
+                            continue;
+                        }
+                        // Use the glyph's right edge with a hair of
+                        // tolerance: a change printed right-aligned
+                        // against the barline before its measure lands
+                        // in that measure, while a normal leading meter
+                        // already sits well inside it.
+                        let relative = x1_tenths + 1.5;
+                        if relative < 0.0 || relative >= total_width {
+                            continue;
+                        }
+                        let mut cursor = 0.0;
+                        let mut found = None;
+                        for (offset, width) in widths.iter().enumerate() {
+                            if relative >= cursor && relative < cursor + width {
+                                found = Some((start + offset, cursor));
+                                break;
+                            }
+                            cursor += *width;
+                        }
+                        let Some((measure_index, measure_start)) = found else {
+                            continue;
+                        };
+                        if let Some(slot) = meter_overrides.get_mut(measure_index) {
+                            let declared_q = declared_time.get(measure_index).copied().flatten();
+                            let corrected = declared_q.is_none_or(|declared_q| {
+                                (declared_q - meter.bar_q).abs() > 1e-6
+                            });
+                            *slot = Some((meter.bar_q, corrected));
+                        }
+                        let x0 = x0_tenths - measure_start;
+                        let x1 = x1_tenths - measure_start;
+                        meter_zones.push((measure_index, x0, x1));
+                    }
+                    continue;
+                }
+            }
+            // No usable layout: fall back to the old order zip only
+            // when the printed and declared change counts agree.
+            let xml_measures: Vec<(usize, f64)> = (start..end)
+                .filter_map(|index| {
+                    declared_time
+                        .get(index)
+                        .copied()
+                        .flatten()
+                        .map(|bar_q| (index, bar_q))
+                })
+                .collect();
+            if printed.len() == xml_measures.len() {
+                for (&(measure_index, declared_q), meter) in
+                    xml_measures.iter().zip(printed)
+                {
+                    if let Some(slot) = meter_overrides.get_mut(measure_index) {
+                        *slot = Some((
+                            meter.bar_q,
+                            (meter.bar_q - declared_q).abs() > 1e-6,
+                        ));
+                    }
                 }
             }
         }
@@ -838,6 +961,11 @@ fn parse_raw_page_with_printed_meters(
         repair_timing(&mut raw, &raw_measures, &walked_measures)
     };
     repair_collapsed_printed_columns(&mut raw, &raw_measures);
+    // Drop OMR notes that are actually printed time-signature glyphs
+    // (a meter change read as a half/whole note). The padded measure
+    // clock stays; the sheet layer recovers the real printed heads.
+    // Runs after the walked-index repairs so their raw spans stay valid.
+    drop_notes_on_printed_meters(&mut raw, &meter_zones);
 
     Ok(RawPage {
         raw,
@@ -846,6 +974,30 @@ fn parse_raw_page_with_printed_meters(
         tempos,
         staves: max_staves,
     })
+}
+
+/// Removes OMR notes whose printed x lies inside a printed time
+/// signature glyph. Audiveris sometimes turns a printed meter change
+/// into a half/whole note (and leaves the old meter in effect), which
+/// both adds a phantom note and poses as a real onset; the printed
+/// meter override already fixed the bar's clock, so the phantom goes.
+fn drop_notes_on_printed_meters(raw: &mut Vec<RawNote>, zones: &[(usize, f64, f64)]) {
+    if zones.is_empty() {
+        return;
+    }
+    const ZONE_MARGIN_TENTHS: f64 = 1.0;
+    raw.retain(|note| {
+        let Some(x) = note.printed_x else {
+            return true;
+        };
+        let x = f64::from(x);
+        let measure = note.measure as usize;
+        !zones.iter().any(|&(zone_measure, x0, x1)| {
+            zone_measure == measure
+                && x >= x0 - ZONE_MARGIN_TENTHS
+                && x <= x1 + ZONE_MARGIN_TENTHS
+        })
+    });
 }
 
 /// One page's written (unexpanded) material, converted to page-local
@@ -1015,11 +1167,13 @@ pub(crate) fn parse_musicxml_written(xml: &str) -> Result<WrittenPage, MusicXmlE
 /// Like [`parse_musicxml_written`], with PDF-printed meter overrides.
 pub(crate) fn parse_musicxml_written_with_printed_meters(
     xml: &str,
-    printed_meters_by_system: &[Vec<f64>],
+    printed_meters_by_system: &[Vec<PrintedMeter>],
+    page_width: Option<f32>,
 ) -> Result<WrittenPage, MusicXmlError> {
     Ok(written_page_from_raw(parse_raw_page_with_printed_meters(
         xml,
         printed_meters_by_system,
+        page_width,
     )?))
 }
 
@@ -3156,8 +3310,20 @@ mod tests {
             ("5", bad.as_str()),
             ("6", closing.as_str()),
         ]);
+        let printed = vec![vec![
+            PrintedMeter {
+                bar_q: 3.0,
+                x0: 0.0,
+                x1: 0.0,
+            },
+            PrintedMeter {
+                bar_q: 4.5,
+                x0: 0.0,
+                x1: 0.0,
+            },
+        ]];
         let written =
-            parse_musicxml_written_with_printed_meters(&xml, &[vec![3.0, 4.5]]).expect("parses");
+            parse_musicxml_written_with_printed_meters(&xml, &printed, None).expect("parses");
         assert_eq!(written.measures.len(), 6);
         assert_eq!(written.measures[4].start_time, 6.0);
         assert_eq!(written.measures[4].length_q, 4.5);
@@ -3170,6 +3336,57 @@ mod tests {
         assert_eq!(g5.end_time, 8.25);
         let closing = written.notes.iter().find(|n| n.pitch == 74).expect("D5");
         assert_eq!(closing.start_time, 8.25, "later bars shift with the clock");
+    }
+
+    #[test]
+    fn printed_meter_missing_from_xml_restores_the_bar_and_drops_the_phantom_note() {
+        // The Winter Carols 12:10 shape: the PDF prints a meter change
+        // (4/4) but the OMR missed the <time> declaration and read the
+        // digits as a half note. The printed meter's page x locates the
+        // measure; the bar pads to its true length, the phantom note
+        // (printed_x inside the meter glyph) is dropped, and later bars
+        // keep their clock.
+        let xml = "<?xml version=\"1.0\"?>\
+            <score-partwise version=\"4.0\"><part-list>\
+            <score-part id=\"P1\"><part-name>Piano</part-name></score-part>\
+            </part-list><part id=\"P1\">\
+            <measure number=\"1\" width=\"100\">\
+            <print><system-layout><system-margins><left-margin>0</left-margin>\
+            <right-margin>0</right-margin></system-margins></system-layout></print>\
+            <attributes><divisions>4</divisions><time><beats>2</beats>\
+            <beat-type>4</beat-type></time></attributes>\
+            <note default-x=\"10\"><rest/><duration>8</duration></note></measure>\
+            <measure number=\"2\" width=\"200\">\
+            <note default-x=\"25\"><pitch><step>G</step><octave>4</octave></pitch>\
+            <duration>8</duration><type>half</type></note></measure>\
+            <measure number=\"3\" width=\"100\">\
+            <note default-x=\"10\"><pitch><step>C</step><octave>5</octave></pitch>\
+            <duration>16</duration><type>whole</type></note></measure>\
+            </part></score-partwise>";
+        let printed = vec![vec![
+            PrintedMeter {
+                bar_q: 2.0,
+                x0: 10.0,
+                x1: 30.0,
+            },
+            PrintedMeter {
+                bar_q: 4.0,
+                x0: 120.0,
+                x1: 140.0,
+            },
+        ]];
+        let written =
+            parse_musicxml_written_with_printed_meters(xml, &printed, Some(400.0)).expect("parses");
+        assert_eq!(written.measures.len(), 3);
+        assert_eq!(written.measures[1].length_q, 4.0, "missing meter restored");
+        assert_eq!(written.measures[1].duration, 2.0);
+        assert!(
+            written.notes.iter().all(|note| note.pitch != 67),
+            "the G4 phantom read from the 4/4 glyph is dropped"
+        );
+        let closing = written.notes.iter().find(|n| n.pitch == 72).expect("C5");
+        assert_eq!(closing.start_time, 3.0, "later bars shift with the true meter");
+        assert_eq!(closing.end_time, 5.0);
     }
 
     #[test]

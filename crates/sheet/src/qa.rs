@@ -51,6 +51,15 @@ pub struct QaReport {
     /// Still-dark notes, capped (earliest first) — the build's honest
     /// defect list.
     pub dark_notes: Vec<QaDarkNote>,
+    /// Groups of lights that fire together on distinct printed columns
+    /// of the same measure (beyond chord-column reach). This is the
+    /// collapsed-beat defect: sequential printed notes lit as one
+    /// chord instead of sounding one at a time.
+    #[serde(default)]
+    pub collapsed_lights: usize,
+    /// Capped samples for [`Self::collapsed_lights`], earliest first.
+    #[serde(default)]
+    pub collapsed_samples: Vec<QaCollapsedLight>,
     /// `lit / proven`, 1.0 = every proven head lights.
     pub coverage: f64,
     /// Bands whose left crop edge sliced through printed ink — a
@@ -168,6 +177,16 @@ pub struct QaSharedHead {
     pub second: QaHeadUse,
 }
 
+/// Two lights in one measure firing at the same instant on printed
+/// columns too far apart to be chord mates: a collapsed beat.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QaCollapsedLight {
+    pub audio_time: f64,
+    pub score_start: f64,
+    pub first_x: f32,
+    pub second_x: f32,
+}
+
 /// A note whose light at the same printed head outlives the note's own
 /// sounding window by more than the tolerance (the "previous chord
 /// stays lit too long" defect).
@@ -182,11 +201,6 @@ pub struct QaOverlitNote {
     pub x: f32,
     pub y: f32,
 }
-
-/// How far from a lit sibling a dark member may sit and still be
-/// adopted by it: same printed chord, a second's heads apart. Matches
-/// the layer's own boundary-cluster reach.
-const SIBLING_REACH_PX: f32 = 144.0;
 
 /// Spot-centre distance under which two highlights light the same
 /// head (kept in step with the layer's dedup guard).
@@ -290,30 +304,17 @@ pub(crate) fn verify_lighting(
                 report.lit_notes += 1;
                 continue;
             }
-            // Repair: a lit sibling in the same attack vouches for the
-            // column — the chord sounds as one and must light as one.
-            // A sibling in the same printed measure box adopts from
-            // any distance (the collapsed-beat case); one in a
-            // different box only from chord reach, so a cut measure's
-            // ink stays dark.
-            let box_of = |x: f32| {
-                measures
-                    .iter()
-                    .position(|b| x >= b.x0 && x < b.x1)
-            };
-            let sibling = lit
-                .iter()
-                .find(|h| {
-                    (h.spot.x - spot.x).abs() <= SIBLING_REACH_PX
-                        && (h.spot.y - spot.y).abs() <= SIBLING_REACH_PX
-                })
-                .or_else(|| {
-                    let member_box = box_of(spot.x);
-                    lit.iter().find(|h| {
-                        member_box.is_some()
-                            && box_of(h.spot.x) == member_box
-                    })
-                });
+            // Repair: a lit chord sibling on the same attack vouches
+            // for the column — the chord sounds as one and must light
+            // as one. Only a real chord mate (same onset, within a
+            // couple of head widths) qualifies: adopting a distant lit
+            // note from the same measure would light a collapsed beat
+            // as one chord instead of flagging the missing timings.
+            let sibling = lit.iter().find(|h| {
+                (h.audio_start - audio_start).abs() <= 0.05
+                    && (h.spot.x - spot.x).abs() <= spot.half_w.max(h.spot.half_w) * 4.0
+                    && (h.spot.y - spot.y).abs() <= spot.half_h.max(h.spot.half_h) * 4.0
+            });
             let repaired = sibling.is_some();
             if repaired {
                 let sibling = sibling.expect("repaired implies a sibling");
@@ -532,6 +533,59 @@ pub(crate) fn verify_lighting(
                 .partial_cmp(&b.audio_start)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+    }
+    // Collapsed-beat audit: in one measure, proven notes that share
+    // one aligned onset but sit on distinct printed columns (far
+    // beyond chord reach) mean sequential notes were collapsed to a
+    // single instant. Report it so a build with collapsed timings is
+    // visibly flagged rather than silently lighting a whole run at once.
+    {
+        const COLLAPSE_ONSET_EPS_S: f64 = 0.02;
+        const COLLAPSE_COLUMN_GAP_PX: f32 = 72.0;
+        let box_of = |x: f32| {
+            measures
+                .iter()
+                .position(|b| x >= b.x0 && x < b.x1)
+        };
+        let mut start = 0_usize;
+        while start < events.len() {
+            let onset = events[start].1;
+            let mut end = start + 1;
+            while end < events.len() && (events[end].1 - onset).abs() <= COLLAPSE_ONSET_EPS_S {
+                end += 1;
+            }
+            let group = &events[start..end];
+            let mut by_box: std::collections::BTreeMap<usize, (f32, f32)> =
+                std::collections::BTreeMap::new();
+            for event in group {
+                let spot = event.0;
+                let Some(index) = box_of(spot.x) else {
+                    continue;
+                };
+                let entry = by_box
+                    .entry(index)
+                    .or_insert((spot.x, spot.x));
+                entry.0 = entry.0.min(spot.x);
+                entry.1 = entry.1.max(spot.x);
+            }
+            for (index, (min_x, max_x)) in by_box {
+                if max_x - min_x <= COLLAPSE_COLUMN_GAP_PX {
+                    continue;
+                }
+                report.collapsed_lights += 1;
+                if report.collapsed_samples.len() < 16 {
+                    report.collapsed_samples.push(QaCollapsedLight {
+                        audio_time: onset,
+                        score_start: measures
+                            .get(index)
+                            .map_or(0.0, |box_| box_.score_start),
+                        first_x: min_x,
+                        second_x: max_x,
+                    });
+                }
+            }
+            start = end;
+        }
     }
     if report.proven_notes > 0 {
         report.coverage =

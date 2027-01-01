@@ -1,18 +1,34 @@
 //! Printed time signatures read from a born-digital PDF's text layer.
 //!
 //! OMR occasionally misreads a meter's digits (a printed 9/8 becoming
-//! 6/8), and the MusicXML `<time>` then bounds every timing repair on
-//! the page with the wrong bar length. The PDF's own text layer still
-//! carries the printed meter digits, so we group the stacked digits per
-//! staff system and hand those lengths to the MusicXML parser as
-//! overrides when the two agree on how many meter changes a system has.
+//! 6/8), misses a printed change entirely (reading the glyphs as a
+//! note), and then bounds every timing repair on the page with the
+//! wrong bar length. The PDF's own text layer still carries the printed
+//! meter digits, so we group the stacked digits per staff system and
+//! hand each change's length and page x extent to the MusicXML parser,
+//! which locates the measure it opens and restores the printed clock.
 
 use crate::pdf::{is_notation_font, PageGlyph};
 
-/// Extracts each system's printed meter changes, left to right, as bar
-/// lengths in quarter notes. Returns one (possibly empty) list per system
+/// One printed time signature on a page: its bar length in quarter
+/// notes and its horizontal ink extent in page pixels. The x extent
+/// pairs the printed change with the written measure whose column it
+/// starts (OMR sometimes misses a meter change, or reads the digits
+/// as a note).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PrintedMeter {
+    pub bar_q: f64,
+    pub x0: f32,
+    pub x1: f32,
+}
+
+/// Extracts each system's printed meter changes, left to right, with
+/// their page x extent. Returns one (possibly empty) list per system
 /// band; systems without a printed meter change stay empty.
-pub(crate) fn printed_meters(glyphs: &[PageGlyph], system_bands: &[(f32, f32)]) -> Vec<Vec<f64>> {
+pub(crate) fn printed_meters(
+    glyphs: &[PageGlyph],
+    system_bands: &[(f32, f32)],
+) -> Vec<Vec<PrintedMeter>> {
     let mut per_system: Vec<Vec<&PageGlyph>> = vec![Vec::new(); system_bands.len()];
     for glyph in glyphs {
         if !is_notation_font(&glyph.font)
@@ -66,7 +82,7 @@ struct Meter {
     x1: f32,
 }
 
-fn meters_on_system(glyphs: &[&PageGlyph]) -> Vec<f64> {
+fn meters_on_system(glyphs: &[&PageGlyph]) -> Vec<PrintedMeter> {
     let digits: Vec<Digit<'_>> = glyphs
         .iter()
         .map(|glyph| Digit {
@@ -186,7 +202,14 @@ fn meters_on_system(glyphs: &[&PageGlyph]) -> Vec<f64> {
             unique.push(meter);
         }
     }
-    unique.into_iter().map(|meter| meter.bar_q).collect()
+    unique
+        .into_iter()
+        .map(|meter| PrintedMeter {
+            bar_q: meter.bar_q,
+            x0: meter.x0,
+            x1: meter.x1,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -223,7 +246,11 @@ mod tests {
             digit('3', 400.0, 96.0),
         ];
         let meters = printed_meters(&glyphs, &[(60.0, 230.0)]);
-        assert_eq!(meters, vec![vec![4.5, 3.0]]);
+        let bars: Vec<Vec<f64>> = meters
+            .into_iter()
+            .map(|system| system.into_iter().map(|meter| meter.bar_q).collect())
+            .collect();
+        assert_eq!(bars, vec![vec![4.5, 3.0]]);
     }
 
     #[test]
@@ -232,6 +259,6 @@ mod tests {
         text.font = "TimesNewRomanPSMT".to_string();
         let glyphs = vec![text, digit('8', 100.0, 103.0)];
         let meters = printed_meters(&glyphs, &[(60.0, 230.0), (300.0, 450.0)]);
-        assert_eq!(meters, vec![Vec::<f64>::new(), Vec::<f64>::new()]);
+        assert!(meters.iter().all(Vec::is_empty));
     }
 }

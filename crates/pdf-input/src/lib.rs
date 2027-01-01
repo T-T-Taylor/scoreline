@@ -529,8 +529,13 @@ fn transcribe_with_scratch(
                     let bands = staffs::staff_system_bands(image_path, written.staves.max(1));
                     let printed = meter::printed_meters(page_glyphs, &bands);
                     if printed.iter().any(|meters| !meters.is_empty()) {
+                        let page_width = image::image_dimensions(image_path)
+                            .ok()
+                            .map(|(width, _)| width as f32);
                         written = musicxml::parse_musicxml_written_with_printed_meters(
-                            &xml, &printed,
+                            &xml,
+                            &printed,
+                            page_width,
                         )?;
                     }
                 }

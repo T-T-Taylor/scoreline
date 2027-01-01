@@ -1768,12 +1768,13 @@ mod tests {
     }
 
     #[test]
-    fn qa_adopts_a_collapsed_beat_in_the_same_measure_box() {
+    fn qa_flags_a_collapsed_beat_instead_of_adopting_it() {
         // The alignment collapsed two printed beats into one instant:
         // the far beat's proven head sits in the same measure box as
-        // the lit cluster but beyond chord reach. The box — not the
-        // distance — is the adoption rule here, while ink in a
-        // *different* box stays dark (the cut-measure protection).
+        // the lit cluster but beyond chord reach. That is the
+        // collapsed-beat defect: flag the beat collapse and leave the
+        // far head dark rather than lighting it with a sibling's
+        // window (which would light the whole run at once).
         let pixels: Vec<(i32, i32)> = (0..10)
             .flat_map(|y| (0..12).map(move |x| (x, y)))
             .collect();
@@ -1818,12 +1819,14 @@ mod tests {
             (&other_measure, 30.0, 32.0, 40.0, 67, 0),
         ];
         let report = crate::qa::verify_lighting(&events, &mut highlights, &measures, &[]);
-        assert_eq!(report.repaired_notes, 1, "the collapsed beat was adopted");
-        assert!(report.dark_notes.iter().all(|d| d.pitch == 67),
-            "only the other-box note stays dark: {:?}", report.dark_notes);
-        assert_eq!(highlights.len(), 2);
-        let adopted = &highlights[1];
-        assert_eq!(adopted.spot.x, 350.0, "on the collapsed beat's own head");
+        assert_eq!(report.repaired_notes, 0, "a distant beat is not a chord sibling");
+        assert_eq!(report.collapsed_lights, 1, "the collapsed beat is flagged");
+        assert!(
+            report.dark_notes.iter().any(|d| d.pitch == 64),
+            "the far collapsed head stays dark and reported: {:?}",
+            report.dark_notes
+        );
+        assert_eq!(highlights.len(), 1, "no extra light invented at the wrong time");
     }
 
     #[test]
