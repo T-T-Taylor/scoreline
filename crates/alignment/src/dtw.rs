@@ -3034,7 +3034,14 @@ fn refine_note_timing(
     // and content the transcription invented skip rather than drag —
     // pins the surviving onsets onto audible events.
     let attacks = audio_attacks_with_onsets(audio_frames, energies, onset_strength, hop);
-    let attack_knots = assign_onsets_to_attacks(aligned, audio_frames, energies, hop, &attacks);
+    let attack_knots = assign_onsets_to_attacks(
+        aligned,
+        audio_frames,
+        energies,
+        hop,
+        &attacks,
+        movement_starts,
+    );
     if attack_knots.len() >= 2 {
         // Absolute targets of the proven knots: (score time, audio time).
         let mut abs_knots: Vec<(f64, f64)> = attack_knots
@@ -4526,6 +4533,7 @@ fn assign_onsets_to_attacks(
     energies: &[f32],
     hop: f64,
     attacks: &[f64],
+    movement_starts: &[f64],
 ) -> Vec<(f64, f64)> {
     /// Search reach around each group's current position — the same
     /// ±0.5 s class as the stage-1 shift grid. The slope-constrained
@@ -5103,6 +5111,144 @@ fn assign_onsets_to_attacks(
         decisions[g] = Some(j);
         decisions[h] = None;
     }
+    // Movement-ending tail rescue. A song's last measures often slow
+    // into a ritardando and a long final chord/fermata; the global warp
+    // can spread that hold one note early and park the last few onsets
+    // on the wrong (later) attacks, leaving the final chord unclaimed.
+    // Between the proven attack of the group just before the tail and
+    // the next movement's first attack, the attacks are finite and
+    // bracketed. Re-run the order-preserving assignment over that whole
+    // bracket with a tiny proximity prior (the local tempo is free to
+    // stretch) and accept it only when it lowers the same content-fit
+    // objective. Group decisions outside the tail and both anchors stay
+    // untouched.
+    const TAIL_RESCUE_SECONDS: f64 = 8.0;
+    const TAIL_DEVIATION_COST: f64 = 0.05;
+    if !movement_starts.is_empty() {
+        let mut boundaries: Vec<f64> = movement_starts
+            .iter()
+            .copied()
+            .filter(|t| t.is_finite())
+            .collect();
+        boundaries.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        boundaries.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
+        let tail_cost = |g: usize, j_global: usize| -> f64 {
+            let attack_t = attacks[j_global];
+            let start = aligned[groups[g].1[0]].audio_start;
+            let dt = (attack_t - start).abs();
+            let af = frame_of(attack_t);
+            let pcs = &group_pcs[g];
+            if pcs.len() >= 2 {
+                let present = pcs
+                    .iter()
+                    .filter(|&&pc| pc_presence(pc, af) >= ABSENT_FLOOR)
+                    .count();
+                let voiced = if pcs.len() >= 3 {
+                    present + 1 >= pcs.len()
+                } else {
+                    present == pcs.len()
+                };
+                if !voiced {
+                    return f64::INFINITY;
+                }
+            }
+            let own = onset_fit_at(g, af, dt);
+            let foreign = foreign_at(pcs, af);
+            let own_mean = pcs
+                .iter()
+                .map(|&pc| window_mean(pc, af))
+                .fold(0.0_f64, f64::max);
+            let dominance = (foreign - own_mean + FOREIGN_DOMINANCE_MARGIN).max(0.0);
+            let fit = (own - FOREIGN_DOMINANCE_COST * dominance).max(0.0);
+            if fit < MATCH_FLOOR {
+                return f64::INFINITY;
+            }
+            -fit + TAIL_DEVIATION_COST * dt
+        };
+        for &boundary in &boundaries {
+            let tail_start = boundary - TAIL_RESCUE_SECONDS;
+            let first_tail = groups.partition_point(|(score, _)| *score < tail_start - 1e-9);
+            let after_tail = groups.partition_point(|(score, _)| *score < boundary - 1e-6);
+            if first_tail == 0 || after_tail <= first_tail || after_tail >= groups.len() {
+                continue;
+            }
+            let left_group = first_tail - 1;
+            let right_group = after_tail;
+            let (Some(j_left), Some(j_right)) = (decisions[left_group], decisions[right_group])
+            else {
+                continue;
+            };
+            if j_left + 1 >= j_right {
+                continue;
+            }
+            let candidates: Vec<usize> = ((j_left + 1)..j_right).collect();
+            let n_att = candidates.len();
+            let m_groups = after_tail - first_tail;
+            let mut current_cost = 0.0_f64;
+            for g in first_tail..after_tail {
+                current_cost += match decisions[g] {
+                    Some(j) => {
+                        let c = tail_cost(g, j);
+                        if c.is_finite() {
+                            c
+                        } else {
+                            1.0
+                        }
+                    }
+                    None => -MATCH_FLOOR,
+                };
+            }
+            // State k = attack ceiling: only candidate indices < k
+            // may be used. Matches are costed from the previous row at
+            // ceiling j so one attack pins at most one group.
+            let mut prev = vec![0.0_f64; n_att + 1];
+            let mut back: Vec<Vec<(f64, Option<usize>, usize)>> = Vec::with_capacity(m_groups);
+            for g in first_tail..after_tail {
+                let mut matches: Vec<(usize, f64)> = Vec::new();
+                for (j_local, &j_global) in candidates.iter().enumerate() {
+                    let mc = tail_cost(g, j_global);
+                    if mc.is_finite() {
+                        matches.push((j_local, prev[j_local] + mc));
+                    }
+                }
+                let mut match_at: Vec<Option<(f64, usize)>> = vec![None; n_att];
+                for (j_local, total) in matches {
+                    match_at[j_local] = Some((total, j_local));
+                }
+                let mut next_costs = Vec::with_capacity(n_att + 1);
+                let mut next_cells = Vec::with_capacity(n_att + 1);
+                let mut running = (prev[0] - MATCH_FLOOR, None, 0_usize);
+                next_costs.push(running.0);
+                next_cells.push(running);
+                for k in 1..=n_att {
+                    if let Some((cand_cost, j_local)) = match_at[k - 1] {
+                        if cand_cost < running.0 {
+                            running = (cand_cost, Some(j_local), j_local);
+                        }
+                    }
+                    let skipped = (prev[k] - MATCH_FLOOR, None, k);
+                    if skipped.0 < running.0 {
+                        running = skipped;
+                    }
+                    next_costs.push(running.0);
+                    next_cells.push(running);
+                }
+                back.push(next_cells);
+                prev = next_costs;
+            }
+            let new_cost = prev[n_att];
+            if new_cost >= current_cost - 1e-6 {
+                continue;
+            }
+            let mut k = n_att;
+            for g in (first_tail..after_tail).rev() {
+                let cell = back[g - first_tail][k];
+                decisions[g] = cell.1.map(|j_local| candidates[j_local]);
+                k = cell.2;
+            }
+        }
+    }
+
     let mut knots: Vec<(f64, f64, f64)> = Vec::new();
     for g in 0..groups.len() {
         if let Some(j) = decisions[g] {
@@ -7319,6 +7465,7 @@ mod tests {
             &[],
             HOP,
             &audio_attacks(&frames, &[], HOP),
+            &[],
         );
         let target = |score: f64| -> f64 {
             let (_, delta) = knots
@@ -7412,7 +7559,7 @@ mod tests {
         ];
         // Explicit attacks: one strike at 0.50 inside both reaches;
         // the later groups have their own clean strikes.
-        let knots = assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &[0.50, 1.20, 1.70]);
+        let knots = assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &[0.50, 1.20, 1.70], &[]);
         let target = |score: f64| -> Option<f64> {
             knots
                 .iter()
@@ -7489,7 +7636,7 @@ mod tests {
             note(65, 1.20, 1.40, 1.0),
         ];
         let attacks = [0.20, 0.60, 0.90, 1.20, 1.40];
-        let knots = assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &attacks);
+        let knots = assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &attacks, &[]);
         let chord_knots: Vec<f64> = knots
             .iter()
             .filter(|(score, _)| (score - 0.50).abs() < 1e-9)
@@ -7552,7 +7699,7 @@ mod tests {
         // 1.10 is beyond ordinary reach (0.557 s) but inside clean
         // rescue reach (0.836 s); note span ends at 1.20.
         let knots =
-            assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &[0.40, 1.10, 1.60, 2.10, 2.60]);
+            assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &[0.40, 1.10, 1.60, 2.10, 2.60], &[]);
         let (_, delta) = knots
             .iter()
             .find(|(s, _)| (s - 0.50).abs() < 1e-9)
@@ -7728,7 +7875,7 @@ mod tests {
             note(64, 1.50, 2.60),
             note(67, 1.50, 2.60),
         ];
-        let knots = assign_onsets_to_attacks(&aligned, &frames, &energies, HOP, &[0.50, 1.50]);
+        let knots = assign_onsets_to_attacks(&aligned, &frames, &energies, HOP, &[0.50, 1.50], &[]);
         let target = knots
             .iter()
             .find(|(score, _)| (score - 1.50).abs() < 1e-9)
@@ -7773,7 +7920,7 @@ mod tests {
                 confidence: 1.0,
             })
             .collect();
-        let knots = assign_onsets_to_attacks(&notes, &frames, &energies, HOP, &[0.90, 1.90]);
+        let knots = assign_onsets_to_attacks(&notes, &frames, &energies, HOP, &[0.90, 1.90], &[]);
         let target = knots
             .first()
             .map(|(_, delta)| 0.60 + delta)
@@ -8153,6 +8300,58 @@ mod tests {
     }
 
     #[test]
+    fn a_movement_tail_rescues_late_rotated_groups_to_their_own_attacks() {
+        // The 22:43 ending in miniature: the raw warp parks the final
+        // chord's group on a later spurious attack inside the final
+        // chord's sustain, while its real strike at 7.50 s sits more
+        // than the ordinary reach earlier. The next movement's first
+        // group anchors the bracket; the tail reassignment must move
+        // the chord back to 7.50 s.
+        const HOP: f64 = 0.01;
+        let total = 1600_usize;
+        let mut frames = vec![[0.0_f32; 12]; total];
+        for frame in 45..=55 {
+            frames[frame][0] = 1.0; // C at the preceding anchor 0.50
+        }
+        for frame in 750..=1100 {
+            frames[frame][2] = 0.6; // D
+            frames[frame][5] = 0.6; // F
+            frames[frame][10] = 0.6; // A#
+        }
+        for frame in 1450..=1550 {
+            frames[frame][7] = 1.0; // G at the next movement's 14.50
+        }
+        let note = |pitch: u8, score: f64, audio: f64| AlignedNoteEvent {
+            pitch,
+            audio_start: audio,
+            audio_end: audio + 0.4,
+            score_start: score,
+            score_end: score + 0.5,
+            velocity: 90,
+            track: 0,
+            confidence: 1.0,
+        };
+        let aligned = vec![
+            note(60, 0.0, 0.5),
+            note(62, 10.0, 9.0),
+            note(65, 10.0, 9.0),
+            note(70, 10.0, 9.0),
+            note(67, 14.0, 14.5),
+        ];
+        let attacks = [0.5, 7.5, 9.0, 14.5];
+        let knots = assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &attacks, &[0.0, 14.0]);
+        let target = knots
+            .iter()
+            .find(|(score, _)| (score - 10.0).abs() < 1e-9)
+            .map(|(_, delta)| 9.0 + delta)
+            .expect("tail chord must pin");
+        assert!(
+            (target - 7.5).abs() < 0.03,
+            "tail rescue must move the chord to its 7.50 strike: {target:.3}"
+        );
+    }
+
+    #[test]
     fn second_chance_rescues_an_unclaimed_attack_between_matched_knots() {
         // Three groups: the outer two pin strongly; the middle single
         // note sits 0.46 s before its true attack with only a soft
@@ -8195,7 +8394,7 @@ mod tests {
             note(64, 1.50, 1.50), // E, pinned at 1.50
         ];
         let attacks = [0.50, 1.00, 1.50];
-        let knots = assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &attacks);
+        let knots = assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &attacks, &[]);
         let target = knots
             .iter()
             .find(|(s, _)| (s - 1.00).abs() < 1e-9)
@@ -8247,7 +8446,7 @@ mod tests {
             note(72, 2.00, 2.00),
             note(62, 2.75, 3.00),
         ];
-        let knots = assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &[0.50, 2.00, 3.00]);
+        let knots = assign_onsets_to_attacks(&aligned, &frames, &[], HOP, &[0.50, 2.00, 3.00], &[]);
         let target = |score: f64| -> Option<f64> {
             knots
                 .iter()

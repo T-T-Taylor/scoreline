@@ -90,6 +90,7 @@ pub fn notes_with_printed_durations_and_recovery(
     let mut notes = score.notes.clone();
     apply_printed_durations(score, &strip, &mut notes);
     score.notes = notes;
+    merge_printed_ties(score, &mut strip);
     recover_omitted_heads(score, &mut strip);
     Ok((score.notes.clone(), strip))
 }
@@ -167,6 +168,148 @@ struct RecoveredHead {
     /// attacks; their latest start sets the boundary for this note's
     /// end, so the tie sounds for its whole printed duration.
     tie_stops: Vec<f64>,
+}
+
+/// Folds a printed tie the OMR transcribed as two consecutive notes
+/// (without MusicXML tie flags) back into one held note.
+///
+/// The strip's own ink is the authority: a thin tie arc spanning the
+/// gap between two contiguous same-pitch heads on the same track is a
+/// continuation, not a re-attack. Left as two notes, the continuation
+/// lights as a fresh attack on the fraction clock between its
+/// neighbours (the 22:44 Bb4 tied into the next eighth, whose stop lit
+/// ahead of the A4 strike). Merging them extends the start note through
+/// the stop's printed end and leaves the continuation head claimed but
+/// without a note of its own, matching how MusicXML ties are parsed.
+fn merge_printed_ties(score: &mut TranscribedScore, strip: &mut SheetStrip) {
+    let count = score
+        .notes
+        .len()
+        .min(score.sheet.len())
+        .min(strip.notes.len());
+    if count < 2 || strip.staff_rows.is_empty() {
+        return;
+    }
+    let box_at_x = |x: f32| -> Option<usize> {
+        strip
+            .measures
+            .iter()
+            .position(|b| x >= b.x0 && x < b.x1)
+            .or_else(|| strip.measures.iter().rposition(|b| x >= b.x0 && x <= b.x1))
+    };
+    let mut removed = vec![false; count];
+    // (pitch, track) -> (last printed segment index, surviving start index)
+    let mut last_segment: HashMap<(u8, u16), (usize, usize)> = HashMap::new();
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by(|&a, &b| {
+        score.notes[a]
+            .start_time
+            .partial_cmp(&score.notes[b].start_time)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    for index in order {
+        let note = &score.notes[index];
+        let key = (note.pitch, note.track);
+        let Some(&(previous, root)) = last_segment.get(&key) else {
+            last_segment.insert(key, (index, index));
+            continue;
+        };
+        let prev_note = &score.notes[previous];
+        let contiguous = prev_note.start_time < note.start_time
+            && (note.start_time - prev_note.end_time).abs() <= 1e-3;
+        if !contiguous {
+            last_segment.insert(key, (index, index));
+            continue;
+        }
+        let Some(Some(from_spot)) = strip.notes.get(previous) else {
+            last_segment.insert(key, (index, index));
+            continue;
+        };
+        let Some(Some(to_spot)) = strip.notes.get(index) else {
+            last_segment.insert(key, (index, index));
+            continue;
+        };
+        if from_spot.pixels.is_empty() || to_spot.pixels.is_empty() {
+            last_segment.insert(key, (index, index));
+            continue;
+        }
+        let Some(box_index) = box_at_x(from_spot.x).or_else(|| box_at_x(to_spot.x)) else {
+            last_segment.insert(key, (index, index));
+            continue;
+        };
+        let band = strip.measures[box_index].band;
+        let Some(rows) = strip.staff_rows.get(band) else {
+            last_segment.insert(key, (index, index));
+            continue;
+        };
+        if rows.len() < 5 {
+            last_segment.insert(key, (index, index));
+            continue;
+        }
+        let space = strip
+            .note_space
+            .get(previous)
+            .and_then(|v| *v)
+            .or_else(|| strip.note_space.get(index).and_then(|v| *v))
+            .unwrap_or(21.0);
+        let bridged = crate::strip::tie_bridge_between(
+            &from_spot.pixels,
+            from_spot.y,
+            &to_spot.pixels,
+            to_spot.y,
+            space,
+            rows,
+            i64::from(strip.width),
+            i64::from(strip.height),
+            |x, y| is_dark(strip, x, y),
+        );
+        if !bridged {
+            last_segment.insert(key, (index, index));
+            continue;
+        }
+        // Extend the surviving start note through this continuation's
+        // printed end; a chain of tied segments keeps extending the
+        // original note.
+        let end = score.notes[index].end_time;
+        if end > score.notes[root].end_time {
+            score.notes[root].end_time = end;
+        }
+        removed[index] = true;
+        // The tie arc for a following segment begins at this segment's
+        // printed head, even though its note merged into the root.
+        last_segment.insert(key, (index, root));
+    }
+    if !removed.iter().any(|&r| r) {
+        return;
+    }
+    let mut kept_notes = Vec::with_capacity(score.notes.len());
+    let mut kept_sheet = Vec::with_capacity(score.sheet.len());
+    let mut kept_spots = Vec::with_capacity(strip.notes.len());
+    let mut kept_space = Vec::with_capacity(strip.notes.len());
+    for read in 0..count {
+        if removed[read] {
+            continue;
+        }
+        kept_notes.push(score.notes[read].clone());
+        kept_sheet.push(score.sheet[read].clone());
+        kept_spots.push(strip.notes[read].clone());
+        kept_space.push(strip.note_space.get(read).copied().flatten());
+    }
+    for index in count..score.notes.len() {
+        kept_notes.push(score.notes[index].clone());
+        if let Some(meta) = score.sheet.get(index) {
+            kept_sheet.push(meta.clone());
+        }
+        if let Some(spot) = strip.notes.get(index) {
+            kept_spots.push(spot.clone());
+        }
+        kept_space.push(strip.note_space.get(index).copied().flatten());
+    }
+    score.notes = kept_notes;
+    score.sheet = kept_sheet;
+    strip.notes = kept_spots;
+    strip.note_space = kept_space;
 }
 
 /// Turns unmatched detected noteheads in played measures into real
@@ -367,7 +510,7 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
         // and their onset is the column's true printed onset. The
         // box-fraction clock drifts slightly inside the measure, so a
         // recovered chord member snaps to its mates.
-        let chord_column_tolerance = f64::from(space * 2.5 * seconds_per_px as f32).max(0.12);
+        let chord_column_tolerance = f64::from(space * 3.5 * seconds_per_px as f32).max(0.12);
         let chord_mates: Vec<usize> = score
             .notes
             .iter()
@@ -384,6 +527,20 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
             })
             .collect();
         let has_column_mate = !chord_mates.is_empty();
+        // The fraction clock drifts inside a measure, so a recovered
+        // chord member's box-fraction time can land a fraction late
+        // beside its printed mates. Snap it to the nearest mate's
+        // onset: the column's true printed attack is the mates' onset,
+        // and the alignment must see the whole chord as one group.
+        let nearest_chord_onset = chord_mates
+            .iter()
+            .map(|&index| score.notes[index].start_time)
+            .min_by(|a, b| {
+                (a - start_time)
+                    .abs()
+                    .partial_cmp(&(b - start_time).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
         // A printed tie arc is decisive even at the held note's
         // release boundary: the fraction clock can place the tie-stop
         // head a hair inside the boundary margin where the dropped-run
@@ -504,7 +661,7 @@ fn recover_omitted_heads(score: &mut TranscribedScore, strip: &mut SheetStrip) {
                     .collect();
                 onset
             }
-            None => start_time,
+            None => nearest_chord_onset.unwrap_or(start_time),
         };
         let measure_frac = if span.duration > 0.0 {
             ((start_time - span.start_time) / span.duration).clamp(0.0, 1.0)
@@ -1562,6 +1719,142 @@ mod tests {
             "tie start holds through the tie stop to the measure end: {}",
             held.end_time
         );
+    }
+
+    #[test]
+    fn a_recovered_chord_member_snaps_to_its_mates_printed_onset() {
+        // The 09:45? chord: a printed chord member the OMR dropped is
+        // detected slightly right of its mates by the box-fraction
+        // clock. Its raw projection lands 0.21 s late; it must snap to
+        // the existing mate's printed onset so the alignment sees one
+        // chord group at the column's true attack.
+        let mut head = recovery_head(100.0, 45.0);
+        head.kind = crate::ink::HeadKind::Filled;
+        let mut strip = recovery_strip(vec![head]);
+        let mate_spot = NoteSpot {
+            x: 100.0,
+            y: 15.0,
+            half_w: 6.0,
+            half_h: 4.0,
+            pixels: vec![(99, 14), (100, 14), (101, 14)],
+            origin: NoteSpotOrigin::HeadInk,
+            track: 0,
+        };
+        strip.notes.push(Some(mate_spot));
+        strip.note_space.push(Some(10.0));
+        let mut score = measure_score();
+        score.notes[0].end_time = 1.0;
+        score.notes.push(NoteEvent {
+            pitch: 65,
+            start_time: 1.5,
+            end_time: 3.0,
+            velocity: 100,
+            track: 0,
+            instrument: None,
+        });
+        let mut mate_meta = score.sheet[0].clone();
+        mate_meta.position_q = 1.5;
+        score.sheet.push(mate_meta);
+        recover_omitted_heads(&mut score, &mut strip);
+        let recovered = score
+            .notes
+            .iter()
+            .filter(|note| note.start_time > 1.0 && note.start_time < 2.5)
+            .min_by(|a, b| {
+                (a.start_time - 1.5)
+                    .abs()
+                    .partial_cmp(&(b.start_time - 1.5).abs())
+                    .unwrap()
+            })
+            .expect("recovered note");
+        assert_eq!(recovered.pitch, 65);
+        assert!(
+            (recovered.start_time - 1.5).abs() < 1e-9,
+            "recovered chord member snaps to mate onset, got {}",
+            recovered.start_time
+        );
+    }
+
+    #[test]
+    fn a_printed_tie_between_consecutive_omr_notes_folds_into_one_hold() {
+        // The 22:44 tie: OMR emitted two contiguous same-pitch notes
+        // without tie flags, but the print draws the tie arc between
+        // their heads. Left as two attacks, the stop lights between
+        // its neighbours; it must fold into the start note's hold.
+        let mut strip = chord_strip(|canvas| {
+            for x in 63..=106_i32 {
+                canvas.put_pixel(x as u32, 45, Rgba([20, 20, 20, 255]));
+            }
+        });
+        let spot = |x: f32, min: i32, max: i32| NoteSpot {
+            x,
+            y: 45.0,
+            half_w: 4.0,
+            half_h: 4.0,
+            pixels: (min..=max).map(|px| (px, 45)).collect(),
+            origin: NoteSpotOrigin::HeadInk,
+            track: 0,
+        };
+        strip.notes = vec![Some(spot(60.0, 56, 62)), Some(spot(110.0, 104, 110))];
+        strip.note_space = vec![Some(10.0), Some(10.0)];
+        let mut score = measure_score();
+        score.notes = vec![
+            NoteEvent {
+                pitch: 65,
+                start_time: 0.0,
+                end_time: 1.0,
+                velocity: 100,
+                track: 0,
+                instrument: None,
+            },
+            NoteEvent {
+                pitch: 65,
+                start_time: 1.0,
+                end_time: 2.0,
+                velocity: 100,
+                track: 0,
+                instrument: None,
+            },
+        ];
+        let meta = score.sheet[0].clone();
+        score.sheet.push(meta);
+        merge_printed_ties(&mut score, &mut strip);
+        assert_eq!(score.notes.len(), 1, "tie folds into one held note");
+        assert_eq!(score.sheet.len(), 1);
+        assert_eq!(strip.notes.len(), 1);
+        assert_eq!(strip.note_space.len(), 1);
+        assert!((score.notes[0].end_time - 2.0).abs() < 1e-9);
+        assert!((score.notes[0].start_time - 0.0).abs() < 1e-9);
+
+        // No printed tie arc: the same-pitch repeat stays two attacks.
+        let strip_no_arc = chord_strip(|_| {});
+        let mut strip = strip_no_arc;
+        strip.notes = vec![Some(spot(60.0, 56, 62)), Some(spot(110.0, 104, 110))];
+        strip.note_space = vec![Some(10.0), Some(10.0)];
+        let mut score = measure_score();
+        score.notes = vec![
+            NoteEvent {
+                pitch: 65,
+                start_time: 0.0,
+                end_time: 1.0,
+                velocity: 100,
+                track: 0,
+                instrument: None,
+            },
+            NoteEvent {
+                pitch: 65,
+                start_time: 1.0,
+                end_time: 2.0,
+                velocity: 100,
+                track: 0,
+                instrument: None,
+            },
+        ];
+        let meta = score.sheet[0].clone();
+        score.sheet.push(meta);
+        merge_printed_ties(&mut score, &mut strip);
+        assert_eq!(score.notes.len(), 2, "beamed repeat without tie stays");
+        assert_eq!(strip.notes.len(), 2);
     }
 
     #[test]
