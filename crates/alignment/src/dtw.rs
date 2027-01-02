@@ -669,6 +669,7 @@ fn align_with_movements_impl(
             hop,
             options.score_smoothing_half_frames,
             &refine_segments,
+            movement_starts,
             false,
         );
     }
@@ -2910,6 +2911,7 @@ fn refine_note_timing(
     hop: f64,
     smoothing_half_frames: usize,
     score_segments: &[f64],
+    movement_starts: &[f64],
     competition: bool,
 ) -> usize {
     /// The first round runs on the raw warp, where competition noise
@@ -3454,6 +3456,124 @@ fn refine_note_timing(
                     note.audio_start += shift;
                     let shifted_end = (note.audio_end + shift).max(note.audio_start + 0.05);
                     note.audio_end = shifted_end.min(next_onset.max(note.audio_start + 0.05));
+                }
+            }
+        }
+        // A movement's final chord can sit parked on a decaying earlier
+        // harmony: the broadband onset detector still fires as the old
+        // note's partials fade, and the chord's pitch classes are already
+        // ringing there, so attack assignment matches that spurious peak
+        // even though the real final chord is struck later inside its own
+        // printed window (after a fermata/breath). When the movement-
+        // final group's current onset lies in a decay and an unclaimed
+        // later attack inside its window voices the whole chord with a
+        // real salience rise, move the group there and re-time its score-
+        // map stretch so the scroll follows.
+        for gi in 0..groups.len() {
+            let (first_position, count, score_start) = groups[gi];
+            let movement_final = match groups.get(gi + 1) {
+                Some((_, _, next_score)) => movement_starts
+                    .iter()
+                    .copied()
+                    .find(|&m| m > score_start + 1e-6)
+                    .is_some_and(|boundary| *next_score >= boundary - 1e-6),
+                None => true,
+            };
+            if !movement_final || energies.is_empty() {
+                continue;
+            }
+            let first_index = order[first_position];
+            let onset = aligned[first_index].audio_start;
+            let members: Vec<usize> = order[first_position..first_position + count].to_vec();
+            let mut pcs: Vec<usize> = members
+                .iter()
+                .map(|&i| usize::from(aligned[i].pitch % 12))
+                .collect();
+            pcs.sort_unstable();
+            pcs.dedup();
+            let end = members
+                .iter()
+                .map(|&i| aligned[i].audio_end)
+                .fold(onset, f64::max);
+            let next_onset = groups
+                .get(gi + 1)
+                .map(|(next_position, _, _)| aligned[order[*next_position]].audio_start)
+                .unwrap_or(f64::INFINITY);
+            let window_end = end.min(next_onset) - 0.02;
+            if window_end - onset < DIP_RETURN_MIN_S + 0.15 {
+                continue;
+            }
+            let energy_len = energies.len();
+            let peak_in = |from: f64, to: f64| -> f32 {
+                let a = ((from / hop).floor().max(0.0) as usize).min(energy_len - 1);
+                let b = ((to / hop).floor().max(0.0) as usize).min(energy_len - 1);
+                if a > b {
+                    return 0.0;
+                }
+                energies[a..=b].iter().copied().fold(0.0_f32, f32::max)
+            };
+            let now_energy = peak_in(onset, onset);
+            let before_energy = peak_in(onset - 0.35, onset - 0.05);
+            if before_energy <= now_energy * 1.5 {
+                continue;
+            }
+            let present_at = |t: f64, pc: usize| -> f64 {
+                let frame = ((t / hop).round() as usize).min(total - 1);
+                (frame.saturating_sub(2)..=(frame + 2).min(total - 1))
+                    .map(|f| f64::from(audio_frames[f][pc]))
+                    .fold(f64::MIN, f64::max)
+            };
+            let chord_strong = |t: f64| pcs.iter().all(|&pc| present_at(t, pc) >= 0.5);
+            let mut return_t = None;
+            for &attack_t in attacks.iter() {
+                if attack_t <= onset + 0.15 || attack_t >= window_end {
+                    continue;
+                }
+                if !chord_strong(attack_t) {
+                    continue;
+                }
+                let pre = peak_in(attack_t - 0.25, attack_t - 0.03);
+                let post = peak_in(attack_t, attack_t + 0.08);
+                if post <= pre * 1.5 || post <= now_energy * 1.1 {
+                    continue;
+                }
+                if group_onsets.iter().any(|&(other_first, other_onset)| {
+                    other_first != first_index && (other_onset - attack_t).abs() <= 0.06
+                }) {
+                    continue;
+                }
+                return_t = Some(attack_t);
+                break;
+            }
+            let Some(return_t) = return_t else {
+                continue;
+            };
+            let shift = return_t - onset;
+            for &i in &members {
+                aligned[i].audio_start += shift;
+                let shifted_end =
+                    (aligned[i].audio_end + shift).max(aligned[i].audio_start + 0.05);
+                aligned[i].audio_end = if next_onset.is_finite() {
+                    shifted_end.min(next_onset.max(aligned[i].audio_start + 0.05))
+                } else {
+                    shifted_end
+                };
+            }
+            if let Some((_, _, next_score)) = groups.get(gi + 1).copied() {
+                if !score_to_audio.is_empty() && next_score > score_start + 1e-6 {
+                    let start_frame = ((score_start / hop).ceil().max(0.0) as usize)
+                        .min(score_to_audio.len());
+                    let end_frame = ((next_score / hop).floor().max(0.0) as usize)
+                        .min(score_to_audio.len().saturating_sub(1));
+                    if start_frame <= end_frame {
+                        let target_end = score_to_audio[end_frame];
+                        for frame in start_frame..=end_frame {
+                            let score = frame as f64 * hop;
+                            let weight =
+                                ((score - score_start) / (next_score - score_start)).clamp(0.0, 1.0);
+                            score_to_audio[frame] = return_t + (target_end - return_t) * weight;
+                        }
+                    }
                 }
             }
         }
@@ -7000,6 +7120,7 @@ mod tests {
             chroma.hop_time,
             1,
             &[],
+            &[],
             true,
         );
         assert!(
@@ -7089,6 +7210,7 @@ mod tests {
             &chroma.onset_strength,
             chroma.hop_time,
             1,
+            &[],
             &[],
             true,
         );
@@ -7439,6 +7561,127 @@ mod tests {
         assert!(
             (target - 1.10).abs() < 0.04,
             "G should rescue from the C-dominated ring to the clean 1.10 strike: {target:.3}"
+        );
+    }
+
+    #[test]
+    fn a_movement_final_chord_parked_on_a_decaying_ring_moves_to_its_strike() {
+        // The Winter Carols ending in miniature: the final chord of a
+        // movement is matched to a spurious attack while the previous
+        // harmony decays (its pitch classes are still normalized into
+        // the frame, but salience is falling). After a breath the real
+        // final chord strikes later inside its own printed window. The
+        // movement-final repair must move the chord to that strike and
+        // keep its light until the next movement begins.
+        const HOP: f64 = 0.01;
+        let total = 500_usize;
+        let mut frames = vec![[0.0_f32; 12]; total];
+        // Previous attack rings F+C; as C decays the normalized chroma
+        // settles onto the final F+Bb chord without a new strike.
+        for frame in 0..50 {
+            frames[frame][5] = 0.707;
+            frames[frame][0] = 0.707;
+        }
+        for frame in 50..380 {
+            frames[frame][5] = 0.707;
+            frames[frame][10] = 0.707;
+        }
+        for frame in 380..total {
+            frames[frame][7] = 1.0;
+        }
+        let mut energies = vec![20.0_f32; total];
+        for frame in 30..=70 {
+            energies[frame] = 1000.0;
+        }
+        for frame in 71..=90 {
+            energies[frame] = 1000.0 - (frame - 70) as f32 * 90.0;
+        }
+        for frame in 91..=119 {
+            energies[frame] = 100.0;
+        }
+        for frame in 318..=380 {
+            energies[frame] = 800.0;
+        }
+        for frame in 440..=480 {
+            energies[frame] = 800.0;
+        }
+        let mut onset_strength = vec![0.0_f32; total];
+        for (frame, strength) in [(40, 10.0), (100, 5.0), (320, 10.0), (450, 10.0)] {
+            onset_strength[frame] = strength;
+        }
+        let note = |pitch: u8, score: f64, score_end: f64, audio: f64, audio_end: f64| {
+            AlignedNoteEvent {
+                pitch,
+                audio_start: audio,
+                audio_end,
+                score_start: score,
+                score_end,
+                velocity: 90,
+                track: 0,
+                confidence: 0.9,
+            }
+        };
+        let mut aligned = vec![
+            note(60, 0.40, 1.00, 0.40, 1.00),
+            note(65, 1.00, 1.50, 1.00, 4.40),
+            note(70, 1.00, 1.50, 1.00, 4.40),
+            note(67, 1.50, 2.00, 4.50, 4.80),
+        ];
+        let mut score_to_audio: Vec<f64> = (0..total)
+            .map(|frame| {
+                let score = frame as f64 * HOP;
+                if score < 1.0 {
+                    score
+                } else if score < 1.5 {
+                    1.0 + (score - 1.0) / 0.5 * 3.5
+                } else {
+                    4.5
+                }
+            })
+            .collect();
+        refine_note_timing(
+            &mut aligned,
+            &mut score_to_audio,
+            &frames,
+            &energies,
+            &onset_strength,
+            HOP,
+            1,
+            &[],
+            &[0.0, 1.5],
+            false,
+        );
+        for member in &aligned[1..=2] {
+            assert!(
+                (member.audio_start - 3.20).abs() < 0.04,
+                "final chord must move to its late strike: {:.3}",
+                member.audio_start
+            );
+            assert!(
+                (member.audio_end - 4.50).abs() < 0.04,
+                "final chord holds to the next movement: {:.3}",
+                member.audio_end
+            );
+        }
+        assert!(
+            (aligned[0].audio_start - 0.40).abs() < 0.04,
+            "the previous note stays on its own strike: {:.3}",
+            aligned[0].audio_start
+        );
+        assert!(
+            (aligned[3].audio_start - 4.50).abs() < 0.04,
+            "the next movement keeps its onset: {:.3}",
+            aligned[3].audio_start
+        );
+        let at_chord = score_to_audio[(1.0 / HOP).round() as usize];
+        let at_next = score_to_audio[(1.5 / HOP).round() as usize];
+        assert!(
+            (at_chord - 3.20).abs() < 0.08,
+            "the scroll map follows the chord strike: {at_chord:.3}"
+        );
+        assert!(
+            (at_next - 4.50).abs() < 0.08,
+            "the next movement map anchor stays fixed: {at_next:.3}"
         );
     }
 

@@ -1151,6 +1151,103 @@ fn system_space(system: &System) -> f32 {
     })
 }
 
+/// Collapses a printed light-light double barline (two thin vertical
+/// strokes a fraction of a staff space apart) to one thin barline at
+/// the fused boundary. Thick final/repeat strokes, single barlines,
+/// and stems are untouched: a stroke must cover nearly the whole grand
+/// staff and both strokes must be thin.
+fn collapse_light_double_barlines(
+    band_rows: &mut [u8],
+    width: u32,
+    height: u32,
+    barlines: &[f32],
+    row_top: u32,
+    row_bottom: u32,
+    space: f32,
+) {
+    if width < 3 || height == 0 || row_bottom <= row_top + 8 || space <= 0.0 {
+        return;
+    }
+    let stride = width as usize * 4;
+    let rows = (row_bottom - row_top + 1) as usize;
+    let dark_at = |buf: &[u8], x: usize, y: u32| -> bool {
+        let base = y as usize * stride + x * 4;
+        buf[base] < 160 && buf[base + 1] < 160 && buf[base + 2] < 160
+    };
+    let column_coverage = |buf: &[u8], x: usize| -> f32 {
+        let mut dark = 0_usize;
+        for y in row_top..=row_bottom {
+            if dark_at(buf, x, y) {
+                dark += 1;
+            }
+        }
+        dark as f32 / rows as f32
+    };
+    let max_thin = (space * 0.35).max(2.0);
+    let max_gap = space * 1.2;
+    let min_gap = (space * 0.12).max(2.0);
+    // Collect candidates before mutating the raster.
+    let mut collapsed: Vec<(usize, usize, usize, usize, f32)> = Vec::new();
+    for &barline in barlines {
+        let lo = ((barline - space * 1.2).floor().max(0.0) as usize).min(width as usize - 1);
+        let hi = ((barline + space * 1.2).ceil().max(0.0) as usize).min(width as usize - 1);
+        let mut clusters: Vec<(usize, usize)> = Vec::new();
+        for x in lo..=hi {
+            if column_coverage(band_rows, x) >= 0.85 {
+                match clusters.last_mut() {
+                    Some(last) if last.1 + 1 == x => last.1 = x,
+                    _ => clusters.push((x, x)),
+                }
+            }
+        }
+        if clusters.len() != 2 {
+            continue;
+        }
+        let (l0, l1) = clusters[0];
+        let (r0, r1) = clusters[1];
+        let lw = (l1 - l0 + 1) as f32;
+        let rw = (r1 - r0 + 1) as f32;
+        let gap = (r0 + r1) as f32 * 0.5 - (l0 + l1) as f32 * 0.5;
+        let center = (l0 + l1 + r0 + r1) as f32 * 0.25;
+        // The detected barline is the fused midpoint of the pair, so a
+        // barline stroke plus a nearby clef or stem (fixtures and
+        // tight engraving) is not a double barline.
+        if lw > max_thin
+            || rw > max_thin
+            || gap < min_gap
+            || gap > max_gap
+            || (center - barline).abs() > (space * 0.25).max(2.0)
+        {
+            continue;
+        }
+        collapsed.push((l0, l1, r0, r1, center.round()));
+    }
+    for (l0, l1, r0, r1, center) in collapsed {
+        // Wipe each stroke plus its antialias shoulder, leaving the
+        // gap and any tie arcs crossing the barline alone.
+        for (a, b) in [(l0, l1), (r0, r1)] {
+            let from = a.saturating_sub(2);
+            let to = (b + 2).min(width as usize - 1);
+            for x in from..=to {
+                if x >= a && x <= b || column_coverage(band_rows, x) >= 0.20 {
+                    for y in row_top..=row_bottom {
+                        let base = y as usize * stride + x * 4;
+                        band_rows[base..base + 4].copy_from_slice(&[255, 255, 255, 255]);
+                    }
+                }
+            }
+        }
+        let cx = center.round() as usize;
+        let left = cx.saturating_sub(1).min(width as usize - 2);
+        for x in left..=(left + 1).min(width as usize - 1) {
+            for y in row_top..=row_bottom {
+                let base = y as usize * stride + x * 4;
+                band_rows[base..base + 4].copy_from_slice(&[20, 20, 20, 255]);
+            }
+        }
+    }
+}
+
 /// Builds the strip with explicit [`StripOptions`].
 pub fn build_strip_with(
     score: &TranscribedScore,
@@ -3335,6 +3432,48 @@ pub fn build_strip_with(
     } else {
         canvas.width()
     };
+
+    // The raster keeps both printed strokes of a light-light section
+    // barline; after the uniform-measure stretch the pair reads as a
+    // spare measure line beside the real boundary. Collapse only those
+    // thin-stroke pairs to one barline, on the final canvas so the
+    // measure layout and warp map stay untouched. Heavy final/repeat
+    // strokes are not thin pairs and stay printed.
+    {
+        let mut boundaries: std::collections::BTreeSet<(i64, usize)> =
+            std::collections::BTreeSet::new();
+        for box_ in &measures {
+            if box_.x1.is_finite() {
+                boundaries.insert(((box_.x1 * 4.0).round() as i64, box_.band));
+            }
+        }
+        let canvas_height = canvas.height();
+        let raw: &mut [u8] = canvas.as_mut();
+        for (x4, band) in boundaries {
+            let Some(rows) = placement_staff_rows.get(band) else {
+                continue;
+            };
+            if rows.len() < 5 {
+                continue;
+            }
+            let top_row = rows[0]
+                .round()
+                .clamp(0.0, canvas_height as f32 - 1.0) as u32;
+            let bottom_row = rows[rows.len() - 1]
+                .round()
+                .clamp(top_row as f32, canvas_height as f32 - 1.0) as u32;
+            let space = ((rows[4] - rows[0]) / 4.0).max(1.0);
+            collapse_light_double_barlines(
+                raw,
+                width,
+                canvas_height,
+                &[x4 as f32 / 4.0],
+                top_row,
+                bottom_row,
+                space,
+            );
+        }
+    }
 
     // Pass 9: post-warp rescue. Once the canvas is final, a Prediction
     // still holding its beaten prediction has nowhere left to go but
@@ -6943,6 +7082,57 @@ mod tests {
         assert!(
             dark_at(&kept, 2.0 * MARGIN as f32 + 50.0 * sx, spot.y - 22.0 * sx),
             "the opening signature stays visible"
+        );
+    }
+
+    #[test]
+    fn a_light_light_double_barline_collapses_but_a_heavy_final_keeps_both_strokes() {
+        let mut raw = vec![255_u8; 120 * 60 * 4];
+        let paint = |raw: &mut [u8], x: usize, y: usize| {
+            let base = (y * 120 + x) * 4;
+            raw[base..base + 4].copy_from_slice(&[20, 20, 20, 255]);
+        };
+        // Two thin strokes 10 px apart around the fused barline center.
+        for x in [50_usize, 51, 61] {
+            for y in 10..=50 {
+                paint(&mut raw, x, y);
+            }
+        }
+        super::collapse_light_double_barlines(&mut raw, 120, 60, &[56.5], 10, 50, 22.0);
+        let dark_columns: Vec<usize> = (0..120)
+            .filter(|&x| {
+                (10..=50).all(|y| {
+                    let base = (y * 120 + x) * 4;
+                    raw[base] < 128
+                })
+            })
+            .collect();
+        assert_eq!(
+            dark_columns,
+            vec![55, 56],
+            "both thin strokes collapse to one barline at the boundary: {dark_columns:?}"
+        );
+
+        // A thin + thick final double barline (9 px thick stroke) keeps
+        // its strokes: it is a movement ending, not a spare measure line.
+        let mut raw = vec![255_u8; 120 * 60 * 4];
+        for x in [50_usize, 51] {
+            for y in 10..=50 {
+                paint(&mut raw, x, y);
+            }
+        }
+        for x in 58..67 {
+            for y in 10..=50 {
+                paint(&mut raw, x, y);
+            }
+        }
+        super::collapse_light_double_barlines(&mut raw, 120, 60, &[58.0], 10, 50, 20.0);
+        assert!(
+            (10..=50).all(|y| {
+                let base = (y * 120 + 58) * 4;
+                raw[base] < 128
+            }),
+            "the thick final stroke must stay printed"
         );
     }
 
