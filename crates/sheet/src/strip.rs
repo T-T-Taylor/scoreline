@@ -550,7 +550,16 @@ struct GlyphHeaderInfo {
 }
 
 fn is_accidental_glyph(glyph: &scoreline_pdf_input::pdf::PageGlyph) -> bool {
-    matches!(glyph.symbol, '#' | 'b' | 'n' | '♯' | '♭' | '♮')
+    // SMuFL notation fonts (Bravura, Petaluma, ...) map accidentals to
+    // Private Use Area code points (U+E260 flat, U+E261 natural,
+    // U+E262 sharp, ...), not the ASCII/musical-symbol characters a
+    // few legacy fonts expose. Missing those left the repeated key
+    // signature flats printed on every continuation system after the
+    // clefs were cut off.
+    matches!(
+        glyph.symbol,
+        '#' | 'b' | 'n' | '♯' | '♭' | '♮' | '𝄪' | '𝄫' | '\u{e260}'..='\u{e2ff}'
+    )
 }
 
 /// Finds time-signature clusters on one staff inside `x_min..x_max`:
@@ -8080,6 +8089,38 @@ mod tests {
             (info.time_signature_left.unwrap() - 65.0).abs() < 0.01,
             "time signature left edge: {:?}",
             info.time_signature_left
+        );
+    }
+
+    #[test]
+    fn smufl_key_signature_flats_are_part_of_the_dropped_header() {
+        // Bravura maps accidentals to Private Use Area code points
+        // (U+E260 flat, U+E261 natural, U+E262 sharp), not the ASCII
+        // 'b'/'#' a legacy font exposes. A repeated continuation-system
+        // header must still drop its key-signature flats, not only its
+        // clef.
+        let system = System {
+            staves: vec![crate::detect::Staff {
+                lines: [100.0, 110.0, 120.0, 130.0, 140.0],
+                space: 10.0,
+            }],
+            barlines: vec![20.0, 400.0],
+            band_top: 50.0,
+            band_bottom: 190.0,
+            staff_height: 40.0,
+        };
+        let glyphs = vec![
+            test_glyph(30.0, 75.0, 56.0, 165.0, '\u{e050}'),
+            test_glyph(64.0, 106.0, 73.0, 130.0, '\u{e260}'),
+            test_glyph(78.0, 102.0, 87.0, 126.0, '\u{e260}'),
+            test_glyph(92.0, 106.0, 101.0, 130.0, '\u{e260}'),
+            test_glyph(130.0, 115.0, 144.0, 125.0, '\u{f4be}'),
+        ];
+        let info = glyph_header_info(&glyphs, &system).expect("header located");
+        assert!(
+            (info.dropped_right - 101.0).abs() < 0.01,
+            "key-signature flats belong to the dropped header, got {}",
+            info.dropped_right
         );
     }
 

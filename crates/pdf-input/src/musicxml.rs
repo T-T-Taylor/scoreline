@@ -1912,6 +1912,73 @@ fn repair_collapsed_printed_columns(
                 }
             }
         }
+        // A grand-staff measure can collapse its closing printed column
+        // across staves: OMR walked the bass note at the printed final
+        // beat onto the top staff's earlier chord, so neither staff's
+        // own columns collide but the two staves' final columns share
+        // one onset. In a full-length bar the column printed furthest
+        // right is the closing one; when its duration fits ending on
+        // the barline and moving it there is strictly later, move it.
+        // (The Winter Carols 4/4 bars: treble G4 at beat 3, bass D4 at
+        // beat 4, both walked at beat 3 by the OMR voice walk.)
+        let bar_q = measure.time_q.or(majority_bar).unwrap_or(0.0);
+        let full_bar = bar_q > EPS && measure.end_q - measure.start_q >= bar_q - EPS;
+        if full_bar {
+            // Global printed columns across both staves, anchored on
+            // each column's leftmost x like the per-staff pass.
+            let mut by_x: Vec<usize> = indices.clone();
+            by_x.sort_by(|&a, &b| {
+                raw[a]
+                    .printed_x
+                    .partial_cmp(&raw[b].printed_x)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| {
+                        raw[a]
+                            .start_q
+                            .partial_cmp(&raw[b].start_q)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            });
+            let mut columns: Vec<(f32, f64, f64, Vec<usize>)> = Vec::new();
+            for &i in &by_x {
+                let x = raw[i].printed_x.expect("checked above");
+                if let Some((min_x, min_start, max_dur, notes)) = columns.last_mut() {
+                    if x - *min_x <= PRINTED_COLUMN_GAP_TENTHS {
+                        *min_start = min_start.min(raw[i].start_q);
+                        *max_dur = max_dur.max(raw[i].dur_q);
+                        notes.push(i);
+                        continue;
+                    }
+                }
+                columns.push((x, raw[i].start_q, raw[i].dur_q, vec![i]));
+            }
+            if columns.len() >= 2 {
+                let (_, prev_start, _, _) = columns[columns.len() - 2];
+                let (last_x, last_start, last_dur, ref last_notes) =
+                    columns[columns.len() - 1];
+                if (last_start - prev_start).abs() <= EPS && last_dur > EPS {
+                    let candidate = measure.end_q - last_dur;
+                    if candidate > last_start + EPS && candidate < measure.end_q - EPS {
+                        for &i in last_notes {
+                            raw[i].start_q = candidate;
+                            raw[i].position_q = ((candidate - measure.start_q) as f32).max(0.0);
+                            raw[i].measure_len_q =
+                                ((measure.end_q - measure.start_q) as f32).max(0.0);
+                            if std::env::var_os("SCORELINE_REPAIR_DEBUG").is_some() {
+                                eprintln!(
+                                    "[tail-column-cross] m{} pitch {} moved from {:.3}q to {:.3}q (printed x {:.1})",
+                                    measure_id,
+                                    raw[i].pitch,
+                                    last_start,
+                                    candidate,
+                                    last_x
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3379,6 +3446,55 @@ mod tests {
             .find(|note| note.pitch == 64)
             .expect("E4");
         assert_eq!(e4.start_time, 7.25, "E4 stays on beat 3.5");
+    }
+
+    #[test]
+    fn a_cross_staff_final_column_moves_to_its_printed_final_beat() {
+        // The Winter Carols 4/4 bar: treble B4/G4 halves sit at beats
+        // 1 and 3 (x 102/182); bass G3, D4, D4 quarters print at
+        // x 102/142/210. OMR collapses the closing bass D4 (beat 4)
+        // onto the treble G4's beat-3 onset because it walks the bass
+        // voice sequentially. The bar is full-length and the D4 fits
+        // ending on the barline, so its final printed column must move
+        // to beat 4 instead of lighting with G4.
+        let tail = format!(
+            "{b4}{g4}\
+             <backup><duration>8</duration></backup>\
+             {g3}{d4a}{d4b}",
+            b4 = positioned_note("B", 4, 4, 102.0, ""),
+            g4 = positioned_note("G", 4, 4, 182.0, ""),
+            g3 = positioned_note("G", 3, 2, 102.0, ""),
+            d4a = positioned_note("D", 4, 2, 142.0, ""),
+            d4b = positioned_note("D", 4, 2, 210.0, ""),
+        );
+        let xml = positioned_score(&tail);
+        let parsed = parse_musicxml(&xml).expect("parses");
+        assert_eq!(parsed.measures[3].start_time, 6.0);
+        assert_eq!(parsed.measures[3].length_q, 4.0);
+        let closing = parsed
+            .notes
+            .iter()
+            .filter(|n| n.pitch == 62)
+            .max_by(|a, b| a.start_time.partial_cmp(&b.start_time).unwrap())
+            .expect("closing bass D4");
+        assert!(
+            (closing.start_time - 7.5).abs() < 1e-9 && (closing.end_time - 8.0).abs() < 1e-9,
+            "closing D4 must sit on beat 4, got {:.3}-{:.3}",
+            closing.start_time,
+            closing.end_time
+        );
+        let g4 = parsed
+            .notes
+            .iter()
+            .find(|n| n.pitch == 67 && n.start_time > 6.5)
+            .expect("treble G4");
+        assert!((g4.start_time - 7.0).abs() < 1e-9, "G4 stays on beat 3");
+        let closing_bar = parsed
+            .notes
+            .iter()
+            .find(|n| n.pitch == 74)
+            .expect("closing D5");
+        assert_eq!(closing_bar.start_time, 8.0, "later bars keep their clock");
     }
 
     #[test]

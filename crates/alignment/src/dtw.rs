@@ -2583,12 +2583,16 @@ fn try_segmented_warp(
 
     let groups: Vec<(usize, usize)> = if initial_slices == k {
         (0..k).map(|i| (i, i + 1)).collect()
-    } else if k > initial_slices {
-        // One or more movements share an audio slice (attacca). The
-        // global coarse warp locates each movement's body on the audio
-        // clock — even a boundary-stealing warp keeps the bulk of a
-        // movement in its true slice, so a median vote assigns groups
-        // without trusting the exact boundary note.
+    } else {
+        // The audio's long pauses do not line up one-to-one with the
+        // movement starts: either one or more movements share a slice
+        // (attacca), or an extra pause (an internal breath/trailing
+        // decay) adds a slice no movement claims. The global coarse
+        // warp locates each movement's body on the audio clock — even
+        // a boundary-stealing warp keeps the bulk of a movement in its
+        // true slice, so a median vote assigns groups without trusting
+        // the exact boundary note, and the cut cleanup below keeps only
+        // pauses that separate consecutive movements.
         let coarse = coarse_path(
             audio,
             energies,
@@ -2766,8 +2770,6 @@ fn try_segmented_warp(
             return None;
         }
         groups
-    } else {
-        return None;
     };
     let slices = cuts.len() + 1;
     if groups.len() != slices {
@@ -3071,9 +3073,23 @@ fn refine_note_timing(
         };
         for note in aligned.iter_mut() {
             let start = mapped(note.score_start, note.audio_start);
-            let end = mapped(note.score_end, note.audio_end).max(start + 0.05);
+            let mut end = mapped(note.score_end, note.audio_end);
+            // A movement's final note ends exactly on the next
+            // movement's score start, but the recording may leave a
+            // long pause before that movement begins. Interpolating
+            // the end onto the next movement's first attack would
+            // stretch the old final chord's light across the whole
+            // silence; keep the pre-refine end (the segment's pause
+            // cut) when the mapping would jump a long way for a note
+            // that crosses a movement boundary.
+            let crosses_boundary = movement_starts.iter().any(|&boundary| {
+                note.score_start < boundary - 1e-6 && note.score_end >= boundary - 1e-6
+            });
+            if crosses_boundary && end - note.audio_end > 0.75 {
+                end = note.audio_end;
+            }
             note.audio_start = start;
-            note.audio_end = end;
+            note.audio_end = end.max(start + 0.05);
         }
         let mut last_start = 0.0_f64;
         for &index in &order {
@@ -6739,6 +6755,82 @@ mod tests {
         assert!(
             recovered_starts.windows(2).all(|w| w[0] < w[1]),
             "warped onsets must stay in performance order"
+        );
+    }
+
+    #[test]
+    fn an_extra_audio_pause_does_not_drop_segmented_movement_anchors() {
+        // Two movements; the recording leaves a long pause between them
+        // AND another long pause inside the second movement before its
+        // final two notes. The audio therefore has three attack-free
+        // slices for two movements. The segmented warp must still run:
+        // an extra slice no movement boundary claims must be dropped,
+        // not reject the whole fit and let the global warp spread the
+        // second movement's opening into the preceding pause.
+        let mut score = Vec::new();
+        let first = [60u8, 62, 64, 65, 67, 69, 71, 72];
+        let second = [72u8, 74, 76, 77, 79, 81, 83, 84];
+        for (k, &pitch) in first.iter().enumerate() {
+            let t = 0.5 * k as f64;
+            score.push(note(pitch, t, t + 0.5));
+        }
+        for (k, &pitch) in second.iter().enumerate() {
+            let t = 4.0 + 0.5 * k as f64;
+            score.push(note(pitch, t, t + 0.5));
+        }
+        let mut performance = Vec::new();
+        for (k, &pitch) in first.iter().enumerate() {
+            let t = 0.5 * k as f64;
+            performance.push(note(pitch, t, t + 0.45));
+        }
+        for (k, &pitch) in second.iter().enumerate() {
+            let t = if k < 2 {
+                10.0 + 0.5 * k as f64
+            } else {
+                18.0 + 0.5 * (k - 2) as f64
+            };
+            performance.push(note(pitch, t, t + 0.45));
+        }
+        let chroma = chroma_of(&render_harmonic(&performance, RATE));
+        let result = align_with_movements(
+            &score,
+            &chroma,
+            AlignmentOptions::default(),
+            &[0.0, 4.0],
+        )
+        .unwrap();
+        let second_open = result
+            .timeline
+            .notes
+            .iter()
+            .find(|n| (n.score_start - 4.0).abs() < 1e-9 && n.pitch == 72)
+            .expect("second movement opening");
+        assert!(
+            (second_open.audio_start - 10.0).abs() < 0.12,
+            "second movement must jump to its real re-entry at 10.0s, got {:.3}",
+            second_open.audio_start
+        );
+        let first_close = result
+            .timeline
+            .notes
+            .iter()
+            .find(|n| (n.score_start - 3.5).abs() < 1e-9 && n.pitch == 72)
+            .expect("first movement closing note");
+        assert!(
+            first_close.audio_end < 8.0,
+            "first movement's final note must not stay lit across the long pause to 10.0s: {:.3}",
+            first_close.audio_end
+        );
+        let second_close = result
+            .timeline
+            .notes
+            .iter()
+            .find(|n| (n.score_start - 7.5).abs() < 1e-9 && n.pitch == 84)
+            .expect("second movement closing note");
+        assert!(
+            (second_close.audio_start - 20.5).abs() < 0.12,
+            "closing note must stay on its own late attack at 20.5s, got {:.3}",
+            second_close.audio_start
         );
     }
 
